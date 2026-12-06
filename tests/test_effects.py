@@ -13,7 +13,7 @@ def color(r, g, b, a):
     return dict(zip("rgba", (r, g, b, a), strict=True))
 
 
-def fixture(tmp_path, *, line_enabled=True, line_cast_shadows=0):
+def fixture(tmp_path, *, line_enabled=True, line_cast_shadows=0, particle_shape=False, shape_angle=27.5):
     src = tmp_path / "effects.bundle"
     shader = filled(version_tree("Shader"))
     shader["m_ParsedForm"]["m_Name"] = "Unlit/Color"
@@ -41,6 +41,9 @@ def fixture(tmp_path, *, line_enabled=True, line_cast_shadows=0):
     initial["startLifetime"]["scalar"] = 1.5
     initial["startSize"]["scalar"] = 0.375
     initial["startColor"]["maxColor"] = color(0.25, 0.5, 0.75, 1)
+    particle["ShapeModule"].update(
+        enabled=particle_shape, type=4, angle=shape_angle, m_Position=vec(1.25, -2, 0.5)
+    )
     particle["EmissionModule"]["enabled"] = True
     particle["EmissionModule"]["rateOverTime"]["scalar"] = 8
     trail = {
@@ -128,6 +131,36 @@ def test_unity_effect_source_evidence(tmp_path):
     assert effect["source"]["path_id"] == "33"
     assert effect["source_properties"]["world_space"] is True
     assert any("world-space" in reason for reason in effect["reasons"])
+
+
+@pytest.mark.parametrize(
+    "enabled, angle, expected",
+    [(True, 27.5, 27.5), (True, float("inf"), "Infinity"), (False, 27.5, None)],
+)
+def test_particle_shape_serialized_evidence_stays_held(tmp_path, enabled, angle, expected):
+    from gametoblend.unity import extract
+
+    source = fixture(tmp_path, particle_shape=enabled, shape_angle=angle)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    data = extract(
+        source.parent, stage, {"unity-native": [source.name]}, only="Fixture Particle Effect"
+    )
+    particle, = data["entries"]
+    effect, = particle["effects"]
+    properties = effect["source_properties"]
+    assert particle["status"] == effect["status"] == "HOLD"
+    assert "spec" not in particle
+    assert not list((stage / "specs").glob("*.json"))
+    assert any("Unity simulation" in reason for reason in effect["reasons"])
+    if enabled:
+        assert "ShapeModule" in properties["enabled_modules"]
+        assert properties["shape_module"]["type"] == 4
+        assert properties["shape_module"]["angle"] == expected
+        assert properties["shape_module"]["m_Position"] == {"x": 1.25, "y": -2, "z": 0.5}
+    else:
+        assert "ShapeModule" not in properties["enabled_modules"]
+        assert "shape_module" not in properties
 
 
 def test_particle_mesh_renderer_serialized_evidence(tmp_path):

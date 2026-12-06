@@ -81,6 +81,30 @@ def min_max_gradient(value):
     return result
 
 
+def particle_shape_evidence(module):
+    # Keep a bounded subset of the serialized shape definition, not arbitrary
+    # module payloads, curves, or geometry referenced by this module.
+    scalars = (
+        "enabled", "type", "angle", "length", "radiusThickness", "donutRadius",
+        "placementMode", "alignToDirection", "randomDirectionAmount",
+        "sphericalDirectionAmount", "randomPositionAmount", "radius", "arc",
+    )
+    result = {key: module[key] for key in scalars if isinstance(module.get(key), (bool, int, float))}
+    for key, fields in (
+        ("boxThickness", ("x", "y", "z")), ("m_Position", ("x", "y", "z")),
+        ("m_Rotation", ("x", "y", "z")), ("m_Scale", ("x", "y", "z")),
+        ("radius", ("value", "mode", "spread")), ("arc", ("value", "mode", "spread")),
+    ):
+        value = module.get(key)
+        if isinstance(value, dict):
+            result[key] = {
+                field: value[field]
+                for field in fields
+                if isinstance(value.get(field), (bool, int, float))
+            }
+    return result
+
+
 def particle_properties(reader, package):
     raw = reader.parse_as_dict()
     initial = raw["InitialModule"]
@@ -118,6 +142,8 @@ def particle_properties(reader, package):
         "distance_emission_rate": min_max_curve(emission.get("rateOverDistance")),
         "emission_bursts": emission.get("m_Bursts", emission.get("bursts")),
     }
+    if "ShapeModule" in modules:
+        result["shape_module"] = particle_shape_evidence(raw["ShapeModule"])
     if initial.get("size3D"):
         result["start_size_y"] = min_max_curve(initial.get("startSizeY"))
         result["start_size_z"] = min_max_curve(initial.get("startSizeZ"))
