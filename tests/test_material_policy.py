@@ -60,3 +60,35 @@ def test_nonfinite_material_vectors_are_held_before_publication(field):
             textures={"_MainTex": slot}, floats={}, ints={}, colors=colors,
             keywords=[], render_queue=-1, preview=True, resolve_texture=resolve,
         )
+
+
+@pytest.mark.parametrize(
+    ("shader", "expected_tint", "expected_slots"),
+    [
+        ("Unlit/Texture", (1, 1, 1, 1), [("_MainTex", "packed")]),
+        ("Unlit/Color", (.125, .5, .75, 1), []),
+    ],
+)
+def test_builtin_unlit_uses_only_shader_declared_base_inputs(shader, expected_tint, expected_slots):
+    # Saved properties can survive a shader change. The built-in texture
+    # pass reads _MainTex only; the built-in color pass reads _Color only.
+    texture = {"reference": [0, "1"], "scale": [2, 1], "offset": [.25, 0]}
+    color = (.125, .5, .75, 1)
+    calls = []
+
+    def resolve(slot, usage="color"):
+        calls.append((slot, usage))
+        return {"image": "fixture", "scale": texture["scale"], "offset": texture["offset"]}
+
+    plan = plan_material(
+        "id", "surface", shader, "shader-id",
+        textures={"_MainTex": texture}, floats={}, ints={}, colors={"_Color": color},
+        keywords=[], render_queue=-1, preview=False, resolve_texture=resolve,
+    )
+    assert plan["unlit"]
+    assert plan["approximation"] is None
+    assert plan["tint"] == expected_tint
+    assert calls == expected_slots
+    assert bool(plan["base"]) == bool(expected_slots)
+    assert plan["original"]["texture_slots"] == {"_MainTex": texture}
+    assert plan["original"]["colors"] == {"_Color": color}

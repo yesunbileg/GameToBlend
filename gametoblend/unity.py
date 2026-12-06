@@ -1,5 +1,6 @@
 """UnityPy adapter. Link source references by serialized file and PathID."""
 import math
+import posixpath
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 from struct import error as StructError
@@ -37,6 +38,7 @@ UNSUPPORTED_TYPES = {"Texture2DArray": "Textures", "Cubemap": "Textures", "Terra
 DISCOVERY_READ_ERRORS = (ValueError, EOFError, StructError, TypeTreeError)
 STREAMED_SCENE_MARKER = "m_IsStreamedSceneAssetBundle"
 STREAMED_SCENE_CODE = "unsupported_unity_streamed_scene"
+SHADOW_CAST_OFF = 0
 SHADOWS_ONLY = 3  # UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly
 
 # Unity's packed order IDs are XYZ, XZY, YZX, YXZ, ZXY, ZYX. Blender uses the swapped Y/Z basis.
@@ -138,11 +140,47 @@ def validate_wave(data):
         raise Hold("WAV has no populated waveform data chunk")
 
 
+def validate_ogg(data):
+    """Check complete Ogg page framing (RFC 3533), without decoding packets."""
+    pos = 0
+    active = set()
+    has_payload = False
+    while pos < len(data):
+        header_end = pos + 27
+        if header_end > len(data):
+            raise Hold("Ogg has an incomplete page header")
+        if data[pos:pos + 5] != b"OggS\x00":
+            raise Hold("Ogg page capture pattern or version is invalid")
+        flags = data[pos + 5]
+        serial = data[pos + 14:pos + 18]
+        table_end = header_end + data[pos + 26]
+        if table_end > len(data):
+            raise Hold("Ogg has an incomplete page segment table")
+        page_end = table_end + sum(data[header_end:table_end])
+        if page_end > len(data):
+            raise Hold("Ogg page payload extends beyond the original resource")
+        if flags & 0x02:  # Beginning of logical bitstream
+            if serial in active:
+                raise Hold("Ogg repeats a beginning-of-stream page")
+            active.add(serial)
+        elif serial not in active:
+            raise Hold("Ogg logical bitstream has no beginning-of-stream page")
+        if flags & 0x04:  # End of logical bitstream
+            active.remove(serial)
+        has_payload |= page_end > table_end
+        pos = page_end
+    if active:
+        raise Hold("Ogg logical bitstream has no end-of-stream page")
+    if not has_payload:
+        raise Hold("Ogg has no populated page payload")
+
+
 def audio_suffix(data):
     if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
         validate_wave(data)
         return ".wav"
     if data.startswith(b"OggS"):
+        validate_ogg(data)
         return ".ogg"
     if data.startswith((b"FSB4", b"FSB5")):
         return ".fsb"
@@ -254,18 +292,31 @@ class UnityGraph:
         if file_id:
             if file_id <= 0 or file_id > len(serial.externals):
                 raise Hold(f"Invalid external file index {file_id} for PathID {path_id}")
-            basename = serial.externals[file_id - 1].path.replace("\\", "/").rsplit("/", 1)[-1]
+            authored = serial.externals[file_id - 1].path
+            external = authored.replace("\\", "/")
+            basename = external.rsplit("/", 1)[-1]
             options = self.serialized[basename.casefold()]
-            if serial.parent is self.env:
+            if serial.parent is self.env and external.startswith(("./", "../")):
+                # These are explicit filesystem paths, not Unity archive aliases.
+                # Match only indexed loose files and never fall back to a namesake.
+                label = authored
                 parent = PurePosixPath(self.sources[serial][0]).parent
-                siblings = [item for item in options if item.parent is self.env
-                            and PurePosixPath(self.sources[item][0]).parent == parent]
+                target = posixpath.normpath(posixpath.join(parent, external))
+                if target == ".." or target.startswith("../"):
+                    raise Hold(f"External Unity file {authored} leaves the source root for PathID {path_id}")
+                options = [item for item in options if item.parent is self.env and self.sources[item] == (target,)]
             else:
-                siblings = [item for item in options if item.parent is serial.parent]
-            if siblings:
-                options = siblings
+                label = basename
+                if serial.parent is self.env:
+                    parent = PurePosixPath(self.sources[serial][0]).parent
+                    siblings = [item for item in options if item.parent is self.env
+                                and PurePosixPath(self.sources[item][0]).parent == parent]
+                else:
+                    siblings = [item for item in options if item.parent is serial.parent]
+                if siblings:
+                    options = siblings
             if len(options) != 1:
-                raise Hold(f"Missing or ambiguous external Unity file {basename} for PathID {path_id}")
+                raise Hold(f"Missing or ambiguous external Unity file {label} for PathID {path_id}")
             serial = options[0]
         reader = serial.objects.get(path_id)
         if reader is None or (expected and reader.type.name != expected):
@@ -512,28 +563,52 @@ class Package:
             } for slot, item in texenvs.items()
         }
 
+        sampling_preview = []
+
         def resolve_texture(slot, usage="color"):
             # Compiled normal payloads can use platform-specific swizzles.
             if usage == "normal":
                 return None
             texture, image_id = self.target(reader, slot, texenvs[slot].m_Texture, "Texture2D")
+            tex = self.graph.get(texture)
+            mode = tex.m_TextureSettings.m_FilterMode
+            label = f"Texture2D PathID {texture.path_id} bound to {slot} uses m_FilterMode={mode}"
+            if mode not in {0, 1, 2}:
+                raise Hold(f"{label}: unknown filter mode")
+            base_mip_preview = False
+            if mode == 2:
+                # A single level has no cross-mip interpolation. Otherwise the
+                # staged base image cannot preserve Unity's authored mip blend.
+                single_mip = tex.m_MipCount == 1 or (tex.m_MipCount is None and tex.m_MipMap is False)
+                base_mip_preview = not single_mip or bool(tex.m_MipsStripped)
+                if base_mip_preview and not self.cache.material_preview:
+                    raise Hold(f"{label}: trilinear mip filtering is not preserved")
             image = self.cache.texture(texture)
             if image.get("stream"):
                 self.refs[image_id]["stream"] = image["stream"]
             if image["wrap"] not in {0, 1}:
                 raise Hold(f"Texture {image['name']!r} uses unsupported wrap settings")
+            if base_mip_preview:
+                sampling_preview.append(f"{label}: Blender uses Linear on the base mip only; Unity trilinear sampling is not reconstructed")
+                image_id += "-base-mip-preview"
+                image = image | {"id": image_id, "filter": 1, "source_filter": mode}
             if usage == "packed":
                 image_id += "-packed"
                 image = image | {"id": image_id, "alpha_mode": "CHANNEL_PACKED"}
             self.images[image_id] = image
             return {"image": image_id, "scale": textures[slot]["scale"], "offset": textures[slot]["offset"]}
 
-        self.materials[uid] = plan_material(
+        planned = plan_material(
             uid, material.m_Name, name, shader_id, textures=textures, floats=floats, ints=ints, colors=colors,
             keywords=keywords.split() if isinstance(keywords, str) else keywords,
             render_queue=material.m_CustomRenderQueue, preview=self.cache.material_preview,
             resolve_texture=resolve_texture, shader_properties=shader_properties,
         )
+        if sampling_preview:
+            if planned["approximation"] is None:
+                planned["approximation"] = {"reasons": []}
+            planned["approximation"]["reasons"].extend(dict.fromkeys(sampling_preview))
+        self.materials[uid] = planned
 
     def visit(self, reader, parent=None, active=True, runtime_controlled=False):
         item = self.graph.get(reader)
@@ -589,12 +664,21 @@ class Package:
                     if not all(map(math.isfinite, (light.m_Intensity, light.m_Range))):
                         raise Hold("Source Light intensity or range is not finite")
                     self.link(game_object, "light_component", comp)
+                    # Unity can serialize m_Enabled as a byte. Preserve it
+                    # without guessing an on/off state from other values.
+                    enabled_raw = int(light.m_Enabled)
+                    enabled = bool(enabled_raw) if enabled_raw in (0, 1) else None
                     self.lights.append({
                         "source": self.graph.reference(comp), "owner": self.graph.reference(game_object),
                         "transform": uid, "type": int(light.m_Type), "color": values(light.m_Color, "rgba"),
                         "intensity": light.m_Intensity, "range": light.m_Range,
-                        "enabled_component": bool(light.m_Enabled), "active_in_hierarchy": node["active"],
+                        "enabled_component_raw": enabled_raw, "enabled_component": enabled,
+                        "active_self": node["active_self"], "active_in_hierarchy": node["active"],
+                        "initial_serialized_gate": enabled if node["active"] else False,
                     })
+                    if enabled is None:
+                        self.issues.append(f"{label}: non-binary m_Enabled={enabled_raw}; "
+                                           "initial component state is not verified")
                     self.issues.append(f"{label}: Unity lighting and runtime on/off are not verified")
                 except Exception as exc:
                     self.issues.append(f"{label}: {error_text(exc)}")
@@ -623,11 +707,16 @@ class Package:
     def renderer(self, reader, node, game_object, components, renderer_id, *, shadow_candidate=False):
         obj = self.require_owner(reader, game_object)
         self.lod_renderers.add(renderer_id)
-        if getattr(obj, "m_CastShadows", None) == SHADOWS_ONLY:
+        cast_shadows = getattr(obj, "m_CastShadows", None)
+        if cast_shadows == SHADOWS_ONLY:
             ref = self.graph.reference(reader)
             raise Hold(f"{ref['file']} {reader.type.name} PathID {ref['path_id']} uses m_CastShadows=3 "
                        "(ShadowsOnly): no verified Blender mapping that hides the surface from the camera "
                        "while retaining cast shadows")
+        if cast_shadows is not None and cast_shadows not in {SHADOW_CAST_OFF, 1, 2}:
+            ref = self.graph.reference(reader)
+            raise Hold(f"{ref['file']} {reader.type.name} PathID {ref['path_id']} has unknown "
+                       f"m_CastShadows={cast_shadows}")
         batch = getattr(obj, "m_StaticBatchInfo", None)
         if ((batch and batch.subMeshCount) or getattr(obj, "m_SubsetIndices", None)
                 or getattr(obj, "m_AdditionalVertexStreams", None) or getattr(obj, "m_EnlightenVertexStream", None)):
@@ -720,6 +809,7 @@ class Package:
         node["renderers"].append({
             "id": renderer_id, "mesh": mesh_id, "materials": materials,
             "component_enabled": bool(obj.m_Enabled),
+            "cast_shadows_mode": int(cast_shadows) if cast_shadows is not None else None,
             "morph_only": morph_only,
             "enabled": bool(obj.m_Enabled and node["active"]), "skin": skin, "blend_weights": shape_weights,
         })
@@ -813,8 +903,13 @@ class Package:
             if uid in members:
                 renderer["lod_visible"] = uid not in owners or uid in visible
                 renderer["enabled"] &= renderer["lod_visible"]
-        if groups and renderers and not any(r.get("lod_visible", True) for r in renderers):
-            self.issues.append("No LOD level 0 or independent source renderer is available for a static thumbnail")
+        # Membership alone does not make geometry visible: the renderer
+        # component and its GameObject ancestor chain must also be enabled.
+        # Otherwise the thumbnail fallback would unhide geometry that remains
+        # hidden in the saved LOD asset.
+        if groups and renderers and not any(r["enabled"] for r in renderers):
+            self.issues.append("No initially visible LOD level 0 or independent source renderer "
+                               "is available for a static thumbnail")
         return groups
 
     def original_animations(self):
@@ -933,14 +1028,17 @@ class Package:
         for uid, node in self.nodes.items():
             children[node["parent"]].append((uid, node["name"]))
         paths = defaultdict(list)
-        paths[0].append((root_id, ""))
-        stack = [(root_id, "")]
+        paths[0].append((root_id, "", True))
+        stack = [(root_id, "", True)]
         while stack:
-            parent, prefix = stack.pop()
+            parent, prefix, parent_valid = stack.pop()
             for uid, name in children[parent]:
                 path = f"{prefix}/{name}" if prefix else name
-                paths[crc32(path.encode("utf-8"))].append((uid, path))
-                stack.append((uid, path))
+                valid = parent_valid and bool(name) and "/" not in name
+                # Keep ambiguous aliases in the lookup so they cannot be
+                # mistaken for a wholly unrelated/unbound packed take.
+                paths[crc32(path.encode("utf-8"))].append((uid, path, valid))
+                stack.append((uid, path, valid))
 
         unbound = {}
         # Only an entirely unbound, otherwise supported Transform take can be
@@ -978,7 +1076,10 @@ class Package:
             if len(matches) != 1:
                 raise Hold(f"Clip {clip.m_Name!r} path 0x{path_hash:08x} matches {len(matches)} Transforms "
                            "under its source Animator")
-            node, source_path = matches[0]
+            node, source_path, valid = matches[0]
+            if not valid:
+                raise Hold(f"Clip {clip.m_Name!r} path 0x{path_hash:08x} matches ambiguous hierarchy "
+                           "path segments under its source Animator")
             if kind == 1:
                 if (target.attribute & 0xffffffff != crc32(b"m_IsActive") or target.customType != 0
                         or node == root_id or len(keys) != 1
@@ -1273,6 +1374,10 @@ class UnityCache:
             try:
                 if selection["Mesh"] and (kind == "SkinnedMeshRenderer" or kind == "MeshFilter" and "MeshRenderer" in kinds):
                     pointers, target = (graph.get(component).m_Mesh,), "Mesh"
+                elif selection["Mesh"] and kind == "ParticleSystemRenderer":
+                    renderer = graph.get(component)
+                    pointers = tuple(getattr(renderer, field, None) for field in ("m_Mesh", "m_Mesh1", "m_Mesh2", "m_Mesh3"))
+                    target = "Mesh"
                 elif selection["AnimationClip"] and kind == "Animation":
                     pointers, target = legacy_clip_pointers(graph.get(component)), "AnimationClip"
                 elif selection["AnimationClip"] and kind == "Animator":
@@ -1320,7 +1425,7 @@ class UnityCache:
                 path = self.stage / "images" / f"{uid}.exr"
                 write_rgba_half(path, texture, reader)
                 alpha_mode = "CHANNEL_PACKED"
-            elif texture.m_TextureFormat in {TextureFormat.RGBAFloat, TextureFormat.RGBA64}:
+            elif texture.m_TextureFormat in {TextureFormat.RGBAFloat, TextureFormat.RGBA64, TextureFormat.RGB48}:
                 path = self.stage / "images" / f"{uid}.exr"
                 write_rgba_precision(path, texture, reader)
                 alpha_mode = "CHANNEL_PACKED"
@@ -1439,7 +1544,16 @@ class UnityCache:
             if any(len(items) > 1 for items in (*graph.serialized.values(), *graph.resources.values())):
                 raise Hold("Sprite has potentially ambiguous serialized or streamed dependencies")
             source = graph.resolve(item.m_RD.texture, "Texture2D")
-            self.texture(source)
+            source_size = self.texture(source)["size"]
+            # For rectangular render data, Pillow would silently pad outside
+            # the texture or round fractional coordinates. Neither is source data.
+            if item.m_RD.settingsRaw & 0b10:  # SpriteSettings.packingMode == Rectangle
+                rect = values(item.m_RD.textureRect, ("x", "y", "width", "height"))
+                if any(not math.isfinite(v) or v < 0 or v != int(v) for v in rect):
+                    raise Hold("Sprite rectangle must use non-negative integer pixel coordinates")
+                x, y, w, h = rect
+                if not w or not h or x + w > source_size[0] or y + h > source_size[1]:
+                    raise Hold("Sprite rectangle is empty or extends beyond the declared texture")
             alpha = None
             if item.m_RD.alphaTexture:
                 alpha = graph.resolve(item.m_RD.alphaTexture, "Texture2D")

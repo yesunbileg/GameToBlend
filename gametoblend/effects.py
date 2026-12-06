@@ -5,6 +5,7 @@ from .common import Hold, error_text
 
 
 EFFECT_RENDERERS = {"ParticleSystemRenderer", "LineRenderer", "TrailRenderer"}
+SHADOWS_ONLY = 3  # UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly
 
 
 def source_value(value):
@@ -125,7 +126,7 @@ def particle_properties(reader, package):
 
 def line_parameters(raw):
     parameters = raw.get("m_Parameters") or {}
-    return {
+    result = {
         "width_multiplier": parameters.get("widthMultiplier"),
         "width_curve": source_curve(parameters.get("widthCurve")),
         "color_gradient": gradient(parameters.get("colorGradient", raw.get("m_Colors"))),
@@ -139,6 +140,9 @@ def line_parameters(raw):
         "texture_mode": parameters.get("textureMode"),
         "generate_lighting_data": parameters.get("generateLightingData"),
     }
+    if "textureScale" in parameters:
+        result["texture_scale"] = vector(parameters["textureScale"], "xy")
+    return result
 
 
 def source_material_slots(package, renderer, record):
@@ -189,12 +193,26 @@ def particle_mesh_slots(package, renderer, raw, record):
     return slots
 
 
+def valid_line_key_weights(key):
+    mode = key.get("weightedMode", 0)
+    if mode not in {0, 1, 2, 3}:  # Unity WeightedMode: None, In, Out, Both
+        return False
+    for bit, field in ((1, "inWeight"), (2, "outWeight")):
+        if mode & bit:
+            weight = key.get(field)
+            if weight is None or not 0 <= weight <= 1:
+                return False
+    return True
+
+
 def static_line_size_and_color(parameters):
     curve = parameters["width_curve"]
     keys = curve["keys"] if curve else []
+    # At zero slopes and equal key values, all Bézier control points have
+    # the same ordinate. Valid tangent weights can shift only their times.
     if (not keys or parameters["width_multiplier"] is None
             or any(key["value"] != keys[0]["value"] or key["inSlope"] or key["outSlope"]
-                   or key.get("weightedMode") for key in keys)
+                   or not math.isfinite(key["time"]) or not valid_line_key_weights(key) for key in keys)
             or (len(keys) > 1 and (keys[0]["time"] > 0 or keys[-1]["time"] < 1))
             or any(left["time"] >= right["time"] for left, right in zip(keys, keys[1:]))):
         raise Hold("LineRenderer width is not constant on the source interval")
@@ -239,6 +257,9 @@ def line_mesh(package, reader, node, effect, runtime_controlled):
     if (not all(math.isfinite(co) for point in positions for co in point)
             or not math.isclose(positions[0][2], positions[1][2], abs_tol=1e-6)):
         raise Hold("LineRenderer segment does not lie in the local XY alignment plane")
+    u_scale, v_scale = properties.get("texture_scale", [1, 1])
+    if not math.isfinite(u_scale) or not math.isfinite(v_scale):
+        raise Hold("LineRenderer texture scale is not finite")
     width, color = static_line_size_and_color(properties)
     start, end = positions
     dx, dy = end[0] - start[0], end[1] - start[1]
@@ -266,7 +287,7 @@ def line_mesh(package, reader, node, effect, runtime_controlled):
     package.meshes[mesh_id] = {
         "id": mesh_id, "name": node["name"], "vertices": points, "faces": [[0, 1, 2], [0, 2, 3]],
         "slots": [0, 0], "submeshes": 1, "normals": None, "colors": [color] * 4, "tangents": None, "blend_shapes": [],
-        "uvs": {"UV0": [[0, 0], [1, 0], [1, 1], [0, 1]]},
+        "uvs": {"UV0": [[0, 0], [u_scale, 0], [u_scale, v_scale], [0, v_scale]]},
     }
     node["renderers"].append({
         "id": uid, "mesh": mesh_id, "materials": [material_id], "skin": None, "enabled": effect["initially_enabled"],
@@ -340,6 +361,13 @@ def capture_effect(package, game_object, reader, node, components, runtime_contr
                        "point birth times and positions, and baked width and color for those points as they age")
         properties.update(world_space=raw.get("m_UseWorldSpace"), loop=raw.get("m_Loop"),
                           positions=[vector(position, "xyz") for position in raw.get("m_Positions", [])])
+        if "m_CastShadows" in raw:
+            effect["source_renderer_settings"] = {"cast_shadows_mode": raw["m_CastShadows"]}
+        if raw.get("m_CastShadows") == SHADOWS_ONLY:
+            ref = effect["source"]
+            raise Hold(f"{ref['file']} LineRenderer PathID {ref['path_id']} uses m_CastShadows=3 "
+                       "(ShadowsOnly): no verified Blender mapping that hides the surface from the camera "
+                       "while retaining cast shadows")
         line_mesh(package, reader, node, effect, runtime_controlled)
     except Exception as exc:
         effect["reasons"].append(error_text(exc))

@@ -32,7 +32,7 @@ GUI-г Linux desktop эсвэл VM-ийн график терминалаас а
 | --- | --- |
 | READY | Засварлах `.blend`, packed texture, preview, Asset Browser catalog, эхийн холбоос, QA |
 | PREVIEW | Ойролцоо material эсвэл FBX-ээс хөрвүүлсэн засварлах `.blend` ба хийсэн шалгалтын тайлан |
-| FILE | PNG texture/sprite, RGBAHalf-ийн EXR, `.unitypackage`-ийн эх зураг эсвэл эх audio/font формат. Ижил байттай payload нэг файлд хадгалагдана |
+| FILE | PNG texture/sprite, дэмжигдсэн өндөр нарийвчлалтай texture-ийн EXR, `.unitypackage`-ийн эх зураг эсвэл эх audio/font формат. Ижил байттай payload нэг файлд хадгалагдана |
 | INDEXED | Эхийн material болон холбоосын бүртгэл |
 | HOLD | Дутуу холбоос, танигдаагүй формат, дэмжигдээгүй шинж эсвэл QA алдааны JSON тайлан |
 
@@ -110,6 +110,8 @@ Unity `Light` компоненттой бол индекс, `HOLD` тайлан�
 GUI дээр **Ойролцоо material** сонгох эсвэл CLI-д `--material-preview` нэмнэ. Эх файлын танигдах өнгө, base texture, metallic болон smoothness-ийг Blender-ийн Principled BSDF-д холбоно. Ойролцоолсон файл `PREVIEW/`-д хадгалагдаж, `asset_index.json`-д ашигласан болон холбоогүй texture slot-ууд бичигдэнэ. `_Color_Tint`, `_ColorTint`, `_Base_Texture` зэрэг property-г танина. Эх tint-тэй emission-ийг Principled BSDF-д өөрийн UV scale, offset, strength-аар холбоно. Дэмжигдсэн Standard болон URP Lit cutout нь эхийн tint alpha, texture alpha, cutoff-ийг ашиглана. Шалгагдаагүй opacity горимыг material-ийн `PREVIEW` тайланд бичнэ. `WzCoreWar`-ийн property төрөл эх shader-ээс батлагдаагүй бол хуучин Standard өнгө, emission-ийг таахгүй, `HOLD` гэж тэмдэглэнэ.
 
 
+Олон mip түвшинтэй compiled texture-ийн trilinear шүүлт эхээрээ хадгалагдахгүй бол үндсэн горим `HOLD` өгнө. `--material-preview` асаасан үед Blender хамгийн өндөр нарийвчлалтай үндсэн mip-ийг Linear шүүлтээр харуулж, энэ ялгааг `PREVIEW` тайланд бичнэ. Тусад нь гаргах эхийн үндсэн зураг өөрчлөгдөхгүй.
+
 ## Unity editor package ба FBX
 
 Unity-ээс экспортолсон `.unitypackage` доторх material, shader, texture-г GUID-аар индексжүүлнэ. Багц дотор FBX байвал шууд уншина. Тусдаа FBX-үүдтэй бол GUI дээр **SourceFiles (unitypackage)** хавтсыг сонго.
@@ -159,6 +161,8 @@ Blender эхлээд FBX-ийг импортлоод material-уудыг хол�
 - Native Unity Action-тай Collection-ийг өөр FPS-тэй scene-д Append хийсэн бол [Source хугацааг тааруулах заавар](docs/native-collection-retime.md)-ыг дагана. Blender өөрөө frame-ийг секундээр хөрвүүлдэггүй. Энэ үйлдэл тусдаа суулгах, гараар дуудах add-on; `.blend` дотор автоматаар ажиллах код агуулаагүй.
 - FBX-ийн эхний Action идэвхтэй хэвээр. Эзэмшигч нь батлагдсан нэмэлт take-ууд Collection-ийн Object эсвэл rig-тэй mute хийсэн NLA track-аар хамт хадгалагдана. Тухайн Action-ийг тусад нь тоглуулахдаа идэвхтэй Action-ийг салгаад, сонгосон track-аа unmute хийнэ. Эзэмшигч нь батлагдахгүй Action-ийг таамгаар холбохгүй.
 - Unity-ийн 3D/4D UV сувгийн XY нь UV layer, Z/W нь `UVn_Z` / `UVn_W` float mesh attribute байна. Эх хэлбэрийг бүрэн хэмжиж хадгалах боломжгүй бол тухайн сувгийг нэрлэн `HOLD` тайлагнана.
+- Native Unity mesh renderer-ийн `Cast Shadows = Off` тохиргоог renderer бүрээр хадгална. Нэг material хуваалцдаг `On` renderer өөрчлөгдөхгүй. Шалгалт нь Blender-ийн EEVEE ба Cycles-ийн сүүдэр болон камерын харагдацыг тусад нь үзнэ; Unity runtime-ийн бүх нөхцөл батлагдсан гэсэн үг биш.
+- URP Lit-ийн эхэд бичигдсэн `_Cull = Off` нь хоёр талаас харагдана. `Front`/ `Back` нь үндсэн горимд `HOLD`; `--material-preview`-ээр зөвхөн render дээрх нүүрний чиглэлийг харуулна. Сүүдэр, depth pass, Solid/Workbench болон эхэд `_Cull` байхгүй үеийн төлөв баталгаажаагүй.
 - `ShadowsOnly` renderer камерын харагдац болон сүүдрийг хамтад нь батлах mapping байхгүй тул `HOLD`. Унтраалттай skinned renderer-ийн rig, skin weights, Action-ийг хадгалж, viewport/render-д харагдуулахгүй.
 - `.unitypackage` доторх FBX ба `SourceFiles` дахь нэмэлт FBX-ийг хамтад нь индексжүүлнэ. Ижил нэртэй өөр payload эсвэл өөр материалын холболтыг зөрчил гэж мэдээлнэ.
 - `.blend`, preview PNG хоёул Blender-ийн баталгаажуулсан SHA-256-тай таарч байж нийтлэгдэнэ. GUI-ийн `INPUT` мөр нь эх файлын оношлогоо бөгөөд READY/HOLD asset тоонд орохгүй. GUI ажиллуулахад Python Tk шаардлагатай.

@@ -27,6 +27,7 @@ MAX_TAR_METADATA_BYTES = 64 * 1024
 MAX_TAR_TOTAL_METADATA_BYTES = 32 * 1024 * 1024
 MAX_TAR_METADATA_CHAIN = 16
 MAIN_TEXTURE_FILE_ID = "2800000"
+MAIN_SHADER_FILE_ID = "4800000"
 
 
 class UnityYamlLoader(yaml.BaseLoader):
@@ -315,6 +316,11 @@ class Materials:
         if (shader_guid, shader_id) == BUILTIN_STANDARD:
             shader = "Standard"
         elif self.package.assets.get(shader_guid, PurePosixPath()).suffix.casefold() == ".shader":
+            if shader_id != MAIN_SHADER_FILE_ID:
+                raise Hold(f"Shader GUID {shader_guid} FileID {shader_id} does not identify a supported main Shader")
+            meta = unity_yaml(self.package.require_text(self.records, shader_guid, "asset.meta"))
+            if str(meta.get("guid", "")).casefold() != shader_guid:
+                raise Hold(f"Shader metadata GUID disagrees with package GUID {shader_guid}")
             code = self.package.require_text(self.records, shader_guid, "asset")
             declaration = re.search(rb'(?m)^\s*Shader\s+"([^"\r\n]+)"', code)
             if declaration:
@@ -507,6 +513,19 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
         _, order = model_orders[bool(guid)]
         return {mesh: slots for (prefab, mesh), slots in order.items() if prefab == path.stem}
 
+    def alias_assignments_agree(guid, path, external_path):
+        packaged = material_assignments(guid, path)
+        companion = material_assignments(None, external_path)
+        if packaged == companion:
+            return True
+        # Called only after verifying the two payloads match. A case-renamed
+        # companion is another location for the same FBX, not a second prefab
+        # in their one shared list. Keep the embedded model's exact declarations;
+        # do not use this rule across separate lists or explicit alias entries.
+        return (model_orders[True] is model_orders[False]
+                and path.stem != external_path.stem
+                and bool(packaged) and not companion)
+
     models, rejected, aliases = sorted(missing_models), {}, {}
     for name, sources in model_groups.items():
         if len(sources) <= 1:
@@ -529,7 +548,7 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
                     reason += "; could not verify the embedded FBX payload"
                 elif digest != external_digest:
                     reason += "; embedded and companion FBX have different bytes"
-                elif material_assignments(guid, path) != material_assignments(None, external_path):
+                elif not alias_assignments_agree(guid, path, external_path):
                     reason += "; exact bytes but different MaterialList assignments"
                 else:
                     models.append(sources[0])

@@ -6,7 +6,7 @@ import pytest
 from UnityPy.enums import BuildTarget, TextureFormat
 
 from gametoblend.common import Hold
-from gametoblend.textures import write_rgba_precision
+from gametoblend.textures import write_rgba_half, write_rgba_precision
 
 
 def texture_and_reader(payload, *, width=2, height=2, count=1, **overrides):
@@ -60,5 +60,19 @@ def test_nonfinite_float_never_replaces_existing_output(tmp_path):
     path.write_bytes(b"previous")
     with pytest.raises(Hold, match="non-finite value in source row 0"):
         write_rgba_precision(path, texture, reader)
+    assert path.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_half_never_replaces_existing_output(tmp_path, invalid):
+    # Put the malformed pixel in the last scanline written so detecting it
+    # after a valid row cannot publish a partial EXR over the old file.
+    payload = struct.pack("<16e", invalid, *([1] * 15))
+    texture, reader = texture_and_reader(payload, m_TextureFormat=TextureFormat.RGBAHalf)
+    path = tmp_path / "encoded.exr"
+    path.write_bytes(b"previous")
+    with pytest.raises(Hold, match="non-finite value in source row 0"):
+        write_rgba_half(path, texture, reader)
     assert path.read_bytes() == b"previous"
     assert list(tmp_path.iterdir()) == [path]

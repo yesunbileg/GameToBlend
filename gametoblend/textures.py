@@ -1,6 +1,9 @@
 """Write supported linear Unity texture data as OpenEXR scanlines."""
 from array import array
+from pathlib import Path
 from struct import pack
+from sys import byteorder
+from tempfile import NamedTemporaryFile
 
 from UnityPy.enums import BuildTarget, TextureFormat
 
@@ -38,19 +41,35 @@ def write_rgba_half(path, texture, reader):
         attribute(b"screenWindowWidth", b"float", pack("<f", 1)),
         b"\0",
     ))
-    with path.open("wb") as target:
-        target.write(header)
-        first_scanline = len(header) + 8 * height
-        for y in range(height):
-            target.write(pack("<Q", first_scanline + y * (8 + row_size)))
-        for y in range(height):
-            # Unity interleaves RGBA from the bottom row. OpenEXR stores planar channels from the top.
-            start = (height - y - 1) * row_size
-            row = array("H")
-            row.frombytes(source[start:start + row_size])
-            target.write(pack("<ii", y, row_size))
-            for _, component in channel_order:
-                target.write(row[component::4].tobytes())
+    path = Path(path)
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as target:
+            temporary = Path(target.name)
+            target.write(header)
+            first_scanline = len(header) + 8 * height
+            for y in range(height):
+                target.write(pack("<Q", first_scanline + y * (8 + row_size)))
+            for y in range(height):
+                # Unity interleaves RGBA from the bottom row. OpenEXR stores planar channels from the top.
+                source_row = height - y - 1
+                start = source_row * row_size
+                row = array("H")
+                row.frombytes(source[start:start + row_size])
+                if byteorder != "little":
+                    row.byteswap()
+                if any((word & 0x7c00) == 0x7c00 for word in row):
+                    raise Hold(f"RGBAHalf Texture2D PathID {reader.path_id} has a non-finite value in source row {source_row}")
+                target.write(pack("<ii", y, row_size))
+                for _, component in channel_order:
+                    plane = row[component::4]
+                    if byteorder != "little":
+                        plane.byteswap()
+                    target.write(plane)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def write_rgba_precision(path, texture, reader):

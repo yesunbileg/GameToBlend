@@ -2,11 +2,24 @@ import queue
 import subprocess
 import threading
 import tkinter as tk
+from itertools import islice
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .isolation import blender_executable
 from .pipeline import run
+
+
+def result_rows(index):
+    for entry in index["entries"]:
+        reasons = entry.get("reasons", []) + entry.get("preview_reasons", [])
+        for mapping in entry.get("material_approximations", []):
+            reasons.extend(mapping.get("reasons", []))
+        details = " · ".join(dict.fromkeys(filter(None, [entry.get("file"), *reasons])))
+        yield (entry["name"], entry["status"], details), entry
+    for diagnostic in index.get("input_diagnostics", []):
+        details = f"{diagnostic['reason']} · {diagnostic['code']}"
+        yield (diagnostic["source"], "INPUT", details), {"report": "asset_index.json"}
 
 
 class Window(ttk.Frame):
@@ -25,6 +38,8 @@ class Window(ttk.Frame):
         self.status = tk.StringVar(value="Unity-ийн файл эсвэл хавтас сонго.")
         self.library = None
         self.entries = {}
+        self.blender_processes = {}
+        self.pending_results = None
         self.running = False
         self.pack(fill="both", expand=True)
         self.columnconfigure(1, weight=1)
@@ -115,6 +130,8 @@ class Window(ttk.Frame):
 
     def poll(self):
         for _ in range(40):
+            if self.pending_results is not None:
+                break
             try:
                 kind, payload = self.events.get_nowait()
             except queue.Empty:
@@ -122,31 +139,33 @@ class Window(ttk.Frame):
             if kind == "progress":
                 self.status.set(payload)
                 continue
-            self.running = False
-            self.start_button.configure(state="normal")
             if kind == "error":
+                self.running = False
+                self.start_button.configure(state="normal")
                 self.status.set(payload)
                 messagebox.showerror("Unity → Blender", payload, parent=self.root)
                 continue
             self.library, index = payload
             self.open_button.configure(state="normal")
-            for entry in index["entries"]:
-                reasons = entry.get("reasons", []) + entry.get("preview_reasons", [])
-                for mapping in entry.get("material_approximations", []):
-                    reasons.extend(mapping.get("reasons", []))
-                details = " · ".join(dict.fromkeys(filter(None, [entry.get("file"), *reasons])))
-                row = self.tree.insert("", "end", values=(entry["name"], entry["status"], details))
-                self.entries[row] = entry
             diagnostics = index.get("input_diagnostics", [])
-            for diagnostic in diagnostics:
-                source = diagnostic["source"]
-                details = f"{diagnostic['reason']} · {diagnostic['code']}"
-                row = self.tree.insert("", "end", values=(source, "INPUT", details))
-                self.entries[row] = {"report": "asset_index.json"}
             counts = [f"{key} {count}" for key, count in index["summary"].items()]
             if diagnostics:
                 counts.append(f"INPUT {len(diagnostics)}")
-            self.status.set(" · ".join(counts) + f"   |   {self.library}")
+            self.pending_results = result_rows(index), " · ".join(counts) + f"   |   {self.library}"
+            self.status.set("Үр дүнгийн жагсаалтыг харуулж байна…")
+        if self.pending_results is not None:
+            rows, final_status = self.pending_results
+            batch = list(islice(rows, 100))
+            for values, entry in batch:
+                row = self.tree.insert("", "end", values=values)
+                self.entries[row] = entry
+            if len(batch) == 100:
+                self.root.after(1, self.poll)
+                return
+            self.pending_results = None
+            self.running = False
+            self.start_button.configure(state="normal")
+            self.status.set(final_status)
         self.root.after(120, self.poll)
 
     def open_folder(self):
@@ -157,22 +176,46 @@ class Window(ttk.Frame):
         selected = self.tree.selection()
         if not self.library or not selected:
             return
-        entry = self.entries[selected[0]]
+        entry = self.entries.get(selected[0])
+        if entry is None:
+            return
         relative = entry.get("file") or entry.get("report")
         if relative:
             path = self.library / relative
+            if not path.is_file():
+                messagebox.showerror("Unity → Blender", f"Файл олдсонгүй: {path}", parent=self.root)
+                return
             if path.suffix == ".blend":
-                try:
-                    blender = blender_executable()
-                except RuntimeError as exc:
-                    messagebox.showerror("Unity → Blender", str(exc), parent=self.root)
-                    return
-                if not blender:
-                    messagebox.showerror("Unity → Blender", "Blender executable is unavailable", parent=self.root)
-                    return
-                self.open([blender, "--disable-autoexec", path])
+                self.open_blender(path)
             else:
                 self.open(["xdg-open", path])
+
+    def open_blender(self, path):
+        try:
+            key = path.resolve()
+            current = self.blender_processes.get(key)
+            if current is not None and current.poll() is None:
+                return
+            blender = blender_executable()
+            if not blender:
+                raise RuntimeError("Blender executable is unavailable")
+            process = subprocess.Popen([blender, "--disable-autoexec", path], start_new_session=True)
+        except (OSError, RuntimeError) as exc:
+            messagebox.showerror("Unity → Blender", str(exc), parent=self.root)
+            return
+
+        first_process = not self.blender_processes
+        self.blender_processes[key] = process
+        if first_process:
+            self.root.after(1000, self.poll_blender)
+
+    def poll_blender(self):
+        self.blender_processes = {
+            path: process for path, process in self.blender_processes.items()
+            if process.poll() is None
+        }
+        if self.blender_processes:
+            self.root.after(1000, self.poll_blender)
 
     def open(self, args):
         try:

@@ -17,14 +17,14 @@ export GAMETOBLEND_BLENDER=/path/to/blender
 
 Unity Standard ба URP Lit хоёулаа emission map-ийн RGB-г emission өнгөөр үржүүлдэг. `0776c4c` дээр alpha 128-д (90, 21, 106), alpha 0-д (0, 0, 0) хэмжигдсэн. `22ef217` дээр ижил шалгалтаар гурван alpha-д өнгө нь (181, 42, 213) гарсан. [Standard-ийн shader](https://github.com/TwoTailsGames/Unity-Built-in-Shaders/blob/6a63f93bc1f20ce6cd47f981c7494e8328915621/CGIncludes/UnityStandardInput.cginc#L198) · [URP Lit-ийн дуудлага](https://github.com/Unity-Technologies/Graphics/blob/03ca85dffdde4b7bc1d6870074e6f5ff9f0352a3/Packages/com.unity.render-pipelines.universal/Shaders/LitInput.hlsl#L269) · [URP-ийн пиксел уншилт](https://github.com/Unity-Technologies/Graphics/blob/03ca85dffdde4b7bc1d6870074e6f5ff9f0352a3/Packages/com.unity.render-pipelines.universal/ShaderLibrary/SurfaceInput.hlsl#L58)
 
-### RGBAFloat ба RGBA64 нарийвчлал
+### RGBAFloat, RGBA64 ба RGB48 нарийвчлал
 
-Өмнөх хувилбар UnityPy/Pillow-ийн raw mode дээр алдаа өгч, эдгээр texture Blender-д хүрдэггүй байсан. Шугаман, little-endian, swizzle хийгдээгүй 2D texture-ийн эхний mip-ийг одоо 32 битийн FLOAT OpenEXR болгон pack хийнэ. `RGBAFloat`-ийн сөрөг, 1-ээс их болон half-д тоймлогдох утгууд хадгалагдана. `RGBA64`-ийн 32768 ба 32769 нь Blender-д 0.5000076293945312 ба 0.5000228881835938 гэж тусдаа уншигдана. Өнгө ба alpha тусдаа, файлд дотор нь болон resource-д тусдаа хадгалсан өгөгдлийг шалгана. `RGBAHalf`-ийн өмнөх зам өөрчлөгдөөгүй.
+Өмнөх хувилбар UnityPy/Pillow-ийн raw mode дээр алдаа өгч, эдгээр texture Blender-д хүрдэггүй байсан. Шугаман, little-endian, swizzle хийгдээгүй 2D texture-ийн эхний mip-ийг одоо 32 битийн FLOAT OpenEXR болгон pack хийнэ. `RGBAFloat`-ийн сөрөг, 1-ээс их болон half-д тоймлогдох утгууд хадгалагдана. `RGBA64`-ийн 32768 ба 32769 нь Blender-д 0.5000076293945312 ба 0.5000228881835938 гэж тусдаа уншигдана. Өнгө ба alpha тусдаа, файлд дотор нь болон resource-д тусдаа хадгалсан өгөгдлийг шалгана. `RGB48` нь өмнө ерөнхий PNG хөрвүүлэгч рүү орж RGB сувгаа алддаг байсан. Одоо дэмжигдсэн шугаман `RGB48`-ийн гурван UNorm16 сувгийг FLOAT OpenEXR-д эхийн дарааллаар хадгалж, alpha-г 1.0 болгоно. `RGBAHalf`-ийн үндсэн mip дэх NaN эсвэл ±Inf-д `HOLD` өгч, байгаа файлыг дарж бичихгүй. Дараагийн mip түвшинг Blender-д дамжуулсан гэж үзэхгүй.
 
 Зөвхөн эхний mip-ийг экспортолно. sRGB, stripped mip, platform swizzle, хэмжээ зөрсөн эсвэл NaN/Infinity бүхий эхний mip-ийг таахгүй, `HOLD` гэж мэдээлнэ. Өмнө гаргасан файлд өөрчлөлт оруулахын тулд дахин экспортлоно.
 
 ```bash
-.venv/bin/python -m pytest -q tests/test_fidelity_audit.py tests/test_texture_precision.py tests/test_rgba64_decode.py
+.venv/bin/python -m pytest -q tests/test_fidelity_audit.py tests/test_texture_precision.py tests/test_rgba64_decode.py tests/test_rgb48_edges.py
 .venv/bin/python -m pytest -ra
 ```
 

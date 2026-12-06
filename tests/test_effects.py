@@ -13,13 +13,13 @@ def color(r, g, b, a):
     return dict(zip("rgba", (r, g, b, a), strict=True))
 
 
-def fixture(tmp_path, *, line_enabled=True):
+def fixture(tmp_path, *, line_enabled=True, line_cast_shadows=0):
     src = tmp_path / "effects.bundle"
     shader = filled(version_tree("Shader"))
     shader["m_ParsedForm"]["m_Name"] = "Unlit/Color"
     line = filled(version_tree("LineRenderer"), {
         "m_GameObject": ptr(1), "m_Enabled": line_enabled, "m_Materials": [ptr(40)],
-        "m_Positions": [vec(1, 2, 0), vec(4, 2, 0)],
+        "m_Positions": [vec(1, 2, 0), vec(4, 2, 0)], "m_CastShadows": line_cast_shadows,
     })
     parameters = line["m_Parameters"]
     parameters.update(alignment=1, widthMultiplier=0.5)
@@ -160,6 +160,27 @@ def test_particle_mesh_renderer_serialized_evidence(tmp_path):
     assert meshes[3]["pointer"]["path_id"] == "40" and "error" in meshes[3]
 
 
+@pytest.mark.parametrize("index_only", [True, False])
+def test_particle_mesh_name_selects_held_effect_owner(tmp_path, index_only):
+    from gametoblend.unity import extract
+
+    source = fixture(tmp_path)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    data = extract(source.parent, stage, {"unity-native": [source.name]},
+                   only="Particle Mesh Identity", index_only=index_only)
+    entries = {entry["name"]: entry for entry in data["entries"]}
+    entry = entries["Fixture Particle Effect"]
+    assert entry["status"] == entries["Particle Mesh Identity"]["status"] == "HOLD"
+    assert "spec" not in entry
+    assert not list((stage / "specs").iterdir())
+    effect, = entry["effects"]
+    mesh = effect["source_properties"]["renderer_meshes"][0]["source"]
+    assert mesh["path_id"] == "42"
+    assert {"from": effect["source"]["id"], "link": "particle_mesh[0]", "to": mesh["id"]} in entry["edges"]
+    assert any("Unity simulation" in reason for reason in effect["reasons"])
+
+
 @pytest.mark.parametrize("recipe", ["pack-images-v1", "pack-all-v1"])
 def test_effect_line_round_trip_and_hold_report(tmp_path, recipe, required_blender):
     source = fixture(tmp_path)
@@ -196,3 +217,24 @@ def test_disabled_line_renderer_preserves_viewport_state(tmp_path, required_blen
     status = worker([blender, "-b", "--threads", "2", "--disable-autoexec", library / line["file"],
                      "--python-exit-code", "90", "--python-expr", sample], tmp_path, log, extras=(blender.parent,))
     assert status == 0, log.read_text()
+
+
+
+@pytest.mark.parametrize("index_only", [True, False])
+def test_shadows_only_line_stays_held_without_surface_export(tmp_path, index_only):
+    from gametoblend.unity import extract
+
+    source = fixture(tmp_path, line_cast_shadows=3)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    data = extract(source.parent, stage, {"unity-native": [source.name]},
+                   only="Fixture Line Effect", index_only=index_only)
+    entry, = data["entries"]
+    effect, = entry["effects"]
+    assert entry["status"] == "HOLD", entry["status"]
+    assert effect["status"] == "HOLD"
+    assert effect["source_renderer_settings"]["cast_shadows_mode"] == 3
+    assert effect["source_properties"]["positions"] == [[1, 2, 0], [4, 2, 0]]
+    assert "spec" not in entry
+    assert not list((stage / "specs").glob("*.json"))
+    assert any("ShadowsOnly" in reason and "PathID 3" in reason for reason in effect["reasons"])

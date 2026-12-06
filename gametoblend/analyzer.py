@@ -49,17 +49,20 @@ def classify(path):
     return ""
 
 
+def _directory_candidates(path):
+    for directory, dirs, files in os.walk(path):
+        # Prune repository metadata before os.walk descends into it.
+        dirs[:] = sorted(name for name in dirs if name != ".git")
+        for name in sorted(files):
+            yield Path(directory) / name
+
+
 def analyze(path):
     path = Path(path).resolve(strict=True)
     directory_input = path.is_dir()
     root = path if directory_input else path.parent
     if directory_input:
-        candidates = (
-            Path(directory) / name
-            for directory, dirs, files in os.walk(path)
-            if not any(part == ".git" for part in Path(directory).relative_to(path).parts)
-            for name in sorted(files)
-        )
+        candidates = _directory_candidates(path)
     elif path.is_file():
         # Read sibling serialized files only as dependencies of a selected Unity input.
         primary = classify(path)

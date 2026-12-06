@@ -10,6 +10,11 @@ from .isolation import PROJECT, check_isolation, worker
 from .pipeline import ADAPTERS, package_source_files
 
 
+MATERIAL_ROUTE = (
+    "material_mapping", "AssetRipper",
+    "Inspect shader and material properties, then verify the Blender node mapping.",
+)
+
 ROUTES = (
     (("light pathid",),
      "light_fidelity", "UnityPy", "Compare source color, intensity, transform and on/off state against Unity and Blender."),
@@ -18,7 +23,7 @@ ROUTES = (
     (("mecanim", "animator", "avatar", "clip ", "binding to a converted asset"),
      "animation_binding", "AssetStudioMod", "Compare Unity clip IDs, target bones and sampled playback in Blender."),
     (("shader", "unmapped textures", "source slots", "surface mode", "material slot", "texture wrap", "materiallist"),
-     "material_mapping", "AssetRipper", "Inspect shader and material properties, then verify the Blender node mapping."),
+     *MATERIAL_ROUTE),
     (("skin", "bind pose", "blend shape", "bone influence"),
      "deformation", "AssetStudioMod", "Check bone targets, source weights and deformed geometry."),
     (("pathid", "guid", "external", "missing", "dependency", "resource"),
@@ -26,13 +31,33 @@ ROUTES = (
 )
 
 
-def diagnostic(reason):
+PREVIEW_ROUTES = (
+    (("unity camera transitions",),
+     "lod_fidelity", "UnityPy", "Compare source LOD thresholds, visibility, transitions and culling against Unity and Blender."),
+    (("legacy quaternion source keys", "gameobject activation maps"),
+     "animation_binding", "AssetStudioMod", "Compare source playback and Blender, including the disclosed runtime differences."),
+)
+
+
+def diagnostic(reason, *, preview=False):
     folded = reason.casefold()
-    for phrases, code, tool, check in ROUTES:
+    for phrases, code, tool, check in (PREVIEW_ROUTES + ROUTES if preview else ROUTES):
         if any(phrase in folded for phrase in phrases):
             return {"code": code, "tool": tool, "next_check": check}
     return {"code": "unsupported_feature", "tool": "UnityPy",
             "next_check": "Inspect the source object type and required dependencies."}
+
+
+def entry_diagnostics(entry):
+    yield from (dict(diagnostic(reason), evidence=reason, disposition="hold")
+                for reason in entry.get("reasons", []))
+    yield from (dict(diagnostic(reason, preview=True), evidence=reason, disposition="preview")
+                for reason in entry.get("preview_reasons", []))
+    for material in entry.get("material_approximations", []):
+        for reason in material["reasons"]:
+            evidence = f"Material {material['material']!r} (shader {material['shader']!r}): {reason}"
+            code, tool, check = MATERIAL_ROUTE
+            yield {"code": code, "tool": tool, "next_check": check, "evidence": evidence, "disposition": "preview"}
 
 
 def source_index(source, only=None, timeout=120, *, source_files=None, material_preview=False):
@@ -57,11 +82,14 @@ def source_index(source, only=None, timeout=120, *, source_files=None, material_
         result = read(stage / "extraction.json")
     routes = Counter()
     for entry in result["entries"]:
-        entry["diagnostics"] = [dict(diagnostic(reason), evidence=reason) for reason in entry.get("reasons", [])]
+        entry["diagnostics"] = list(entry_diagnostics(entry))
         routes.update({item["code"] for item in entry["diagnostics"]})
         if entry["status"] == "SOURCE_PASS":
             entry["next_tool"] = "Blender"
-            entry["next_check"] = "Validate an exported file against source geometry, materials and Action playback."
+            if entry.get("preview_reasons") or entry.get("material_approximations"):
+                entry["next_check"] = "Validate the preview in Blender and review the disclosed source fidelity limits."
+            else:
+                entry["next_check"] = "Validate an exported file against source geometry, materials and Action playback."
         entry["clip_ids"] = [
             uid for uid, ref in entry.get("dependencies", {}).items() if ref["class"] == "AnimationClip"
         ]

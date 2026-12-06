@@ -3,6 +3,7 @@ import hashlib
 import math
 import struct
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import bpy
@@ -80,6 +81,20 @@ def normals_match(mesh, normals):
                     for loop, corner in zip(mesh.loops, mesh.corner_normals, strict=True)))
 
 
+def has_loose_vertices(mesh):
+    return len({loop.vertex_index for loop in mesh.loops}) < len(mesh.vertices)
+
+
+def verify_source_normals(mesh, values):
+    normals = source_normals(mesh, values)
+    check(normals_match(mesh, normals), "Source vertex normals changed")
+    if has_loose_vertices(mesh):
+        attr = mesh.attributes.get("UnityNormal")
+        check(attr is not None and attr.domain == "POINT" and attr.data_type == "FLOAT_VECTOR"
+              and close_flat([item.vector for item in attr.data], normals),
+              "Source point vertex normals changed")
+
+
 def set_source_normals(mesh, values):
     normals = source_normals(mesh, values)
     mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
@@ -96,6 +111,11 @@ def set_source_normals(mesh, values):
         mesh.update()
         if not normals_match(mesh, normals):
             raise Hold("Source vertex normals changed")
+    # The displayed normal layer is per-corner. Retain a per-point copy only
+    # when some source normals cannot be represented by a face corner.
+    if has_loose_vertices(mesh):
+        attr = mesh.attributes.new(name="UnityNormal", type="FLOAT_VECTOR", domain="POINT")
+        attr.data.foreach_set("vector", [component for normal in normals for component in normal])
 
 
 def uv_float(value):
@@ -124,12 +144,21 @@ def uv_dimensions(spec):
     return dimensions
 
 
+def uv_needs_point_xy(mesh, dimensions):
+    # Blender's UV layer is CORNER data; a loose vertex has no corner to store XY.
+    return bool(dimensions) and has_loose_vertices(mesh)
+
+
 def write_source_uvs(mesh, spec):
     dimensions = uv_dimensions(spec)
+    point_xy = uv_needs_point_xy(mesh, dimensions)
     for name, coords in spec["uvs"].items():
         layer = mesh.uv_layers.new(name=name)
         for datum, loop in zip(layer.data, mesh.loops, strict=True):
             datum.uv = coords[loop.vertex_index][:2]
+        if point_xy:
+            attribute = mesh.attributes.new(name=f"{name}_PointXY", type="FLOAT_VECTOR", domain="POINT")
+            attribute.data.foreach_set("vector", [value for row in coords for value in (*row[:2], 0.)])
         for column, axis in enumerate("ZW", start=2):
             if dimensions[name] > column:
                 attribute = mesh.attributes.new(name=f"{name}_{axis}", type="FLOAT", domain="POINT")
@@ -141,6 +170,7 @@ def write_source_uvs(mesh, spec):
 def verify_source_uvs(data, spec):
     dimensions = uv_dimensions(spec)
     label = f"Source mesh {spec['name']!r}"
+    point_xy = uv_needs_point_xy(data, dimensions)
     check(set(data.uv_layers.keys()) == set(dimensions), f"{label}: UV layers changed")
     if dimensions:
         check(data.get("unity_uv_dimensions") == encode(dimensions), f"{label}: UV dimension metadata changed")
@@ -148,6 +178,13 @@ def verify_source_uvs(data, spec):
         check(all(tuple(uv.uv) == tuple(uv_float(value) for value in coords[loop.vertex_index][:2])
                   for uv, loop in zip(data.uv_layers[name].data, data.loops, strict=True)),
               f"{label}: source {name} XY values changed")
+        xy = data.attributes.get(f"{name}_PointXY")
+        if point_xy:
+            check(xy is not None and xy.domain == "POINT" and xy.data_type == "FLOAT_VECTOR",
+                  f"{label}: source {name} point XY attribute missing or wrong type")
+            check(all(tuple(item.vector) == (uv_float(row[0]), uv_float(row[1]), 0.)
+                      for item, row in zip(xy.data, coords, strict=True)),
+                  f"{label}: source {name} point XY values changed")
         for column, axis in enumerate("ZW", start=2):
             attribute = data.attributes.get(f"{name}_{axis}")
             if dimensions[name] > column:
@@ -315,6 +352,22 @@ def map_surface_inputs(graph, shader, spec, images, metadata, uv_map):
         graph.links.new(roughness.outputs[0], shader.inputs["Roughness"])
 
 
+def map_directional_cull(material, shader, output, mode):
+    # An Alpha-cutout mask remains attached to the Principled shader. This
+    # independent closure only discards faces by their geometric orientation.
+    graph = material.node_tree
+    material.surface_render_method = "DITHERED"
+    geometry = data_node(graph, "ShaderNodeNewGeometry", "Source Cull Facing", (180, 500))
+    transparent = data_node(graph, "ShaderNodeBsdfTransparent", "Culled Face", (380, 300))
+    mix = data_node(graph, "ShaderNodeMixShader", "Source Face Culling", (640, 200))
+    output.location = (860, 0)
+    graph.links.new(geometry.outputs["Backfacing"], mix.inputs[0])
+    visible, discarded = (2, 1) if mode == "Front" else (1, 2)
+    graph.links.new(shader.outputs[0], mix.inputs[visible])
+    graph.links.new(transparent.outputs[0], mix.inputs[discarded])
+    graph.links.new(mix.outputs[0], output.inputs["Surface"])
+
+
 def assign_material(spec, images, source_images):
     uid = spec["id"]
     material = tag(bpy.data.materials.new(named(spec["name"], uid)), uid, spec["name"])
@@ -356,6 +409,8 @@ def assign_material(spec, images, source_images):
     map_surface_inputs(graph, shader, spec, images, source_images, uv_map)
     if spec.get("opacity"):
         map_opacity(material, shader, spec["opacity"])
+    if spec.get("cull") in {"Front", "Back"}:
+        map_directional_cull(material, shader, output, spec["cull"])
     for i, (slot, binding) in enumerate(sorted(spec.get("retained_textures", {}).items())):
         extra = map_texture(graph, f"Unmapped {slot}", binding, images, source_images, uv_map, -1800-i*300)
         extra.label = f"{slot} | retained source, not shader-mapped"
@@ -526,6 +581,10 @@ def animation_points(curve, keys, *, frame_start=1., loop=False):
             point.handle_left = (frame - left * FPS, value - left * slope_in)
             point.handle_right = (frame + right * FPS, value + right * slope_out)
     curve.update()
+    actual = len(curve.keyframe_points)
+    if actual != len(keys):
+        raise Hold(f"Blender merged source keyframes on {curve.data_path}[{curve.array_index}]: "
+                   f"expected {len(keys)}, retained {actual}")
 
 
 def create_action_channels(action, owner):
@@ -739,31 +798,80 @@ def preview_bounds(meshes):
     ]
     minimum = Vector(tuple(min(co[i] for co in coords) for i in range(3)))
     maximum = Vector(tuple(max(co[i] for co in coords) for i in range(3)))
-    return (minimum + maximum) / 2, max((maximum - minimum).length, 0.05)
+    return (minimum + maximum) / 2, max((maximum - minimum).length, 0.00001)
+
+
+@contextmanager
+def visible_preview_geometry(meshes):
+    """Expose a fallback thumbnail without changing saved Unity visibility."""
+    changed = []
+
+    def override(owner, field, value):
+        changed.append((owner, field, getattr(owner, field)))
+        setattr(owner, field, value)
+
+    try:
+        for obj in meshes:
+            if obj.hide_viewport and obj.get("unity_static_viewport_visibility"):
+                override(obj, "hide_viewport", False)
+            if not obj.hide_render:
+                continue
+            if obj.get("unity_activation_switch"):
+                animation = obj.animation_data
+                driver = animation.drivers.find("hide_render") if animation else None
+                if driver is not None:
+                    override(driver, "mute", True)
+                # A closed activation switch emits no evaluated geometry even
+                # when Blender is allowed to render the object.
+                modifier = obj.modifiers.get("Unity Visual Activation")
+                if modifier is not None:
+                    override(modifier, "show_viewport", False)
+                    override(modifier, "show_render", False)
+            override(obj, "hide_render", False)
+        bpy.context.view_layer.update()
+        yield
+    finally:
+        for owner, field, value in reversed(changed):
+            setattr(owner, field, value)
+        bpy.context.view_layer.update()
 
 
 def thumbnail(collection, meshes, filename):
+    selected = preview_objects(meshes)
+    with visible_preview_geometry(selected):
+        _thumbnail_visible(collection, selected, filename)
+
+
+def _thumbnail_visible(collection, meshes, filename):
     scene = bpy.context.scene
     render_fields = ("engine", "filepath", "resolution_percentage", "resolution_x", "resolution_y")
     previous_render = {field: getattr(scene.render, field) for field in render_fields}
     previous_camera = scene.camera
     shading = scene.display.shading
     previous_shading = {field: getattr(shading, field) for field in ("color_type", "light", "show_shadows", "show_cavity")}
-    meshes = preview_objects(meshes)
     center, radius = preview_bounds(meshes)
-    state = [obj.hide_render for obj in meshes]
-    for obj in meshes:
-        obj.hide_render = False
     direction = Vector((4, -6, 3)).normalized()
+    rotation = (-direction).to_track_quat("-Z", "Y")
+    inverse = rotation.inverted()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    projected = [
+        inverse @ (evaluated.matrix_world @ Vector(co) - center)
+        for obj in meshes for evaluated in [obj.evaluated_get(depsgraph)] for co in evaluated.bound_box
+    ]
+    left, bottom = (min(point[i] for point in projected) for i in (0, 1))
+    right, top = (max(point[i] for point in projected) for i in (0, 1))
+    # Fit the square thumbnail to the projected bounds rather than to the
+    # 3-D diagonal, which leaves orientation-dependent space around the asset.
+    frame_center = center + rotation @ Vector(((left + right) / 2, (bottom + top) / 2, 0))
     camera_data = bpy.data.cameras.new("Temporary Asset Preview")
     camera = bpy.data.objects.new(camera_data.name, camera_data)
     scene.collection.objects.link(camera)
-    camera.location = center + direction * (radius * 2)
-    camera.rotation_euler = (-direction).to_track_quat("-Z", "Y").to_euler()
+    camera.location = frame_center + direction * (radius * 2)
+    camera.rotation_euler = rotation.to_euler()
     camera_data.type = "ORTHO"
-    camera_data.ortho_scale = radius * 1.10
+    camera_data.ortho_scale = max(right - left, top - bottom, 0.00001) * 1.10
     camera_data.clip_start = max(0.00001, radius / 1000)
-    camera_data.clip_end = max(10, radius * 5)
+    camera_data.clip_end = radius * 5
     scene.camera = camera
     scene.render.engine = "BLENDER_WORKBENCH"
     shading.color_type = "TEXTURE"
@@ -787,14 +895,16 @@ def thumbnail(collection, meshes, filename):
             setattr(shading, field, value)
         bpy.data.objects.remove(camera, do_unlink=True)
         bpy.data.cameras.remove(camera_data)
-        for obj, hidden in zip(meshes, state, strict=True):
-            obj.hide_render = hidden
     for screen in bpy.data.screens:
         for area in screen.areas:
             if area.type == "VIEW_3D":
                 space = area.spaces.active
                 space.region_3d.view_location = center
-                space.region_3d.view_distance = max(radius * 1.4, 0.2)
+                space.region_3d.view_distance = radius * 1.4
+                # Factory clipping can hide a whole miniature or large scene
+                # even when its preview pivot and view distance are correct.
+                space.clip_start = min(space.clip_start, max(0.000001, radius / 1000))
+                space.clip_end = max(space.clip_end, radius * 5)
                 space.region_3d.view_rotation = (-direction).to_track_quat("-Z", "Y")
                 space.shading.color_type = "TEXTURE"
 
@@ -953,7 +1063,7 @@ def fbx_signature(lib):
         channels = []
         for handle, curves in action_channels(action):
             keys = [
-                (curve.data_path, curve.array_index, [(list(key.co), key.interpolation,
+                (curve.data_path, curve.array_index, curve.mute, [(list(key.co), key.interpolation,
                   list(key.handle_left), list(key.handle_right)) for key in curve.keyframe_points])
                 for curve in curves
             ]
@@ -1131,7 +1241,31 @@ def visual_activation_drivers(spec, nodes, render_objects):
             driver.expression = ("1-" if prop == "hide_render" else "") + expression
 
 
+def shadow_off_material(material):
+    """Clone a source material for an Off renderer; materials on On renderers stay shared."""
+    check(material.surface_render_method == "DITHERED", "Shadow Off needs a dithered Blender material")
+    variant = material.copy()
+    variant.name = f"{material.name} (Shadow Off)"
+    variant["unity_cast_shadows_mode"] = 0
+    tree = variant.node_tree
+    output = tree.get_output_node("ALL").inputs["Surface"]
+    check(len(output.links) == 1, "Shadow Off requires a connected surface shader")
+    original = output.links[0].from_socket
+    path = tree.nodes.new("ShaderNodeLightPath")
+    path.name = "Source Shadow Ray"
+    transparent = tree.nodes.new("ShaderNodeBsdfTransparent")
+    transparent.name = "Source Shadow Off Transparency"
+    mix = tree.nodes.new("ShaderNodeMixShader")
+    mix.name = "Source Shadow Off Switch"
+    tree.links.new(path.outputs["Is Shadow Ray"], mix.inputs[0])
+    tree.links.new(original, mix.inputs[1])
+    tree.links.new(transparent.outputs[0], mix.inputs[2])
+    tree.links.new(mix.outputs[0], output)
+    return variant
+
+
 def build_native_meshes(spec, lib, materials):
+    shadow_off_materials = {}
     nodes = {}
     render_objects = []
     for node in spec["nodes"]:
@@ -1166,8 +1300,18 @@ def build_native_meshes(spec, lib, materials):
             obj.parent = empty
             lib.objects.link(obj)
             obj.hide_render = not renderer["enabled"]
+            shadow_mode = renderer.get("cast_shadows_mode")
+            if shadow_mode is not None:
+                obj["unity_cast_shadows_mode"] = shadow_mode
+            if shadow_mode == 0:
+                obj.visible_shadow = False  # Cycles, independent of the transparent-bounce limit.
             for uid in renderer["materials"]:
-                mesh.materials.append(materials[uid])
+                material = materials[uid]
+                if shadow_mode == 0:
+                    if uid not in shadow_off_materials:
+                        shadow_off_materials[uid] = shadow_off_material(material)
+                    material = shadow_off_materials[uid]
+                mesh.materials.append(material)
             mesh.polygons.foreach_set("material_index", spec["meshes"][renderer["mesh"]]["slots"])
             render_objects.append((obj, renderer))
 
@@ -1306,6 +1450,8 @@ def verify_texture(nodes, label, binding, images, uv_map):
 def verify_tinted_texture(nodes, label, color, binding, tint_value, images, uv_map, *, rgb_only=False):
     tex = verify_texture(nodes, label, binding, images, uv_map)
     tint = nodes["Source Tint" if label == "Base" else f"Source {label} Tint"]
+    # Blender preserves the links and defaults when a node is muted, but bypasses its tint.
+    check(not tint.mute, f"Source {label.lower()} tint is muted")
     check(tint.bl_idname == "ShaderNodeMixRGB"
           and linked_from(color, tint.outputs[0]) and linked_from(tint.inputs[1], tex.outputs["Color"])
           and tint.blend_type == "MULTIPLY" and not tint.use_clamp
@@ -1395,7 +1541,42 @@ def verify_material(material, spec, images):
     nodes = material.node_tree.nodes
     shader = nodes["GameToBlend Shader"]
     surface = next(node for node in nodes if node.type == "OUTPUT_MATERIAL").inputs["Surface"]
-    check(surface.is_linked and surface.links[0].from_node == shader, "Material shader is not connected")
+    if material.get("unity_cast_shadows_mode") == 0:
+        path = nodes.get("Source Shadow Ray")
+        transparent = nodes.get("Source Shadow Off Transparency")
+        mix = nodes.get("Source Shadow Off Switch")
+        check(material.surface_render_method == "DITHERED"
+              and path and path.bl_idname == "ShaderNodeLightPath" and not path.mute
+              and transparent and transparent.bl_idname == "ShaderNodeBsdfTransparent" and not transparent.mute
+              and not transparent.inputs["Color"].is_linked
+              and close_flat(transparent.inputs["Color"].default_value, (1, 1, 1, 1))
+              and mix and mix.bl_idname == "ShaderNodeMixShader" and not mix.mute
+              and linked_from(mix.inputs[0], path.outputs["Is Shadow Ray"])
+              and linked_from(mix.inputs[2], transparent.outputs[0])
+              and linked_from(surface, mix.outputs[0]),
+              "Renderer Shadow Off switch changed or disconnected")
+        surface = mix.inputs[1]
+    cull = spec.get("cull")
+    if cull in {"Front", "Back"}:
+        geometry = nodes.get("Source Cull Facing")
+        transparent = nodes.get("Culled Face")
+        mix = nodes.get("Source Face Culling")
+        visible, discarded = (2, 1) if cull == "Front" else (1, 2)
+        check(material.surface_render_method == "DITHERED" and not material.use_backface_culling
+              and geometry is not None and geometry.bl_idname == "ShaderNodeNewGeometry" and not geometry.mute
+              and transparent is not None and transparent.bl_idname == "ShaderNodeBsdfTransparent" and not transparent.mute
+              and not transparent.inputs["Color"].is_linked
+              and close_flat(transparent.inputs["Color"].default_value, (1, 1, 1, 1))
+              and mix is not None and mix.bl_idname == "ShaderNodeMixShader" and not mix.mute
+              and linked_from(mix.inputs[0], geometry.outputs["Backfacing"])
+              and linked_from(mix.inputs[visible], shader.outputs[0])
+              and linked_from(mix.inputs[discarded], transparent.outputs[0])
+              and linked_from(surface, mix.outputs[0]),
+              "Source directional face culling is disconnected or changed")
+    else:
+        check(linked_from(surface, shader.outputs[0]), "Material shader is not connected")
+        if cull == "Off":
+            check(not material.use_backface_culling, "Source two-sided rendering changed")
     if not spec["unlit"]:
         check(close_flat([shader.inputs[name].default_value for name in ("Metallic", "Roughness")],
                          [spec["metallic"], spec["roughness"]]), "Material parameters changed")
@@ -1440,9 +1621,12 @@ def verify_skin(obj, source, nodes, depsgraph):
     spec = source["skin"]
     modifier = obj.modifiers.get("Unity Skin")
     check(modifier and modifier.type == "ARMATURE" and modifier.object and
-          not modifier.use_deform_preserve_volume, "Missing original skin modifier")
+          modifier.show_viewport and modifier.show_render and modifier.use_vertex_groups and
+          not modifier.use_bone_envelopes and not modifier.vertex_group and
+          not modifier.use_deform_preserve_volume, "Missing or altered original skin modifier")
     rig = modifier.object
     check(rig.parent == obj.parent and rig["unity_id"] == source["id"], "Skin is bound to a different renderer")
+    check(rig.data.pose_position == "POSE", "Original rig pose deformation is disabled")
     bones = {bone["unity_transform"]: bone for bone in rig.data.bones}
     check(len(rig.data.bones) == len(spec["bones"]) and set(bones) == set(spec["bones"]),
           "Unity bone count or bindings changed")
@@ -1451,14 +1635,18 @@ def verify_skin(obj, source, nodes, depsgraph):
     mesh_inverse = evaluated.matrix_world.inverted()
     for uid, bind in zip(spec["bones"], spec["bind"], strict=True):
         bone = bones[uid]
+        check(bone.use_deform, "Original bone deformation is disabled")
         check(close_flat(bone.matrix_local, translated_bind(bind)), "Original bind pose matrix changed")
         parent = nodes[uid].parent
         while parent and parent["unity_id"] not in bones:
             parent = parent.parent
         check(bone.parent == (bones[parent["unity_id"]] if parent else None), "Original bone parent changed")
         pose = rig.pose.bones[bone.name]
-        link = pose.constraints["Unity Transform"]
-        check(link.target == nodes[uid] and link.target_space == link.owner_space == "WORLD",
+        link = pose.constraints.get("Unity Transform")
+        check(len(pose.constraints) == 1 and link and link.type == "COPY_TRANSFORMS" and
+              not link.mute and link.influence == 1.0 and link.mix_mode == "REPLACE" and
+              link.target == nodes[uid] and not link.subtarget and
+              link.target_space == link.owner_space == "WORLD",
               "Skin does not follow the source Transform")
         bone_world = nodes[uid].evaluated_get(depsgraph).matrix_world
         deform.append(mesh_inverse @ bone_world @ UNITY_TO_BLEND @ Matrix(bind) @ UNITY_TO_BLEND)
@@ -1482,15 +1670,8 @@ def verify_preview_center(objects):
     selected = preview_objects(meshes)
     # An initially invisible asset can have a presentation thumbnail of its source mesh.
     # Temporarily enable static viewport geometry for the bounds calculation only.
-    hidden = [obj for obj in selected if obj.get("unity_static_viewport_visibility") and obj.hide_viewport]
-    try:
-        for obj in hidden:
-            obj.hide_viewport = False
+    with visible_preview_geometry(selected):
         center, _ = preview_bounds(selected)
-    finally:
-        for obj in hidden:
-            obj.hide_viewport = True
-        bpy.context.view_layer.update()
     views = [area.spaces.active.region_3d.view_location for screen in bpy.data.screens
              for area in screen.areas if area.type == "VIEW_3D"]
     check(views and all(close_flat(view, center) for view in views),
@@ -1522,12 +1703,20 @@ def verify_shape_data(obj, mesh):
     shapes = obj.data.shape_keys
     check(shapes and list(shapes.key_blocks.keys()) == [basis, *(name for names in labels for name in names)],
           "Blend shape channel or in-between names changed")
-    check(close_flat([point.co for point in shapes.reference_key.data], [axes(co) for co in mesh["vertices"]]),
+    # Zero-weight samples cannot distinguish a live source delta from a muted
+    # or differently referenced key. The saved shape settings must work at any weight.
+    reference = shapes.reference_key
+    check(shapes.use_relative and reference == shapes.key_blocks[basis] and not obj.show_only_shape_key,
+          "Blend shape relative deformation mode differs from source")
+    check(close_flat([point.co for point in reference.data], [axes(co) for co in mesh["vertices"]]),
           "Blend shape basis differs from source mesh")
     for channel, names in zip(channels, labels, strict=True):
         for index, (frame, name) in enumerate(zip(channel["frames"], names, strict=True)):
+            key = shapes.key_blocks[name]
+            check(not key.mute and key.relative_key == reference and not key.vertex_group,
+                  f"Blend shape {name!r} relative deformation differs from source")
             deltas = {delta[0]: delta[1:] for delta in frame["deltas"]}
-            for vertex, point in enumerate(shapes.key_blocks[name].data):
+            for vertex, point in enumerate(key.data):
                 source = Vector(axes(mesh["vertices"][vertex]))
                 if vertex in deltas:
                     source += Vector(axes(deltas[vertex][0]))
@@ -1829,9 +2018,15 @@ def validate(spec, destination, catalog):
             check([poly.material_index for poly in data.polygons] == mesh["slots"] and
                   [slot.material["unity_id"] for slot in obj.material_slots] == renderer["materials"],
                   "Source mesh material slots changed")
+            shadow_mode = renderer.get("cast_shadows_mode")
+            check(obj.get("unity_cast_shadows_mode") == shadow_mode
+                  and obj.visible_camera and obj.visible_shadow == (shadow_mode != 0)
+                  and all(slot.material.get("unity_cast_shadows_mode") == (0 if shadow_mode == 0 else None)
+                          for slot in obj.material_slots),
+                  "Renderer source cast shadow mode or material ownership changed")
             extended_uvs |= verify_source_uvs(data, mesh)
             if mesh["normals"]:
-                check(normals_match(data, source_normals(data, mesh["normals"])), "Source vertex normals changed")
+                verify_source_normals(data, mesh["normals"])
             if mesh["colors"]:
                 check(close_flat([color.color for color in data.color_attributes["UnityColor"].data], mesh["colors"]),
                       "Source vertex colors changed")
@@ -1856,15 +2051,19 @@ def validate(spec, destination, catalog):
             if renderer["skin"]:
                 verify_skin(obj, renderer, nodes, depsgraph)
                 skins.append((obj, renderer))
-    materials = {material["unity_id"]: material for material in bpy.data.materials if "unity_id" in material}
-    for uid, material in spec["materials"].items():
-        verify_material(materials[uid], material, spec["images"])
+    materials = {slot.material for obj in renders.values() for slot in obj.material_slots}
+    check({material["unity_id"] for material in materials} == set(spec["materials"]),
+          "Source renderer material set changed")
+    for material in materials:
+        verify_material(material, spec["materials"][material["unity_id"]], spec["images"])
     verify_actions(spec["actions"], nodes, renders, skins, morph_meshes, spec["dependencies"])
     checks = ["asset_catalog", "preview", "preview_center", "source_graph", "geometry", "uv_layers",
               "material_mappings", "packed_images", "unity_transforms", "source_activation_state"]
     checks.extend(material_checks(spec["materials"]))
     if extended_uvs:
         checks.append("source_uv_extra_components")
+    if any(obj.get("unity_cast_shadows_mode") == 0 for obj in renders.values()):
+        checks.append("source_shadow_cast_off")
     if any(obj.get("unity_static_viewport_visibility") for obj in renders.values()):
         checks.append("static_viewport_visibility")
     if spec.get("lod_groups"):

@@ -50,6 +50,9 @@ def version_tree(kind):
 def record(kind, properties):
     writer = EndianBinaryWriter(endian="<")
     tree = version_tree(kind)
+    if kind in {"MeshRenderer", "SkinnedMeshRenderer"}:
+        # Unspecified synthetic renderer behavior is ordinary cast-shadow On.
+        properties = {"m_CastShadows": 1, **properties}
     write_typetree(filled(tree, properties), tree, writer)
     return writer.bytes
 
@@ -263,7 +266,7 @@ def make_fixture(path, shader_name="Standard", *, packed_pbr=False, cutout=False
         if legacy_rotation == "sign_jump":
             clip["m_RotationCurves"][0]["curve"]["m_Curve"][-1]["value"] = xyzw(0,-1,0,0)
     rtree = version_tree("MeshRenderer")
-    renderer = filled(rtree, {"m_Enabled": True, "m_Materials": [ptr(41), ptr(42)]})
+    renderer = filled(rtree, {"m_Enabled": True, "m_CastShadows": 1, "m_Materials": [ptr(41), ptr(42)]})
     common_render = {
         "m_Enabled": True, "m_Materials": [ptr(41), ptr(42)],
         "m_LightmapIndex": 65535, "m_LightmapIndexDynamic": 65535,

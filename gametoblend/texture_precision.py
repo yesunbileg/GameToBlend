@@ -1,7 +1,7 @@
-"""Store supported high-precision Unity RGBA base mips in FLOAT OpenEXR."""
+"""Store supported high-precision Unity RGB(A) base mips in FLOAT OpenEXR."""
 from array import array
 from pathlib import Path
-from struct import pack
+from struct import Struct, pack
 from sys import byteorder
 from tempfile import NamedTemporaryFile
 
@@ -11,7 +11,9 @@ from .texture_rgba64 import decode_rgba64_row
 
 
 _COMPONENTS = (("A", 3), ("B", 2), ("G", 1), ("R", 0))
-_BYTES_PER_PIXEL = {TextureFormat.RGBAFloat: 16, TextureFormat.RGBA64: 8}
+_BYTES_PER_PIXEL = {TextureFormat.RGBAFloat: 16, TextureFormat.RGBA64: 8, TextureFormat.RGB48: 6}
+_RGB48_PIXEL = Struct("<3H")
+_FLOAT_RGBA_PIXEL = Struct("<4f")
 _FLOAT_CHANNELS = b"".join(
     name.encode("ascii") + b"\0" + pack("<iB3xii", 2, 0, 1, 1)
     for name, _ in _COMPONENTS
@@ -38,6 +40,15 @@ def _header(width, height):
     ))
 
 
+def _decode_rgb48_row(raw, width):
+    # Unity RGB48 is tightly packed RGB UNorm16 with opaque implicit alpha.
+    output = bytearray(width * _FLOAT_RGBA_PIXEL.size)
+    for index, (r, g, b) in enumerate(_RGB48_PIXEL.iter_unpack(raw)):
+        _FLOAT_RGBA_PIXEL.pack_into(output, index * _FLOAT_RGBA_PIXEL.size,
+                                    r / 65535, g / 65535, b / 65535, 1.0)
+    return output
+
+
 def write_rgba_precision_exr(path, payload, width, height, *, texture_format, mip_count=1):
     """Write the first mip of a tightly packed, little-endian Unity 2D texture.
 
@@ -47,7 +58,7 @@ def write_rgba_precision_exr(path, payload, width, height, *, texture_format, mi
     """
     bytes_per_pixel = _BYTES_PER_PIXEL.get(texture_format)
     if bytes_per_pixel is None:
-        raise ValueError(f"Unsupported high-precision RGBA texture format {texture_format!r}")
+        raise ValueError(f"Unsupported high-precision texture format {texture_format!r}")
     # OpenEXR uses signed 32-bit coordinates and scanline byte counts.
     if not (1 <= width <= 0x7fffffff // 16 and 1 <= height <= 0x7fffffff):
         raise ValueError(f"Invalid high-precision texture dimensions {width}x{height}")
@@ -78,6 +89,8 @@ def write_rgba_precision_exr(path, payload, width, height, *, texture_format, mi
                 raw = source[start:start + row_size_input]
                 if texture_format == TextureFormat.RGBA64:
                     raw = decode_rgba64_row(raw, width)
+                elif texture_format == TextureFormat.RGB48:
+                    raw = _decode_rgb48_row(raw, width)
                 words = array("I")
                 if words.itemsize != 4:
                     raise ValueError("Platform does not provide 32-bit unsigned array words")

@@ -95,7 +95,7 @@ def channel_sample(keys, time):
     return channel_segment(keys[index], keys[index + 1], time)[0]
 
 
-def trim_keys(keys, start, stop):
+def trim_keys(keys, start, stop, *, dense=False):
     def at(time):
         idx = bisect_right(keys, time, key=lambda key: key[0]) - 1
         if idx >= 0 and keys[idx][0] == time:
@@ -105,14 +105,17 @@ def trim_keys(keys, start, stop):
         value, slope = channel_segment(keys[idx], keys[idx + 1], time)
         return [time, value, slope, slope, keys[idx][4], 0.]
 
-    # Avoid duplicate Blender key positions when dense sample time only differs by float32 rounding.
     start_value = at(start)
     keys_in_range = [start_value]
     if stop > start:
-        margin = 1e-7 * max(1, stop - start)
-        first_after = bisect_right(keys, start, key=lambda key: key[0])
-        if first_after < len(keys) and keys[first_after][0] - start <= margin:
-            start_value[1:] = keys[first_after][1:]
+        margin = 0.
+        if dense:
+            # Dense times are calculated from a sample grid and can differ from the
+            # serialized clip bounds by float32 rounding. Streamed times are authored keys.
+            margin = 1e-7 * max(1, stop - start)
+            first_after = bisect_right(keys, start, key=lambda key: key[0])
+            if first_after < len(keys) and keys[first_after][0] - start <= margin:
+                start_value[1:] = keys[first_after][1:]
         keys_in_range.extend(list(key) for key in keys if start + margin < key[0] < stop - margin)
         keys_in_range.append(at(stop))
     start_value[5] = 0.
@@ -155,7 +158,9 @@ def packed_channels(clip):
     decoded = []
     offset = 0
     for binding, width in zip(bindings, widths, strict=True):
-        decoded.append((binding, [trim_keys(keys, start, stop) for keys in channels[offset:offset + width]]))
+        curves = [trim_keys(channels[i], start, stop, dense=stream_count <= i < stream_count + dense_count)
+                  for i in range(offset, offset + width)]
+        decoded.append((binding, curves))
         offset += width
     return stop - start, decoded
 

@@ -36,6 +36,11 @@ def _timing_owners(collection, scene):
     if (any(scene_collections.count(child) != 1 for child in subtree)
             or any(other != scene and not subtree.isdisjoint(descendants(other.collection)) for other in bpy.data.scenes)):
         raise ValueError("Collection data is reused elsewhere; append an independent copy")
+    # Each native root records one rate for its entire subtree. Adapting
+    # either of two nested roots would make the other's metadata stale.
+    if any(other != collection and TIMEBASE in other
+           and (other in subtree or collection in descendants(other)) for other in scene_collections):
+        raise ValueError("Collection has overlapping native timing roots; append independent Collections")
     objects = set(collection.all_objects)
     if any(obj.instance_collection in subtree for obj in bpy.data.objects):
         raise ValueError("Instanced collections are not retimed; append an independent editable copy")
@@ -70,12 +75,12 @@ def retime_collection(collection, scene):
     scene_rate = scene.render.fps / scene.render.fps_base
     if not all(isinstance(n, (int, float)) and math.isfinite(n) and n > 0. for n in (current, scene_rate)):
         raise ValueError("Current and destination frame rates must be positive and finite")
+    owners = _timing_owners(collection, scene)
     if math.isclose(scene_rate, current, rel_tol=1e-7):
         return 0
     ratio = scene_rate / current
     plans = []
     max_frame = bpy.types.Scene.bl_rna.properties["frame_end"].hard_max
-    owners = _timing_owners(collection, scene)
     for owner in owners:
         animation = owner.animation_data
         if not animation:
@@ -108,6 +113,12 @@ def retime_collection(collection, scene):
                     raise ValueError(f"Unrepresentable cyclic scene period on {owner.name!r}")
                 plans.append((strip, curve, points, None))
             else:
+                # Blender's scale setter rebuilds the timeline end from the
+                # Action span and repeat count, discarding manual strip trims.
+                # Refuse edited ranges before writing to any of the strips.
+                expected_end = ORIGIN + (strip.action_frame_end - strip.action_frame_start) * strip.scale * strip.repeat
+                if not math.isclose(strip.frame_end, expected_end, rel_tol=2e-6, abs_tol=2e-5):
+                    raise ValueError(f"Modified playback range on {owner.name!r}; use an unedited append")
                 new_scale = strip.scale * ratio
                 new_end = ORIGIN + (strip.frame_end - ORIGIN) * ratio
                 scale_property = bpy.types.NlaStrip.bl_rna.properties["scale"]
@@ -136,6 +147,8 @@ def retime_collection(collection, scene):
                 _set_curve_frames(curve, previous, 1.)
             else:
                 strip.scale = previous[0]
+                if strip.frame_end != previous[1] and hasattr(strip, "frame_end_raw"):
+                    strip.frame_end_raw = previous[1]
         raise
     return len(plans)
 

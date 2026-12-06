@@ -1,4 +1,7 @@
+import ctypes
+import errno
 import itertools
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -77,9 +80,33 @@ def issue_entry(kind, source, reason):
             "source": {"file": source, "class": kind}, "status": "HOLD", "reasons": [reason]}
 
 
+def publish_no_replace(temporary, destination):
+    try:
+        destination.hardlink_to(temporary)
+        return
+    except OSError as error:
+        if error.errno not in {errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM}:
+            raise
+        link_error = error
+
+    # A writable output filesystem may have no hard-link operation. Linux
+    # renameat2 can still publish atomically without replacing a destination.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        raise link_error
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    at_fdcwd, rename_noreplace = -100, 1
+    if rename(at_fdcwd, os.fsencode(temporary), at_fdcwd, os.fsencode(destination), rename_noreplace) != 0:
+        code = ctypes.get_errno()
+        if code in {errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP}:
+            raise OSError(code, "Output filesystem does not support atomic no-replace publication", destination)
+        raise OSError(code, os.strerror(code), destination)
+
+
 def publish_verified_pair(products):
     # The library itself is only made visible after publication. Verify both
-    # private copies before renaming either, and never replace an earlier asset.
+    # private copies before publishing either, and never replace an earlier asset.
     pending, installed = [], []
     try:
         for source, destination, sha in products:
@@ -95,7 +122,10 @@ def publish_verified_pair(products):
             if file_hash(copy) != sha:
                 raise Hold(f"Asset {destination.suffix} SHA-256 changed after Blender validation")
         for copy, destination, sha in pending:
-            copy.replace(destination)
+            try:
+                publish_no_replace(copy, destination)
+            except FileExistsError:
+                raise Hold(f"Asset output already exists: {destination.name}") from None
             installed.append(destination)
             if file_hash(destination) != sha:
                 raise Hold(f"Published {destination.suffix} SHA-256 does not match Blender validation")
@@ -134,7 +164,10 @@ def install_outputs(entries, final, staging):
                         shutil.copyfile(filename, temporary)
                         if file_hash(temporary) != sha:
                             raise Hold("Copied media SHA-256 changed before publication")
-                        temporary.replace(destination)
+                        try:
+                            publish_no_replace(temporary, destination)
+                        except FileExistsError:
+                            raise Hold(f"Media output already exists: {destination.name}") from None
                     finally:
                         temporary.unlink(missing_ok=True)
                     entry["file"] = destination.relative_to(final).as_posix()
@@ -161,10 +194,39 @@ def install_outputs(entries, final, staging):
             except Exception as exc:
                 entry.update(hold_entry(entry, error_text(exc)))
         if entry["status"] == "HOLD":
-            filename = final / "HOLD" / f"{name}.json"
+            # Report evidence must not share a path just because IDs share a display prefix.
+            filename = final / "HOLD" / f"{safe_name(entry['name'])} [{entry['id']}].json"
             entry["report"] = filename.relative_to(final).as_posix()
             dump(filename, entry)
     return entries
+
+
+def compile_result_error(stage, evidence):
+    """Only count a result as successful when both staged artifacts match."""
+    error = evidence.get("error")
+    if isinstance(error, str) and error.strip():
+        return error
+    checks = evidence.get("checks")
+    if not isinstance(checks, list) or not checks or not all(isinstance(value, str) and value for value in checks):
+        return "Blender worker did not report valid checks"
+    for name in ("file", "preview"):
+        value = evidence.get(name)
+        if not isinstance(value, str) or not value.strip():
+            return f"Blender worker did not report a valid {name}"
+    hashes = evidence.get("hashes")
+    if not isinstance(hashes, dict) or not all(
+        isinstance(sha := hashes.get(name), str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)
+        for name in ("blend", "preview")
+    ):
+        return "Blender worker did not report valid candidate hashes"
+    for kind, field in (("blend", "file"), ("preview", "preview")):
+        try:
+            candidate = artifact(stage, evidence[field])
+            if file_hash(candidate) != hashes[kind]:
+                return f"Blender worker {kind} candidate SHA-256 does not match staged bytes"
+        except (ValueError, OSError) as exc:
+            return f"Blender worker {kind} candidate could not be verified: {error_text(exc)}"
+    return None
 
 
 def compile_assets(entries, stage, library, category_ids, experience, run_id, tools, rev, recipe, timeout, progress,
@@ -239,9 +301,10 @@ def compile_assets(entries, stage, library, category_ids, experience, run_id, to
             after_interruption |= uid == current
             evidence = results.get(uid) or {"error": f"Blender worker returned {status} before producing validation evidence"}
             log_ref = log.relative_to(library).as_posix()
-            passed = bool(evidence.get("checks"))
+            failure = compile_result_error(stage, evidence)
+            passed = failure is None
             detail = {"recipe": method, "checks": evidence["checks"], "log": log_ref} if passed else {
-                "recipe": method, "error": evidence["error"], "log": log_ref,
+                "recipe": method, "error": failure, "log": log_ref,
             }
             entry["attempts"].append(detail)
             attempts.append((run_id, uid, configs[uid][0], method, "PASS" if passed else "FAIL", encode(detail)))
@@ -250,7 +313,7 @@ def compile_assets(entries, stage, library, category_ids, experience, run_id, to
                 preview = entry.get("preview_reasons") or entry.get("material_approximations")
                 entry.update(status="PREVIEW" if preview else "READY", recipe=method, qa=evidence["checks"],
                              candidate=evidence["file"], candidate_preview=evidence["preview"],
-                             candidate_hashes=evidence.get("hashes", {}))
+                             candidate_hashes=evidence["hashes"])
             else:
                 queued.append(entry)
     for entry in entries:
@@ -287,6 +350,7 @@ def recover_fbx(stage, library, root, selected_file, only, timeout, progress):
             cmd.extend(("--filter-by-name", only))
         status = worker(cmd, stage, log, source=root, extras=(TOOL_DIR / "AssetStudioMod", TOOL_DIR / "dotnet"), timeout=timeout)
         files = []
+        discarded_empty_files = []
         for path in sorted(directory.rglob("*")):
             # Skip generated arbitrary extensions, links, and anything outside the worker's export directory.
             if path.suffix.casefold() not in {".fbx", ".png", ".jpg", ".bmp", ".tga", ".webp"} or path.is_symlink():
@@ -296,14 +360,21 @@ def recover_fbx(stage, library, root, selected_file, only, timeout, progress):
                 path = artifact(directory, relative)
             except Hold:
                 continue
+            if path.stat().st_size == 0:
+                discarded_empty_files.append(relative.as_posix())
+                continue
             target = library / "HOLD" / "AssetStudio" / key / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
             files.append(target.relative_to(library).as_posix())
-        exports.append({"mode": key, "exit": status, "files": files, "log": log.relative_to(library).as_posix()})
+        exports.append({"mode": key, "exit": status, "files": files,
+                        "discarded_empty_files": discarded_empty_files, "log": log.relative_to(library).as_posix()})
     if any(export["exit"] != 0 for export in exports):
         return report_hold("worker_failed", "At least one AssetStudioMod export failed; check its log.", exports)
     if not any(Path(file).suffix.casefold() == ".fbx" for export in exports for file in export["files"]):
+        if any(Path(file).suffix.casefold() == ".fbx" for export in exports
+               for file in export["discarded_empty_files"]):
+            return report_hold("empty_fbx", "AssetStudioMod produced only empty FBX files; check its export logs.", exports)
         return report_hold("no_fbx", "AssetStudioMod produced no FBX; check the source, filter and export logs.", exports)
     return report_hold("validation_required", "FBX recovery assets require original source and Blender validation.", exports)
 
@@ -333,11 +404,25 @@ def run(
     db = Path(db).expanduser().resolve()
     if source.is_dir() and (contained_path(source, output) or contained_path(source, db)):
         raise ValueError("Choose an output and experience database outside the input directory")
+    if source.is_file():
+        inputs = {source, *(root / relative for names in probe["files"].values() for relative in names)}
+        # A shared inode can hide a source file behind a different database name.
+        if db in inputs or (db.is_file() and any(path.samefile(db) for path in inputs)):
+            raise ValueError("Choose an experience database that is not an input file")
+    elif db.is_file() and db.stat().st_nlink > 1:
+        # The resolved database path is outside the input directory, but a hard
+        # link can still alias an input recognized by the directory scan.
+        if any((root / relative).samefile(db) for names in probe["files"].values() for relative in names):
+            raise ValueError("Choose an experience database that is not an input file")
+    if external and any(contained_path(external, target) for target in (output, db)):
+        raise ValueError("Choose an output and experience database outside the SourceFiles directory")
     output.mkdir(parents=True, exist_ok=True)
     project_name = name or (source.name if source.is_dir() else source.stem)
     game_folder = output / safe_name(project_name)
     game_folder.mkdir(exist_ok=True)
-    if not game_folder.resolve().is_relative_to(output) or (source.is_dir() and contained_path(source, game_folder)):
+    if (not game_folder.resolve().is_relative_to(output)
+            or (source.is_dir() and contained_path(source, game_folder))
+            or (external and contained_path(external, game_folder))):
         raise ValueError("Library destination resolves outside the output or inside the input")
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     library_final = game_folder / run_id
@@ -385,11 +470,15 @@ def run(
             log = library / "logs" / log_name
             status = worker([sys.executable, PROJECT / "gametoblend" / "extract_worker.py", staging],
                             staging, log, source=root, extras=extras, timeout=timeout)
-            try:
-                extraction = read(artifact(staging, "extraction.json"))
-            except (OSError, ValueError):
+            extraction = None
+            if status == 0:
+                try:
+                    extraction = read(artifact(staging, "extraction.json"))
+                except (OSError, ValueError):
+                    pass
+            if extraction is None:
                 extraction = {"entries": [], "inventory": {}, "unity_versions": [], "errors": [{
-                    "source": source.name, "reason": f"Source worker failed before preparing assets (exit {status}). See logs/{log.name}."
+                    "source": source.name, "reason": f"Source worker did not complete a verified extraction (exit {status}). See logs/{log.name}."
                 }]}
             entries = extraction["entries"]
             index["inventory"] = extraction["inventory"]

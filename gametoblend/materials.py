@@ -7,8 +7,9 @@ from .common import Hold, error_text
 SHADERS = {
     "Standard": ("_MainTex", "_Color", False),
     "Universal Render Pipeline/Lit": ("_BaseMap", "_BaseColor", False),
-    "Unlit/Texture": ("_MainTex", "_Color", True),
-    "Unlit/Color": ("_MainTex", "_Color", True),
+    # The Built-in unlit variants do not share the same source inputs.
+    "Unlit/Texture": ("_MainTex", None, True),
+    "Unlit/Color": (None, "_Color", True),
     "Universal Render Pipeline/Unlit": ("_BaseMap", "_BaseColor", True),
 }
 BASE_TEXTURE = ("_BaseMap", "_MainTex", "_BaseColorMap", "_Base_Texture", "_Albedo_Map", "_MainTexture", "_Texture")
@@ -55,11 +56,15 @@ def resolve_property(label, role, candidates, available):
     return first
 
 
+def urp_lit_nonmetallic_workflow(shader, properties, keywords):
+    return shader == URP_LIT and (properties.get("_WorkflowMode", 1) != 1 or "_SPECULAR_SETUP" in keywords)
+
+
 def map_pbr(shader, active, properties, keywords, base, resolve_texture):
     """Follow the channel layout of the recognized Unity metallic shader variant."""
     if shader not in PBR_VARIANTS:
         return None, None
-    if shader == URP_LIT and (properties.get("_WorkflowMode", 1) != 1 or "_SPECULAR_SETUP" in keywords):
+    if urp_lit_nonmetallic_workflow(shader, properties, keywords):
         return None, None
     map_keyword, _, strength_property = PBR_VARIANTS[shader]
     metallic = None
@@ -90,6 +95,23 @@ def cutout_opacity(shader, properties, keywords, base, tint):
     if texture_alpha and not base.get("alpha_from_input", True):
         return None
     return {"cutoff": cutoff, "tint_alpha": tint[3], "texture_alpha": texture_alpha}
+
+
+def urp_lit_culling(label, shader, floats, ints):
+    """Read only explicitly authored Lit cull state, never stale slots on other shaders."""
+    if shader != URP_LIT:
+        return None
+    modes = [fields["_Cull"] for fields in (floats, ints) if "_Cull" in fields]
+    if not modes:
+        # Do not infer a source runtime default from missing serialized evidence.
+        return None
+    if len(modes) == 2 and modes[0] != modes[1]:
+        raise Hold(f"Material {label!r}: Conflicting _Cull material values {modes!r}")
+    value = modes[0]
+    names = {0: "Off", 1: "Front", 2: "Back"}
+    if value not in names:
+        raise Hold(f"Material {label!r}: Unsupported _Cull material value {value!r}")
+    return names[value]
 
 
 def plan_material(
@@ -131,19 +153,26 @@ def plan_material(
     if preview and wz_terrain and (texture_slot not in active or color_slot not in colors):
         raise Hold(f"Material {label!r}: WzTerrain preview requires saved _MainTex and _StandaloneColor")
     combined = floats | ints
+    nonmetallic_workflow = urp_lit_nonmetallic_workflow(shader, combined, keywords)
     reasons = []
+    cull = urp_lit_culling(label, shader, floats, ints)
+    directional_cull = cull in {"Front", "Back"}
+    if directional_cull:
+        reasons.append(f"URP Lit _Cull {cull} requires review: only rendered surface visibility is mapped; "
+                       "shadow/depth passes and Solid/Workbench are unverified")
     if not supported:
         reasons.append(f"Unsupported shader {shader!r}")
     modes = ("_Surface", "_AlphaClip", "_SmoothnessTextureChannel")
     if shader != URP_LIT:
         modes += ("_Mode",)
     if (keywords or any(combined.get(key, 0) for key in modes)
-            or shader == URP_LIT and combined.get("_WorkflowMode", 1) != 1):
+            or nonmetallic_workflow):
         reasons.append("Shader keywords or surface mode require review")
     if render_queue not in {None, -1, 2000}:
         reasons.append("Custom render queue requires review")
-    # URP keeps the old _MainTex serialized as a hidden compatibility property.
-    obsolete = {"_MainTex"} & active.keys() if shader == URP_LIT else set()
+    # URP retains a hidden _MainTex compatibility property; Built-in
+    # Unlit/Color may retain it after a shader change, but never samples it.
+    obsolete = {"_MainTex"} & active.keys() if shader in {URP_LIT, "Unlit/Color"} else set()
     extra = active.keys() - {texture_slot} - obsolete
     if extra:
         reasons.append(f"Additional source slots: {', '.join(sorted(extra))}")
@@ -172,6 +201,15 @@ def plan_material(
         mapped = {texture_slot}
         approximation = {"reasons": reasons, "base_texture_slot": texture_slot if texture_slot in active else None,
                          "color_property": color_slot if color_slot in colors else None}
+        if directional_cull:
+            approximation["cull"] = {"mode": cull, "scope": "rendered_surface_only"}
+        if not supported and not typed_preview:
+            approximation["mapping_scope"] = "heuristic_material_fallback"
+            reasons.append("Preview uses recognizable saved material properties only; "
+                           "no verified shader or runtime effect reproduction")
+            if render_queue is not None and render_queue >= 3000:
+                approximation["surface_preview"] = "opaque_placeholder"
+                reasons.append("Opaque placeholder; authored render queue alone does not establish source opacity")
         if obsolete:
             approximation["ignored_obsolete_slots"] = sorted(obsolete)
         if wz_terrain and "_SecondTex" in active:
@@ -179,8 +217,12 @@ def plan_material(
         if not wz_terrain and ((not supported and not wz_core_war) or "_EMISSION" in keywords):
             glow = resolve_property(label, "emission tint", ("_EmisColor",) if wz_core_war else EMISSION_COLOR, colors)
             if glow and any(colors[glow][:3]):
-                strength = resolve_property(label, "emission strength",
-                                            ("_EmissiveIntensity",) if wz_core_war else EMISSION_STRENGTH, combined)
+                # URP Lit samples the already-resolved HDR _EmissionColor.
+                # Its Inspector intensity controls do not multiply it in the shader.
+                strength = None if shader == URP_LIT else resolve_property(
+                    label, "emission strength",
+                    ("_EmissiveIntensity",) if wz_core_war else EMISSION_STRENGTH, combined,
+                )
                 emission_slot = resolve_property(label, "emission texture",
                                                  ("_EmissivieTexture",) if wz_core_war else EMISSION_TEXTURE, active)
                 if wz_core_war and (not strength or not emission_slot):
@@ -240,6 +282,10 @@ def plan_material(
               or any(combined.get(key, 0) for key in ("_Mode", "_AlphaClip", "_Surface"))
               or render_queue is not None and render_queue >= 2450):
             reasons.append("Source opacity mode is outside the verified cutout mapping")
+        if nonmetallic_workflow:
+            # URP Lit's specular BRDF does not read _Metallic. The Blender
+            # preview uses a neutral non-metallic fallback, not converted specular.
+            reasons.append("URP Lit specular workflow is not mapped; using a non-metallic preview")
         metallic_map, smoothness_map = map_pbr(shader, active, combined, keywords, base, pbr_texture)
         if metallic_map:
             mapped.add("_MetallicGlossMap")
@@ -276,10 +322,11 @@ def plan_material(
     return {
         "id": material_id, "name": label, "shader": shader, "shader_id": shader_id, "unlit": unlit,
         "base": base,
-        "tint": tint, "metallic": 0 if typed_preview else combined.get("_Metallic", 0),
+        "tint": tint, "metallic": 0 if typed_preview or nonmetallic_workflow else combined.get("_Metallic", 0),
         "roughness": 1 - smoothness,
         "emission": emitter, "normal": normal, "metallic_map": metallic_map, "smoothness_map": smoothness_map,
         "opacity": opacity,
+        "cull": cull,
         "approximation": approximation, "retained_textures": retained,
         "original": {"floats": floats, "ints": ints, "colors": colors, "keywords": keywords,
                      "texture_slots": textures, "render_queue": render_queue},

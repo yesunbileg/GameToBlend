@@ -17,7 +17,7 @@ def test_scene_only_index_shows_input_diagnostic_in_gui(tmp_path):
     })))
     fake = SimpleNamespace(
         root=SimpleNamespace(after=lambda *args: scheduled.append(args)), poll=lambda: None,
-        events=events, status=SimpleNamespace(set=status.append), entries={},
+        events=events, status=SimpleNamespace(set=status.append), entries={}, pending_results=None,
         start_button=SimpleNamespace(configure=lambda **kwargs: None),
         open_button=SimpleNamespace(configure=lambda **kwargs: None),
         tree=SimpleNamespace(insert=lambda parent, position, values: rows.append(values) or "row"),

@@ -57,3 +57,37 @@ def test_file_copy_publishes_verified_bytes_and_deduplicates(tmp_path):
     assert entry["sha256"] == duplicate["sha256"] == file_hash(published)
     assert duplicate["file"] == entry["file"] and duplicate["duplicate_of"] == entry["id"]
     assert list(published.parent.iterdir()) == [published]
+
+
+def test_conflicting_media_keeps_first_verified_record_and_bytes(tmp_path):
+    source, final, first = fixture(tmp_path)
+    conflict = source.with_name("other.wav")
+    conflict.write_bytes(b"another verified recording")
+    second = first | {
+        "id": "123456789abc1",
+        "staged_file": conflict.name,
+        "file_meta": {"sha256": file_hash(conflict)},
+    }
+
+    install_outputs([first, second], final, source.parent)
+
+    assert first["status"] == "FILE"
+    assert first["sha256"] == file_hash(final / first["file"]) == file_hash(source)
+    assert second["status"] == "HOLD"
+    assert "already exists" in " ".join(second["reasons"])
+    assert read(final / second["report"]) == second
+    assert list((final / "Audio").iterdir()) == [final / first["file"]]
+
+
+def test_media_can_publish_without_hardlinks(tmp_path, monkeypatch):
+    import errno
+
+    source, final, entry = fixture(tmp_path)
+
+    def unavailable(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "simulated output filesystem without hard-link support")
+
+    monkeypatch.setattr(Path, "hardlink_to", unavailable)
+    install_outputs([entry], final, source.parent)
+    assert entry["status"] == "FILE"
+    assert (final / entry["file"]).read_bytes() == source.read_bytes()
