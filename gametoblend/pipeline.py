@@ -18,6 +18,7 @@ from .analyzer import analyze
 from .common import CATEGORIES, Hold, artifact, contained_path, data_hash, dump, encode, error_text, file_hash, read, safe_name
 from .isolation import PROJECT, TOOL_DIR, blender_executable, check_isolation, worker
 from .learning import Experience, METHODS, fingerprint, now
+from .unityfs_intake import REJECTED as UNITYFS_HEADER_REJECTED, UNVERIFIED as UNITYFS_INTAKE_UNVERIFIED
 
 
 ADAPTERS = {"unity": "UnityPy", "unity-package": "Unity package GUID index", "unity-mixed": "UnityPy and Unity package GUID index"}
@@ -321,14 +322,17 @@ def compile_assets(entries, stage, library, category_ids, experience, run_id, to
     return attempts
 
 
-def recover_fbx(stage, library, root, selected_file, only, timeout, progress):
+def recovery_hold(library, progress, code, reason, exports):
     report = library / "HOLD" / "assetstudio-recovery.json"
+    result = {"status": "HOLD", "code": code, "reason": reason, "exports": exports}
+    dump(report, result)
+    progress(f"AssetStudio recovery HOLD: {reason} See HOLD/{report.name}.")
+    return result
 
+
+def recover_fbx(stage, library, root, selected_file, only, timeout, progress):
     def report_hold(code, reason, exports):
-        result = {"status": "HOLD", "code": code, "reason": reason, "exports": exports}
-        dump(report, result)
-        progress(f"AssetStudio recovery HOLD: {reason} See HOLD/{report.name}.")
-        return result
+        return recovery_hold(library, progress, code, reason, exports)
 
     if not RECOVERY_MODEL.is_file() or not shutil.which(str(RECOVERY_MODEL)):
         return report_hold("tool_unavailable",
@@ -477,12 +481,15 @@ def run(
                 except (OSError, ValueError):
                     pass
             if extraction is None:
-                extraction = {"entries": [], "inventory": {}, "unity_versions": [], "errors": [{
+                extraction = {"entries": [], "inventory": {}, "unity_versions": [], "native_intake_unverified": True,
+                              "errors": [{
                     "source": source.name, "reason": f"Source worker did not complete a verified extraction (exit {status}). See logs/{log.name}."
                 }]}
             entries = extraction["entries"]
             index["inventory"] = extraction["inventory"]
             index["profile"]["unity_versions"] = extraction["unity_versions"]
+            if input_evidence := extraction.get("input_evidence"):
+                index["input_evidence"] = input_evidence
             input_diagnostics = extraction.get("input_diagnostics", [])
             if input_diagnostics:
                 index["input_diagnostics"] = input_diagnostics
@@ -501,7 +508,22 @@ def run(
             attempts = compile_assets(entries, staging, library, category_ids, store, run_id, tools, rev, recipe, timeout, progress,
                                       warn_history)
             if recovery and config.get("unity-native") and not scene_only:
-                index["recovery"] = recover_fbx(staging, library, root, probe["selected_file"], only, timeout, progress)
+                if any(item["code"] == UNITYFS_HEADER_REJECTED for item in input_diagnostics):
+                    index["recovery"] = recovery_hold(
+                        library, progress, UNITYFS_HEADER_REJECTED,
+                        "Fix or remove rejected UnityFS inputs before FBX recovery.", [],
+                    )
+                elif extraction.get("native_intake_unverified") or any(
+                    item["code"] == UNITYFS_INTAKE_UNVERIFIED for item in input_diagnostics
+                ):
+                    index["recovery"] = recovery_hold(
+                        library, progress, UNITYFS_INTAKE_UNVERIFIED,
+                        "The source worker did not verify input admission; FBX recovery was not started.", [],
+                    )
+                else:
+                    index["recovery"] = recover_fbx(
+                        staging, library, root, probe["selected_file"], only, timeout, progress,
+                    )
         else:
             entries = [issue_entry(engine, source.name, HOLD_MESSAGES[engine])]
             index["inventory"] = {}

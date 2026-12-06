@@ -20,8 +20,12 @@ from .animation import TRANSFORM_BINDINGS, channel_sample, packed_channels, shap
 from .common import Hold, category, data_hash, dump, error_text, file_hash
 from .effects import EFFECT_RENDERERS, capture_effect
 from .materials import TYPED_PREVIEW_PROPERTIES, URP_LIT, UnsupportedAOShadow, material_approximations, plan_material
+from .reference_evidence import ReferenceTrace
 from .shader_culling import urp_lit_shader_cull_default
 from .textures import write_rgba_half, write_rgba_precision
+from .unityfs_intake import (
+    REJECTED as UNITYFS_HEADER_REJECTED, UNVERIFIED as UNITYFS_INTAKE_UNVERIFIED, probe as probe_unityfs,
+)
 
 
 RENDERERS = {"MeshRenderer", "SkinnedMeshRenderer"}
@@ -225,8 +229,10 @@ class UnityGraph:
         self.readers = []
         self.errors = []
         self.input_diagnostics = []
+        self.input_evidence = []
         self.objects = {}
         self.containers = defaultdict(set)
+        self.reference_trace = None
 
         def index(file, physical, chain=()):
             if isinstance(file, SerializedFile):
@@ -242,6 +248,18 @@ class UnityGraph:
 
         for name in names:
             try:
+                try:
+                    receipt = probe_unityfs(root / name)
+                except (Hold, OSError) as exc:
+                    code = UNITYFS_HEADER_REJECTED if isinstance(exc, Hold) else UNITYFS_INTAKE_UNVERIFIED
+                    reason = error_text(exc)
+                    self.errors.append({"source": name, "reason": reason})
+                    self.input_diagnostics.append({"source": name, "code": code, "reason": reason})
+                    continue
+                if receipt is not None:
+                    self.input_evidence.append({
+                        "source": name, "evidence_scope": "unityfs_header_only", **receipt,
+                    })
                 loaded = self.env.load_file(str(root / name))
                 scene = streamed_scene_evidence(loaded)
                 if scene:
@@ -285,14 +303,21 @@ class UnityGraph:
             self.objects[key] = reader.parse_as_object()
         return self.objects[key]
 
-    def resolve(self, pointer, expected=None):
+    def resolve(self, pointer, expected=None, *, origin=None, relation=None):
+        def unresolved(code, reason, **details):
+            trace = self.reference_trace
+            if trace is not None:
+                trace.add(code, pointer, expected, origin=origin, relation=relation, **details)
+            return Hold(reason)
+
         if not pointer:
-            raise Hold(f"Missing Unity reference{f' to {expected}' if expected else ''}")
+            raise unresolved("null_pointer", f"Missing Unity reference{f' to {expected}' if expected else ''}")
         file_id, path_id = pointer.m_FileID, pointer.m_PathID
         serial = pointer.assetsfile
+        authored = None
         if file_id:
             if file_id <= 0 or file_id > len(serial.externals):
-                raise Hold(f"Invalid external file index {file_id} for PathID {path_id}")
+                raise unresolved("invalid_external_index", f"Invalid external file index {file_id} for PathID {path_id}")
             authored = serial.externals[file_id - 1].path
             external = authored.replace("\\", "/")
             basename = external.rsplit("/", 1)[-1]
@@ -304,7 +329,9 @@ class UnityGraph:
                 parent = PurePosixPath(self.sources[serial][0]).parent
                 target = posixpath.normpath(posixpath.join(parent, external))
                 if target == ".." or target.startswith("../"):
-                    raise Hold(f"External Unity file {authored} leaves the source root for PathID {path_id}")
+                    raise unresolved("external_outside_source",
+                                     f"External Unity file {authored} leaves the source root for PathID {path_id}",
+                                     authored=authored)
                 options = [item for item in options if item.parent is self.env and self.sources[item] == (target,)]
             else:
                 label = basename
@@ -317,11 +344,16 @@ class UnityGraph:
                 if siblings:
                     options = siblings
             if len(options) != 1:
-                raise Hold(f"Missing or ambiguous external Unity file {label} for PathID {path_id}")
+                raise unresolved("ambiguous_external" if options else "missing_external",
+                                 f"Missing or ambiguous external Unity file {label} for PathID {path_id}",
+                                 authored=authored, candidates=options)
             serial = options[0]
         reader = serial.objects.get(path_id)
         if reader is None or (expected and reader.type.name != expected):
-            raise Hold(f"Unity PathID {path_id} does not resolve to {expected or 'an object'}")
+            raise unresolved("missing_path_id" if reader is None else "class_mismatch",
+                             f"Unity PathID {path_id} does not resolve to {expected or 'an object'}",
+                             authored=authored, candidates=(serial,) if authored is not None else (),
+                             actual=reader.type.name if reader is not None else None)
         return reader
 
     def stream(self, reader, name, offset, size):
@@ -452,7 +484,7 @@ class Package:
         return refs[1]["id"]
 
     def target(self, origin, relation, pointer, expected=None):
-        reader = self.graph.resolve(pointer, expected)
+        reader = self.graph.resolve(pointer, expected, origin=origin, relation=relation)
         return reader, self.link(origin, relation, reader)
 
     def mesh(self, reader):
@@ -843,8 +875,9 @@ class Package:
                 if not pointer:
                     ids.append(None)
                     continue
+                relation = f"lod[{index}].renderer[{slot}]"
                 try:
-                    target = self.graph.resolve(pointer)
+                    target = self.graph.resolve(pointer, origin=reader, relation=relation)
                 except Hold as exc:
                     raise Hold(f"LOD {index} renderer slot {slot} FileID {pointer.m_FileID} "
                                f"PathID {pointer.m_PathID}: {exc}") from exc
@@ -858,7 +891,7 @@ class Package:
                     target_ref = self.graph.reference(target)
                     raise Hold(f"LOD {index} renderer slot {slot} points to {target_ref['file']} "
                                f"{target.type.name} PathID {target.path_id} outside the verified renderers of this asset")
-                ids.append(self.link(reader, f"lod[{index}].renderer[{slot}]", target))
+                ids.append(self.link(reader, relation, target))
             levels.append({"screen_relative_height": height, "fade_transition_width": width,
                            "fade_mode": level.fadeMode, "renderer_ids": ids, "renderer_pointers": pointers})
         metadata = {
@@ -934,7 +967,7 @@ class Package:
                 obj = self.graph.get(comp)
                 clips = {}
                 for pointer in legacy_clip_pointers(obj):
-                    clip = self.graph.resolve(pointer, "AnimationClip")
+                    clip = self.graph.resolve(pointer, "AnimationClip", origin=comp, relation="legacy_clip")
                     clips[self.graph.identity(clip)] = clip
                 for reader in (clips[uid] for uid in sorted(clips)):
                     clip_id = self.link(comp, "legacy_clip", reader)
@@ -1364,7 +1397,7 @@ class UnityCache:
                 pointer = item[1] if isinstance(item, tuple) else item.component
                 if pointer:
                     # ClassIDs identify renderers without executing or decoding MonoBehaviour scripts.
-                    result.append(self.graph.resolve(pointer))
+                    result.append(self.graph.resolve(pointer, origin=game_object, relation="component"))
             if len({id(component) for component in result}) != len(result):
                 raise Hold(f"GameObject PathID {game_object.path_id} lists the same Unity component more than once")
             self.component_cache[key] = result
@@ -1678,11 +1711,14 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
             continue
         matched = not term
         entry = None
+        start = len(entries)
+        trace = None
         try:
             trans = graph.get(reader)
             if trans.m_Father:
                 continue
-            obj_reader = graph.resolve(trans.m_GameObject, "GameObject")
+            trace = graph.reference_trace = ReferenceTrace(graph.sources)
+            obj_reader = graph.resolve(trans.m_GameObject, "GameObject", origin=reader, relation="game_object")
             entry = graph.object_record(obj_reader)
             matched = selected(entry)
             # Complete root discovery includes roots whose first mesh is on a descendant.
@@ -1695,14 +1731,21 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
                     raise Hold("Unity Transform hierarchy has a cycle or a duplicate child")
                 visited.add(id(item))
                 transform = graph.get(item)
-                gm = graph.resolve(transform.m_GameObject, "GameObject")
+                gm = graph.resolve(transform.m_GameObject, "GameObject", origin=item, relation="game_object")
                 if not matched:
                     matched = selected(graph.object_record(gm))
                 components = cache.components(gm)
                 useful |= any(comp.type.name in SELECTABLE_COMPONENTS for comp in components)
                 if not matched and any(selection.values()):
-                    matched = cache.has_selected_dependency(components, selection)
-                stack.extend(graph.resolve(child) for child in transform.m_Children or [])
+                    # Name filtering deliberately ignores unresolved speculative
+                    # links. Only record diagnostics from actual asset inspection.
+                    graph.reference_trace = None
+                    try:
+                        matched = cache.has_selected_dependency(components, selection)
+                    finally:
+                        graph.reference_trace = trace
+                stack.extend(graph.resolve(child, origin=item, relation="child_transform")
+                             for child in transform.m_Children or [])
             if not matched or not useful:
                 continue
             traversed.update(visited)
@@ -1743,11 +1786,17 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
                 filter_read_error(reader, exc)
             else:
                 raise
+        finally:
+            graph.reference_trace = None
+            if trace is not None:
+                trace.attach(entries, start)
 
     for reader in readers:
         kind = reader.type.name
         if kind not in (FILE_TYPES.keys() | UNSUPPORTED_TYPES.keys() | {"Mesh", "AnimationClip", "GameObject"}):
             continue
+        start = len(entries)
+        trace = graph.reference_trace = ReferenceTrace(graph.sources)
         try:
             entry = graph.object_record(reader, scope=FILE_TYPES.get(kind, UNSUPPORTED_TYPES.get(kind)))
             if not selected(entry):
@@ -1774,6 +1823,9 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
         except Exception as exc:
             fallback = graph.object_record(reader, f"{kind} {reader.path_id}", FILE_TYPES.get(kind))
             entries.append(fallback | {"status": "HOLD", "reasons": [error_text(exc)]})
+        finally:
+            graph.reference_trace = None
+            trace.attach(entries, start)
 
     return {
         "entries": sorted(entries, key=lambda entry: (entry["category"], entry["name"].casefold(), entry["id"])),
@@ -1781,5 +1833,10 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
         "unity_versions": sorted({str(serial.unity_version) for serial in graph.sources}),
         "errors": graph.errors,
         "input_diagnostics": [item for item in graph.input_diagnostics
-                              if not selected_file or item["source"] == selected_file],
+                              if not selected_file or item["source"] == selected_file
+                              or item["code"] in {UNITYFS_HEADER_REJECTED, UNITYFS_INTAKE_UNVERIFIED}],
+        "input_evidence": sorted(
+            (item for item in graph.input_evidence if not selected_file or item["source"] == selected_file),
+            key=lambda item: item["source"],
+        ),
     }

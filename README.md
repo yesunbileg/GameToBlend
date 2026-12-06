@@ -91,6 +91,8 @@ Emission-ийн пиксел, өндөр нарийвчлалтай texture, FPS
 
 `./bin/gametoblend index /path/to/Game_Data > source-index.json` нь файл хөрвүүлэхээс өмнө asset, dependency болон AnimationClip ID-ийн холбоосыг шалгана. `SOURCE_PASS` нь эхийн шалгалт давсныг заана. `diagnostics` талбарт асуудлын шалтгаан, тохирох tool болон дараагийн шалгалт бий. Индексийн зөвлөмжийг одоогоор тогтмол дүрмээр гаргадаг.
 
+Эх PPtr-ийн алдааны бүтэцтэй мэдээлэл ба UnityFS толгой шалгах хязгаарыг [REA-тай харьцуулсан тэмдэглэл](docs/rea-evidence-integration.md)-ээс харна уу.
+
 Unity `LODGroup`-ийн renderer холбоос, түвшний дараалал, дэлгэцийн босго `asset_index.json` болон `.blend`-ийн `unity_lod_groups` талбарт хадгалагдана. Идэвхтэй group-ийн 0-р түвшний renderer анх харагдах бөгөөд бусад түвшний mesh-ийг Outliner-оос нээж засварлаж болно. Unity-ийн камерын шилжилт ба cross-fade баталгаажаагүй тул гаралт `PREVIEW` төлөвтэй байна.
 
 LODGroup нь Particle, Trail эсвэл Line renderer-тэй холбогдсон бол гаралт `HOLD` хэвээр байна. Индекс болон HOLD тайланд холбоотой renderer-ийн PathID, LOD түвшин, дэлгэцийн босгыг хадгална. Unity-ийн effect тоглолт баталгаажаагүй тул `.blend` гаргахгүй. TrailRenderer-ийн `source_emitter` нь эх файлын Transform, эцэг Transform, local байрлал/эргэлт/хэмжээг, `source_renderer_settings` нь зурах дараалал ба сүүдрийн тохиргоог хадгална. Энэ нь тоглолтын үеийн зам биш.
