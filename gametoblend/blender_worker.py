@@ -446,8 +446,17 @@ def create_skin(collection, renderer, mesh_obj, nodes):
     try:
         for name, matrix in zip(names, matrices, strict=True):
             bone = data.edit_bones.new(name)
-            bone.length = 0.12
+            length = 0.12
+            bone.length = length
             bone.matrix = matrix
+            if not close_flat(bone.matrix, matrix):
+                # Matrix-to-roll conversion can lose precision near the
+                # opposite Y direction. Preserve the source head, direction
+                # and Z-axis roll without changing the rigid bind or its tolerance.
+                bone.head = matrix.translation
+                bone.tail = bone.head + matrix.col[1].to_3d().normalized() * length
+                bone.align_roll(matrix.col[2].to_3d())
+                check(close_flat(bone.matrix, matrix), "Original bind pose matrix changed")
             bones.append(bone)
         for index, uid in enumerate(spec["bones"]):
             parent = nodes[uid].parent
