@@ -11,16 +11,42 @@ from .common import Hold
 from .texture_precision import write_rgba_precision_exr
 
 
+def _precision_mip_count(texture, reader, label):
+    if (texture.m_ImageCount != 1 or texture.m_TextureDimension != 2 or texture.m_ColorSpace != 0
+            or reader.assets_file.header.endian != "<"
+            or reader.assets_file.target_platform in {BuildTarget.Switch, BuildTarget.XBOX360}
+            or texture.m_PlatformBlob or texture.m_MipsStripped):
+        raise Hold(f"{label} requires a linear, little-endian, unswizzled 2D texture with no stripped mips")
+    mip_count = texture.m_MipCount
+    if mip_count is None and texture.m_MipMap is False:
+        mip_count = 1
+    if mip_count is None:
+        raise Hold(f"{label} requires a declared mip count")
+    return mip_count
+
+
+def _precision_payload(texture, label):
+    payload = texture.get_image_data()
+    if texture.m_CompleteImageSize != len(payload):
+        raise Hold(f"{label} reports {texture.m_CompleteImageSize} payload bytes, found {len(payload)}")
+    return payload
+
+
 def write_rgba_half(path, texture, reader):
+    label = f"RGBAHalf Texture2D PathID {reader.path_id}"
+    mip_count = _precision_mip_count(texture, reader, label)
     width, height = texture.m_Width, texture.m_Height
-    if (width < 1 or height < 1 or texture.m_ImageCount != 1 or texture.m_TextureDimension != 2
-            or texture.m_ColorSpace != 0 or reader.assets_file.header.endian != "<"
-            or reader.assets_file.target_platform in {BuildTarget.Switch, BuildTarget.XBOX360}):
-        raise Hold("RGBAHalf requires a linear, little-endian, unswizzled 2D texture")
-    source = texture.get_image_data()
+    if not (1 <= width <= 0x7fffffff // 8 and 1 <= height <= 0x7fffffff):
+        raise Hold(f"{label}: Invalid dimensions {width}x{height}")
+    if not (1 <= mip_count <= max(width, height).bit_length()):
+        raise Hold(f"{label}: Invalid mip count {mip_count} for {width}x{height} texture")
+    source = _precision_payload(texture, label)
+    # Export only the first mip, but verify the entire declared byte layout.
+    expected_size = 8 * sum(max(1, width >> level) * max(1, height >> level)
+                            for level in range(mip_count))
+    if len(source) != expected_size:
+        raise Hold(f"{label}: payload needs {expected_size} bytes, found {len(source)}")
     row_size = width * 8
-    if len(source) < row_size * height:
-        raise Hold(f"RGBAHalf first mip needs {row_size * height} bytes, found {len(source)}")
 
     def attribute(name, kind, payload):
         return name + b"\0" + kind + b"\0" + pack("<I", len(payload)) + payload
@@ -76,19 +102,8 @@ def write_rgba_precision(path, texture, reader):
     """Check the Unity serialization before using the raw FLOAT EXR route."""
     texture_format = TextureFormat(texture.m_TextureFormat)
     label = f"{texture_format.name} Texture2D PathID {reader.path_id}"
-    if (texture.m_ImageCount != 1 or texture.m_TextureDimension != 2 or texture.m_ColorSpace != 0
-            or reader.assets_file.header.endian != "<"
-            or reader.assets_file.target_platform in {BuildTarget.Switch, BuildTarget.XBOX360}
-            or texture.m_PlatformBlob or texture.m_MipsStripped):
-        raise Hold(f"{label} requires a linear, little-endian, unswizzled 2D texture with no stripped mips")
-    mip_count = texture.m_MipCount
-    if mip_count is None and texture.m_MipMap is False:
-        mip_count = 1
-    if mip_count is None:
-        raise Hold(f"{label} requires a declared mip count")
-    payload = texture.get_image_data()
-    if texture.m_CompleteImageSize != len(payload):
-        raise Hold(f"{label} reports {texture.m_CompleteImageSize} payload bytes, found {len(payload)}")
+    mip_count = _precision_mip_count(texture, reader, label)
+    payload = _precision_payload(texture, label)
     try:
         write_rgba_precision_exr(path, payload, texture.m_Width, texture.m_Height,
                                  texture_format=texture_format, mip_count=mip_count)

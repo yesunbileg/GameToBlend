@@ -76,3 +76,40 @@ def test_nonfinite_half_never_replaces_existing_output(tmp_path, invalid):
         write_rgba_half(path, texture, reader)
     assert path.read_bytes() == b"previous"
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(("payload", "overrides", "reason"), [
+    (bytes(32), {"m_MipCount": 2}, "needs 40 bytes"),
+    (bytes(32), {"m_CompleteImageSize": 31}, "reports 31 payload bytes"),
+    (bytes(33), {}, "needs 32 bytes"),
+    (bytes(32), {"m_MipsStripped": 1}, "no stripped mips"),
+    (bytes(32), {"m_PlatformBlob": [1]}, "unswizzled"),
+    (bytes(32), {"m_MipCount": 3}, "Invalid mip count"),
+    (bytes(32), {"m_MipCount": None}, "requires a declared mip count"),
+])
+def test_half_rejects_unverified_metadata(tmp_path, payload, overrides, reason):
+    texture, reader = texture_and_reader(payload, m_TextureFormat=TextureFormat.RGBAHalf, **overrides)
+    path = tmp_path / "encoded.exr"
+    path.write_bytes(b"previous")
+    with pytest.raises(Hold, match=f"RGBAHalf Texture2D PathID 100.*{reason}"):
+        write_rgba_half(path, texture, reader)
+    assert path.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_half_exr_keeps_base_mip_channel_words_from_valid_chain(tmp_path):
+    # Unequal rows, negative zero, smallest subnormal, and a distinct lower mip.
+    bottom = (0x8000, 0x0001, 0x3c00, 0x3800)
+    top = (0x4000, 0xb400, 0x4c00, 0x0000)
+    payload = struct.pack("<28H", *(bottom * 3 + top * 3 + (0x3555,) * 4))
+    texture, reader = texture_and_reader(payload, width=3, height=2, count=2,
+                                         m_TextureFormat=TextureFormat.RGBAHalf)
+    path = tmp_path / "encoded.exr"
+    write_rgba_half(path, texture, reader)
+    data = path.read_bytes()
+    assert struct.unpack_from("<II", data) == (20000630, 2)
+    assert b"A\0" + struct.pack("<iB3xii", 1, 0, 1, 1) in data
+    size = struct.calcsize("<ii12H")
+    for y, row in enumerate((top, bottom)):
+        expected = tuple(row[i] for i in (3, 2, 1, 0) for _ in range(3))
+        assert struct.unpack_from("<ii12H", data, len(data) - (2 - y) * size) == (y, 24, *expected)
