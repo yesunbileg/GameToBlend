@@ -36,6 +36,8 @@ def streamed_curves(stream, count):
                 raise Hold(f"Invalid packed streamed channel {index} at {time:g} s")
             seen.add(index)
             if time in (STREAM_SENTINEL, -math.inf):
+                if index in before:
+                    raise Hold(f"Duplicate packed streamed initial key in channel {index} at {time:g} s")
                 before[index] = value
             else:
                 keys = curves[index]

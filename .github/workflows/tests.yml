@@ -69,7 +69,7 @@ jobs:
           .venv/bin/python -m pip install '.[test]'
 
       - name: Check Python code
-        run: .venv/bin/ruff check gametoblend tests
+        run: .venv/bin/ruff check gametoblend tests scripts
 
       - name: Check production worker isolation
         run: |

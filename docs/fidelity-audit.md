@@ -59,3 +59,19 @@ echo "$audit_dir"
 - `ShadowsOnly`: жижиг Blender 5.3 fixture-ийг нээх болон Collection Append хийхэд Cycles/Eevee дээр caster харагдаагүй мөртлөө сүүдэр үлдсэн. Ижил тохиргоотой Workbench дээр caster харагдсан. Иймээс converter-ийн `HOLD` хэвээр; нэг renderer дээр ажилласныг бүрэн дэмжлэг гэж үзэхгүй.
 - Particle болон Trail-ийн fixture-д source тохиргоо уншигдсан ч хугацаатай particle snapshot, emitter хөдөлгөөн, trail цэгийн түүх bundle-д байхгүй. Иймд аль аль нь `HOLD`; static LineRenderer-ийн ажилладаг зам үүнээс тусдаа.
 - Бодит дүрийн pose/Action болон эдгээр эффектийн Unity–Blender харьцуулалт хийхэд ижил эх, камер, хугацаа болон seed-тэй Unity Editor-ийн reference хэрэгтэй. Blender-ийн reopen/Append шалгалт дангаараа тэр харьцуулалтыг орлохгүй.
+
+### Particle ба Trail-ийн runtime хэмжилт тулгах
+
+Unity ба Blender-ээс авсан хоёр JSON хэмжилтийг нэг effect, ижил fixture,
+emitter хөдөлгөөн, seed, simulation step, sample tick-ээр бэлдэнэ. Ажиглалтыг
+ижил world-space тэнхлэг, эхлэл, метрийн нэгжид хөрвүүлсэн байх ёстой. JSON
+схем ба particle ID-ийн нөхцөл [харьцуулагчийн эхэнд](../scripts/compare_effect_reference.py) бий.
+
+```bash
+.venv/bin/python scripts/compare_effect_reference.py unity.json blender.json
+```
+
+Код 0 бол зөвхөн өгсөн кадрын байрлал, өргөн, particle ID эсвэл trail цэгийн
+дараалал таарсан; 1 бол зөрүүтэй, 2 бол дутуу эсвэл тулгах боломжгүй өгөгдөл.
+Энэ хэрэгсэл хэмжилт өөрөө авахгүй, эх үүсвэр, рендер болон бусад хугацааны
+байдлыг батлахгүй. Бодит Unity reference байхгүй үед Particle/Trail `HOLD` хэвээр.

@@ -23,7 +23,7 @@ UI-д биш харгалзах уншигч эсвэл Blender worker-д нэм
 
 ```bash
 ./bin/setup
-.venv/bin/ruff check gametoblend tests
+.venv/bin/ruff check gametoblend tests scripts
 ./bin/gametoblend tools
 .venv/bin/python -m pytest -ra
 ```
