@@ -19,7 +19,8 @@ from UnityPy.streams import EndianBinaryReader
 from .animation import TRANSFORM_BINDINGS, channel_sample, packed_channels, shape_channels
 from .common import Hold, category, data_hash, dump, error_text, file_hash
 from .effects import EFFECT_RENDERERS, capture_effect
-from .materials import TYPED_PREVIEW_PROPERTIES, UnsupportedAOShadow, material_approximations, plan_material
+from .materials import TYPED_PREVIEW_PROPERTIES, URP_LIT, UnsupportedAOShadow, material_approximations, plan_material
+from .shader_culling import urp_lit_shader_cull_default
 from .textures import write_rgba_half, write_rgba_precision
 
 
@@ -598,11 +599,15 @@ class Package:
             self.images[image_id] = image
             return {"image": image_id, "scale": textures[slot]["scale"], "offset": textures[slot]["offset"]}
 
+        shader_cull_default = None
+        if name == URP_LIT and "_Cull" not in floats and "_Cull" not in ints:
+            shader_cull_default = urp_lit_shader_cull_default(shader.m_ParsedForm)
         planned = plan_material(
             uid, material.m_Name, name, shader_id, textures=textures, floats=floats, ints=ints, colors=colors,
             keywords=keywords.split() if isinstance(keywords, str) else keywords,
             render_queue=material.m_CustomRenderQueue, preview=self.cache.material_preview,
             resolve_texture=resolve_texture, shader_properties=shader_properties,
+            shader_cull_default=shader_cull_default,
         )
         if sampling_preview:
             if planned["approximation"] is None:

@@ -83,6 +83,12 @@ def test_emission_rgb_is_independent_of_alpha(tmp_path, monkeypatch, required_bl
 
     def emission_source(objects, *args, **kwargs):
         objects = deepcopy(objects)
+        if shader_name != "Standard":
+            # This fixture tests emission, not inherited culling. Author Off for
+            # each URP material because the synthetic shader has no pass metadata.
+            for kind, data in objects.values():
+                if kind == "Material":
+                    data["m_SavedProperties"]["m_Floats"].append(("_Cull", 0.0))
         if 41 in objects:
             panel = objects[41][1]
             panel["m_ValidKeywords"] = ["_EMISSION"]

@@ -24,6 +24,7 @@ PBR_VARIANTS = {
 }
 ALBEDO_ALPHA_KEYWORD = "_SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A"
 URP_LIT = "Universal Render Pipeline/Lit"
+_CULL_NOT_INSPECTED = object()
 WHITE = (1, 1, 1, 1)
 AO_SHADOW = "Custom/AO shadow"
 WZ_CORE_WAR = "Custom/Standalone/WzCoreWar"
@@ -97,26 +98,31 @@ def cutout_opacity(shader, properties, keywords, base, tint):
     return {"cutoff": cutoff, "tint_alpha": tint[3], "texture_alpha": texture_alpha}
 
 
-def urp_lit_culling(label, shader, floats, ints):
-    """Read only explicitly authored Lit cull state, never stale slots on other shaders."""
+def urp_lit_culling(label, shader, floats, ints, shader_cull_default=_CULL_NOT_INSPECTED):
+    """Resolve authored material state before verified serialized shader evidence."""
     if shader != URP_LIT:
         return None
     modes = [fields["_Cull"] for fields in (floats, ints) if "_Cull" in fields]
-    if not modes:
-        # Do not infer a source runtime default from missing serialized evidence.
-        return None
     if len(modes) == 2 and modes[0] != modes[1]:
         raise Hold(f"Material {label!r}: Conflicting _Cull material values {modes!r}")
-    value = modes[0]
     names = {0: "Off", 1: "Front", 2: "Back"}
-    if value not in names:
-        raise Hold(f"Material {label!r}: Unsupported _Cull material value {value!r}")
-    return names[value]
+    if modes:
+        value = modes[0]
+        if type(value) not in {int, float} or value not in names:
+            raise Hold(f"Material {label!r}: Unsupported _Cull material value {value!r}")
+        return names[value]
+    # The editor-package path has no parsed Shader pass table. Native Unity
+    # callers must pass a value explicitly, including None when unverified.
+    if shader_cull_default is _CULL_NOT_INSPECTED:
+        return None
+    if type(shader_cull_default) not in {int, float} or shader_cull_default not in names:
+        raise Hold(f"Material {label!r}: _Cull shader default or render-pass binding could not be verified")
+    return names[shader_cull_default]
 
 
 def plan_material(
     material_id, label, shader, shader_id, *, textures, floats, ints, colors, keywords,
-    render_queue, preview, resolve_texture, shader_properties=None,
+    render_queue, preview, resolve_texture, shader_properties=None, shader_cull_default=_CULL_NOT_INSPECTED,
 ):
     # Python accepts NaN/Infinity even though they are not portable JSON
     # and cannot be faithful Blender material parameters. Reject before
@@ -155,7 +161,7 @@ def plan_material(
     combined = floats | ints
     nonmetallic_workflow = urp_lit_nonmetallic_workflow(shader, combined, keywords)
     reasons = []
-    cull = urp_lit_culling(label, shader, floats, ints)
+    cull = urp_lit_culling(label, shader, floats, ints, shader_cull_default)
     directional_cull = cull in {"Front", "Back"}
     if directional_cull:
         reasons.append(f"URP Lit _Cull {cull} requires review: only rendered surface visibility is mapped; "
