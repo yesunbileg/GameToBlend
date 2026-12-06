@@ -2,6 +2,7 @@
 import math
 import struct
 from bisect import bisect_right
+from itertools import pairwise
 
 from .common import Hold
 
@@ -131,9 +132,14 @@ def dense_channels(dense, count):
     if (samples < 1 or len(data) != samples * count or not math.isfinite(rate) or rate <= 0
             or not math.isfinite(begin) or not all(map(math.isfinite, data))):
         raise Hold("Invalid packed dense sample storage")
+    times = [begin + frame / rate for frame in range(samples)]
+    if not math.isfinite(times[-1]) or any(left >= right for left, right in pairwise(times)):
+        # A collapsed sample grid is not a step: bisect would select the last
+        # sample at that time and silently discard the earlier authored pose.
+        raise Hold("Packed dense sample times are not strictly increasing and finite")
     for index in range(count):
-        yield [[begin + frame / rate, data[frame * count + index], 0., 0., "LINEAR", 0.]
-               for frame in range(samples)]
+        yield [[time, data[frame * count + index], 0., 0., "LINEAR", 0.]
+               for frame, time in enumerate(times)]
 
 
 def packed_channels(clip):

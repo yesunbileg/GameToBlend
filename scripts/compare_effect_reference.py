@@ -15,7 +15,9 @@ JSON object for each capture:
 
 Capture producers must normalize axes/origin to the same world frame and size to
 meters, verify source/emitter identity, and set matching deterministic inputs.
-Tick 0 means the initial state, before advancing. Stable particle IDs must be
+Tick 0 means the initial state, before advancing. Observation times must
+increase and agree within the smaller of 1 ns or a quarter of a step.
+Stable particle IDs must be
 mapped across engines by the capture producers; list order is not a fallback.
 Each capture needs the complete declared sample schedule, including empty samples.
 The Unity reference must observe a live particle or a trail with at least two points.
@@ -29,7 +31,7 @@ import math
 import sys
 from pathlib import Path
 
-TIME_TOLERANCE = 1e-9  # Seconds; no tolerance on tick/seed identity.
+MAX_TIME_TOLERANCE = 1e-9  # Seconds; no tolerance on tick/seed identity.
 GEOMETRY_TOLERANCE = 1e-5  # Absolute per axis and width, in meters.
 
 
@@ -66,6 +68,11 @@ def close(actual, expected, tolerance):
     return math.isclose(actual, expected, rel_tol=0, abs_tol=tolerance)
 
 
+def time_tolerance(step):
+    # A fixed absolute tolerance can cover an entire tick for short steps.
+    return min(MAX_TIME_TOLERANCE, step / 4)
+
+
 def capture(data, engine):
     def get(key):
         return field(data, key, engine)
@@ -82,6 +89,7 @@ def capture(data, engine):
     require(get("coordinate_system") == "world_xyz_m", f"{engine}.coordinate_system", "world_xyz_m")
     step = number(get("step_seconds"), f"{engine}.step_seconds")
     require(step > 0, f"{engine}.step_seconds", "a positive fixed step")
+    tolerance = time_tolerance(step)
     schedule = get("sample_ticks")
     require(isinstance(schedule, list) and len(schedule) >= 2, f"{engine}.sample_ticks", "at least two ticks")
     expected = [tick(value, f"{engine}.sample_ticks") for value in schedule]
@@ -89,6 +97,7 @@ def capture(data, engine):
             f"{engine}.sample_ticks", "strictly increasing ticks starting at zero")
 
     frames, active = {}, False
+    previous_time = -1
     samples = get("samples")
     require(isinstance(samples, list) and len(samples) == len(expected), f"{engine}.samples",
             "one sample per declared tick")
@@ -101,8 +110,10 @@ def capture(data, engine):
             planned = index * step
         except OverflowError:
             raise IncompleteCapture(f"{where}.time_seconds: simulation time exceeds numeric range") from None
-        require(time >= 0 and close(time, number(planned, where), TIME_TOLERANCE),
+        require(time >= 0 and close(time, number(planned, where), tolerance),
                 f"{where}.time_seconds", "the scheduled time (tick × step_seconds)")
+        require(time > previous_time, f"{where}.time_seconds", "a strictly increasing observation time")
+        previous_time = time
         items = field(sample, "items", where)
         require(isinstance(items, list), f"{where}.items", "a list")
         active |= len(items) >= (1 if effect == "particle" else 2)
@@ -134,12 +145,13 @@ def compare(reference, candidate):
         require(new_meta[key] == expected, f"blender.{key}", "the same value as unity")
     require(new_step == ref_step, "blender.step_seconds", "the same fixed step as unity")
 
+    tolerance = time_tolerance(ref_step)
     differences = []
     for index in ref_meta["sample_ticks"]:
         ref_time, ref_items = ref_frames[index]
         new_time, new_items = new_frames[index]
         where = f"tick {index}"
-        require(close(new_time, ref_time, TIME_TOLERANCE), f"{where}.time_seconds", "matching observation times")
+        require(close(new_time, ref_time, tolerance), f"{where}.time_seconds", "matching observation times")
         if ref_items.keys() != new_items.keys():
             label = "particle IDs" if ref_meta["effect"] == "particle" else "trail point indices"
             missing = sorted(ref_items.keys() - new_items.keys())
