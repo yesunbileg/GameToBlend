@@ -318,6 +318,7 @@ def line_mesh(package, reader, node, effect, runtime_controlled):
     node["renderers"].append({
         "id": uid, "mesh": mesh_id, "materials": [material_id], "skin": None, "enabled": effect["initially_enabled"],
         "component_enabled": effect["renderer_enabled"],
+        "cast_shadows_mode": effect.get("source_renderer_settings", {}).get("cast_shadows_mode"),
         "blend_weights": [],
         "line": {"positions": positions, "width": width, "color": color},
     })
@@ -389,11 +390,16 @@ def capture_effect(package, game_object, reader, node, components, runtime_contr
                           positions=[vector(position, "xyz") for position in raw.get("m_Positions", [])])
         if "m_CastShadows" in raw:
             effect["source_renderer_settings"] = {"cast_shadows_mode": raw["m_CastShadows"]}
-        if raw.get("m_CastShadows") == SHADOWS_ONLY:
+        cast_shadows = raw.get("m_CastShadows")
+        if cast_shadows == SHADOWS_ONLY:
             ref = effect["source"]
             raise Hold(f"{ref['file']} LineRenderer PathID {ref['path_id']} uses m_CastShadows=3 "
                        "(ShadowsOnly): no verified Blender mapping that hides the surface from the camera "
                        "while retaining cast shadows")
+        if cast_shadows is not None and cast_shadows not in {0, 1, 2}:
+            ref = effect["source"]
+            raise Hold(f"{ref['file']} LineRenderer PathID {ref['path_id']} has unknown "
+                       f"m_CastShadows={cast_shadows}")
         line_mesh(package, reader, node, effect, runtime_controlled)
     except Exception as exc:
         effect["reasons"].append(error_text(exc))

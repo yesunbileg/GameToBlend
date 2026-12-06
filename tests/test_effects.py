@@ -225,7 +225,9 @@ def test_effect_line_round_trip_and_hold_report(tmp_path, recipe, required_blend
     line = entries["Fixture Line Effect"]
     assert line["status"] == "READY", line.get("reasons")
     assert line["category"] == "VFX"
-    assert {"line_width", "line_centerline", "line_color", "line_initial_visibility"} <= set(line["qa"])
+    assert {
+        "line_width", "line_centerline", "line_color", "line_initial_visibility", "source_shadow_cast_off",
+    } <= set(line["qa"])
     assert (library / line["file"]).is_file()
     for name in ("Fixture Particle Effect", "Fixture Trail Effect", "Fixture World Line Effect"):
         entry = entries[name]
@@ -253,11 +255,29 @@ def test_disabled_line_renderer_preserves_viewport_state(tmp_path, required_blen
 
 
 
-@pytest.mark.parametrize("index_only", [True, False])
-def test_shadows_only_line_stays_held_without_surface_export(tmp_path, index_only):
+@pytest.mark.parametrize("mode", [0, 1, 2])
+def test_line_shadow_mode_propagates_to_build_spec(tmp_path, mode):
     from gametoblend.unity import extract
 
-    source = fixture(tmp_path, line_cast_shadows=3)
+    source = fixture(tmp_path, line_cast_shadows=mode)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    data = extract(source.parent, stage, {"unity-native": [source.name]}, only="Fixture Line Effect")
+    entry, = data["entries"]
+    assert entry["status"] == "BUILD", entry
+    effect, = entry["effects"]
+    assert effect["source_renderer_settings"]["cast_shadows_mode"] == mode
+    spec = json.loads((stage / entry["spec"]).read_text())
+    renderer, = [renderer for node in spec["nodes"] for renderer in node["renderers"]]
+    assert renderer["cast_shadows_mode"] == mode
+
+
+@pytest.mark.parametrize("index_only", [True, False])
+@pytest.mark.parametrize("mode, reason", [(3, "ShadowsOnly"), (7, "unknown m_CastShadows=7")])
+def test_unsupported_line_shadow_mode_stays_held(tmp_path, index_only, mode, reason):
+    from gametoblend.unity import extract
+
+    source = fixture(tmp_path, line_cast_shadows=mode)
     stage = tmp_path / "stage"
     stage.mkdir()
     data = extract(source.parent, stage, {"unity-native": [source.name]},
@@ -266,8 +286,8 @@ def test_shadows_only_line_stays_held_without_surface_export(tmp_path, index_onl
     effect, = entry["effects"]
     assert entry["status"] == "HOLD", entry["status"]
     assert effect["status"] == "HOLD"
-    assert effect["source_renderer_settings"]["cast_shadows_mode"] == 3
+    assert effect["source_renderer_settings"]["cast_shadows_mode"] == mode
     assert effect["source_properties"]["positions"] == [[1, 2, 0], [4, 2, 0]]
     assert "spec" not in entry
     assert not list((stage / "specs").glob("*.json"))
-    assert any("ShadowsOnly" in reason and "PathID 3" in reason for reason in effect["reasons"])
+    assert any(reason in detail and "PathID 3" in detail for detail in effect["reasons"])
