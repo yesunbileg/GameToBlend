@@ -5,7 +5,6 @@ from bisect import bisect_right
 
 from .common import Hold
 
-
 TRANSFORM_BINDINGS = {1: ("location", 3), 2: ("rotation_quaternion", 4), 3: ("scale", 3), 4: ("rotation_euler", 3)}
 STREAM_SENTINEL = -3.4028234663852886e38
 
@@ -124,6 +123,17 @@ def trim_keys(keys, start, stop, *, dense=False):
     return keys_in_range
 
 
+def dense_channels(dense, count):
+    """Decode Unity's sample-major dense buffer into scalar curves."""
+    data, samples, rate, begin = dense.m_SampleArray, dense.m_FrameCount, dense.m_SampleRate, dense.m_BeginTime
+    if (samples < 1 or len(data) != samples * count or not math.isfinite(rate) or rate <= 0
+            or not math.isfinite(begin) or not all(map(math.isfinite, data))):
+        raise Hold("Invalid packed dense sample storage")
+    for index in range(count):
+        yield [[begin + frame / rate, data[frame * count + index], 0., 0., "LINEAR", 0.]
+               for frame in range(samples)]
+
+
 def packed_channels(clip):
     muscle = getattr(clip, "m_MuscleClip", None)
     packed = getattr(getattr(muscle, "m_Clip", None), "data", None)
@@ -137,21 +147,16 @@ def packed_channels(clip):
     widths = [TRANSFORM_BINDINGS.get(binding.attribute, (None, 1))[1]
               if (binding.typeID or binding.classID) == 4 else 1 for binding in bindings]
     count = stream_count + dense_count + len(constants)
-    if not count or count != sum(widths):
-        raise Hold(f"Packed clip contains {count} scalar channels and bindings for {sum(widths)}")
+    bound_count = sum(widths)
+    if not count or count != bound_count:
+        raise Hold(f"Packed clip contains {count} scalar channels and bindings for {bound_count}")
     start, stop = muscle.m_StartTime, muscle.m_StopTime
     if not all(map(math.isfinite, (start, stop))) or start < 0 or stop < start:
         raise Hold(f"Invalid packed clip time range {start:g}–{stop:g} s")
     raw, initial = streamed_curves(stream, stream_count)
     channels = [streamed_keys(keys, initial.get(index), index, start) for index, keys in enumerate(raw)]
     if dense_count:
-        data, samples, rate, begin = dense.m_SampleArray, dense.m_FrameCount, dense.m_SampleRate, dense.m_BeginTime
-        if (samples < 1 or len(data) != samples * dense_count or not math.isfinite(rate) or rate <= 0
-                or not math.isfinite(begin) or not all(map(math.isfinite, data))):
-            raise Hold("Invalid packed dense sample storage")
-        for index in range(dense_count):
-            channels.append([[begin + frame / rate, data[frame * dense_count + index], 0., 0., "LINEAR", 0.]
-                             for frame in range(samples)])
+        channels.extend(dense_channels(dense, dense_count))
     if not all(map(math.isfinite, constants)):
         raise Hold("Packed clip contains non-finite constant channels")
     channels.extend([[start, value, 0., 0., "CONSTANT", 0.]] for value in constants)

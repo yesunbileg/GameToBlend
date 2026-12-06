@@ -3,7 +3,6 @@ import json
 import re
 from pathlib import Path
 
-
 CATEGORIES = (
     "Characters", "Animals", "Objects", "Buildings", "Environments", "Nature",
     "VFX", "Textures", "Audio", "UI", "Fonts",

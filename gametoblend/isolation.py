@@ -5,7 +5,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-
 PROJECT = Path(__file__).resolve().parent.parent
 SYSTEM_MOUNTS = ("/usr", "/etc/ld.so.cache", "/etc/alternatives", "/etc/fonts")
 TOOL_DIR = Path(os.environ.get("GAMETOBLEND_TOOLS", "/workspace/tools")).resolve()

@@ -1,18 +1,17 @@
 """Read Unity editor packages and prepare exact GUID/slot mappings for FBX."""
-from collections import Counter, defaultdict
-from pathlib import PurePosixPath
 import hashlib
 import math
 import re
 import shutil
 import tarfile
+from collections import Counter, defaultdict
+from pathlib import PurePosixPath
 
-from PIL import Image
 import yaml
+from PIL import Image
 
 from .common import Hold, category, data_hash, dump, error_text, file_hash
 from .materials import material_approximations, plan_material
-
 
 MEMBER = re.compile(r"(?:\./)?([0-9a-fA-F]{32})/(pathname|asset|asset\.meta)")
 TEXTURE_TYPES = {".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".bmp", ".webp"}
@@ -388,27 +387,7 @@ def checked_source_files(directory):
                   and (path.suffix.casefold() == ".fbx" or path.name.casefold() == "materiallist.txt"))
 
 
-def prepare(root, staging, relative, *, external=None, only=None, index_only=False, preview=False):
-    archive = PackArchive(root / relative)
-    cache = staging / data_hash(relative)[:20]
-    cache.mkdir()
-    raw = cache / "source"
-    raw.mkdir()
-    external_files = checked_source_files(external)
-    external_models = [path for path in external_files if path.suffix.casefold() == ".fbx"]
-    embedded = [(guid, path) for guid, path in archive.assets.items() if path.suffix.casefold() == ".fbx"]
-    lists = [path for path in external_files if path.name.casefold() == "materiallist.txt"]
-    internal_lists = [guid for guid, path in archive.assets.items() if path.name.casefold() == "materiallist.txt"]
-    if len(lists) > 1 or (embedded or not lists) and len(internal_lists) > 1:
-        raise Hold("Multiple MaterialList.txt files. Select the SourceFiles for a single pack.")
-    wanted = {
-        guid for guid, path in archive.assets.items()
-        if path.suffix.casefold() in SUPPORT_TYPES.keys() | TEXTURE_TYPES or guid in internal_lists
-    }
-
-    def selected(label):
-        return not only or only.casefold() in str(label).casefold()
-
+def _model_groups(archive, embedded, external_models, external, selected):
     model_groups = defaultdict(list)
     for guid, path in sorted(embedded):
         model_groups[path.stem.casefold()].append((guid, path, None))
@@ -429,15 +408,10 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
     digests = {sources[0][0]: None for sources in model_groups.values()
                if len(sources) == 2 and sources[0][0] and not sources[1][0]}
 
-    extracted = {}
-    if not index_only:
-        for guid in wanted:
-            path = archive.assets[guid]
-            suffix = path.suffix.casefold()
-            if suffix in TEXTURE_TYPES or suffix == ".fbx" and guid in candidate_guids:
-                extracted[guid] = raw / (guid + suffix)
-    text_assets = {guid for guid in wanted if archive.assets[guid].suffix.casefold() in {".mat", ".shader"}}
-    records = archive.read_assets(wanted, text_assets | set(internal_lists), extracted, digests=digests)
+    return model_groups, missing_models, candidate_guids, digests
+
+
+def _material_orders(archive, records, embedded, lists, internal_lists, external):
     def checked_material_order(text, source):
         order = parse_material_list(text)
         if not order:
@@ -454,19 +428,26 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
         guid = internal_lists[0]
         internal_order = checked_material_order(archive.require_text(records, guid, "asset").decode("utf-8-sig"),
                                                 str(archive.assets[guid]))
-    model_orders = {
+    return {
         True: internal_order or external_order or (None, {}),
         False: external_order or internal_order or (None, {}),
     }
+
+
+def _asset_entry(converter, guid, path, kind, category):
+    ref = converter.reference(guid, kind)
+    return {"id": ref["id"], "name": path.stem, "source": ref, "category": category, "container": [str(path)]}
+
+
+def _material_entries(converter, selected):
+    archive = converter.package
     library = defaultdict(list)
     entries = []
-    converter = Materials(archive, relative, records, extracted, staging, index_only, preview)
 
     for guid, path in sorted(archive.assets.items()):
         if path.suffix.casefold() != ".mat":
             continue
-        ref = converter.reference(guid, "Material")
-        entry = {"id": ref["id"], "name": path.stem, "source": ref, "category": "Objects", "container": [str(path)]}
+        entry = _asset_entry(converter, guid, path, "Material", "Objects")
         try:
             obj = converter.material_record(guid)
             entry["name"] = str(obj.get("m_Name") or path.stem)
@@ -476,20 +457,26 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
                           "material_approximations": material_approximations({guid: material["spec"]})})
         except (ValueError, KeyError, OSError, AttributeError, TypeError, yaml.YAMLError) as exc:
             # Keep failed material names in the lookup so duplicates remain ambiguous.
-            library[entry["name"]].append({"error": error_text(exc)})
-            entry.update(status="HOLD", reasons=[error_text(exc)])
+            reason = error_text(exc)
+            library[entry["name"]].append({"error": reason})
+            entry.update(status="HOLD", reasons=[reason])
         if selected(path) or selected(entry["name"]):
             entries.append(entry)
 
+    return entries, library
+
+
+def _texture_entries(converter, selected):
+    archive = converter.package
+    entries = []
     for guid, path in sorted(archive.assets.items()):
         if path.suffix.casefold() not in TEXTURE_TYPES or not selected(path):
             continue
-        ref = converter.reference(guid, "Texture2D")
-        entry = {"id": ref["id"], "name": path.stem, "source": ref, "category": "Textures", "container": [str(path)]}
+        entry = _asset_entry(converter, guid, path, "Texture2D", "Textures")
         try:
             if guid not in archive.has_payload:
                 raise Hold(f"Texture GUID {guid} has no image payload in this package")
-            if index_only:
+            if converter.index_only:
                 entry["status"] = "INDEXED"
             else:
                 image = converter.images.get(guid) or converter.image_payload(guid)
@@ -499,9 +486,14 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
             entry.update(status="HOLD", reasons=[error_text(exc)])
         entries.append(entry)
 
-    library_path = cache / "materials.json"
-    if not index_only:
-        dump(library_path, library)
+    return entries
+
+
+def _model_entries(converter, model_groups, missing_models, model_orders, digests, *, cache, raw, library_path):
+    archive = converter.package
+    relative = converter.relative
+    staging = converter.stage
+    entries = []
 
     def model_ref(guid, path):
         return converter.reference(guid, "FBX") if guid else {
@@ -565,7 +557,7 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
             ref["sha256"] = digests[guid]
             entry["source_aliases"] = [aliases[guid]]
         if guid:
-            local = extracted.get(guid)
+            local = converter.extracted.get(guid)
         assignments = material_assignments(guid, path)
         if assignments:
             entry["material_list"] = {"source": model_orders[bool(guid)][0], "slots": assignments}
@@ -573,7 +565,7 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
             entry.update(status="HOLD", reasons=["FBX GUID has no model payload"])
         elif reason := rejected.get(path.stem.casefold()):
             entry.update(status="HOLD", reasons=[reason])
-        elif index_only:
+        elif converter.index_only:
             entry["status"] = "INDEXED"
         elif local and local.is_file():
             if not guid:
@@ -590,6 +582,57 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
         else:
             entry.update(status="HOLD", reasons=["FBX file could not be loaded"])
         entries.append(entry)
+    return entries
+
+
+def prepare(root, staging, relative, *, external=None, only=None, index_only=False, preview=False):
+    archive = PackArchive(root / relative)
+    cache = staging / data_hash(relative)[:20]
+    cache.mkdir()
+    raw = cache / "source"
+    raw.mkdir()
+    external_files = checked_source_files(external)
+    external_models = [path for path in external_files if path.suffix.casefold() == ".fbx"]
+    embedded = [(guid, path) for guid, path in archive.assets.items() if path.suffix.casefold() == ".fbx"]
+    lists = [path for path in external_files if path.name.casefold() == "materiallist.txt"]
+    internal_lists = [guid for guid, path in archive.assets.items() if path.name.casefold() == "materiallist.txt"]
+    if len(lists) > 1 or (embedded or not lists) and len(internal_lists) > 1:
+        raise Hold("Multiple MaterialList.txt files. Select the SourceFiles for a single pack.")
+    wanted = {
+        guid for guid, path in archive.assets.items()
+        if path.suffix.casefold() in SUPPORT_TYPES.keys() | TEXTURE_TYPES or guid in internal_lists
+    }
+
+    term = only.casefold() if only else None
+
+    def selected(label):
+        return not term or term in str(label).casefold()
+
+    model_groups, missing_models, candidate_guids, digests = _model_groups(
+        archive, embedded, external_models, external, selected,
+    )
+
+    extracted = {}
+    if not index_only:
+        for guid in wanted:
+            path = archive.assets[guid]
+            suffix = path.suffix.casefold()
+            if suffix in TEXTURE_TYPES or suffix == ".fbx" and guid in candidate_guids:
+                extracted[guid] = raw / (guid + suffix)
+    text_assets = {guid for guid in wanted if archive.assets[guid].suffix.casefold() in {".mat", ".shader"}}
+    records = archive.read_assets(wanted, text_assets | set(internal_lists), extracted, digests=digests)
+
+    model_orders = _material_orders(archive, records, embedded, lists, internal_lists, external)
+    converter = Materials(archive, relative, records, extracted, staging, index_only, preview)
+    entries, library = _material_entries(converter, selected)
+    entries.extend(_texture_entries(converter, selected))
+
+    library_path = cache / "materials.json"
+    if not index_only:
+        dump(library_path, library)
+
+    entries.extend(_model_entries(converter, model_groups, missing_models, model_orders, digests, cache=cache,
+                                  raw=raw, library_path=library_path))
     if not (embedded or external_models):
         entries.append({"id": data_hash([relative,"models"])[:24], "name": "FBX models", "source": {"file": relative, "class": "FBX"},
                         "category": "Objects", "status": "HOLD", "reasons": ["Package contains no FBX. Select its SourceFiles folder."]})

@@ -6,7 +6,6 @@ from pathlib import Path
 
 from .common import data_hash, encode, read
 
-
 METHODS = read(Path(__file__).with_name("skills.json"))
 
 

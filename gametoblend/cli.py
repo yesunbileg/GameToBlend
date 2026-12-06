@@ -14,7 +14,6 @@ from .isolation import PROJECT, TOOL_DIR, check_isolation
 from .learning import Experience
 from .pipeline import run, toolchain
 
-
 if (PROJECT / "pyproject.toml").is_file() and (PROJECT / "bin" / "setup").is_file():
     DEFAULT_OUTPUT = PROJECT / "output"
     DEFAULT_DB = PROJECT / "learning" / "experience.db"
@@ -23,6 +22,18 @@ else:
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state").expanduser()
     DEFAULT_OUTPUT = data / "gametoblend" / "output"
     DEFAULT_DB = state / "gametoblend" / "experience.db"
+
+
+def _source_files(parser):
+    parser.add_argument("--source-files", type=Path, help="Companion SourceFiles for a .unitypackage")
+
+
+def _filter(parser):
+    parser.add_argument("--only", help="Filter by asset name or Unity container path")
+
+
+def _timeout(parser, default):
+    parser.add_argument("--timeout", type=int, default=default, help="Maximum seconds per background worker")
 
 
 def parser():
@@ -34,21 +45,21 @@ def parser():
 
     index = cmd.add_parser("index", help="Index source dependencies and select diagnostic tools")
     index.add_argument("source", type=Path)
-    index.add_argument("--source-files", type=Path, help="Companion SourceFiles for a .unitypackage")
+    _source_files(index)
     index.add_argument("--material-preview", action="store_true", help="Include approximate material evidence")
-    index.add_argument("--only", help="Filter by asset name or Unity container path")
-    index.add_argument("--timeout", type=int, default=120, help="Maximum seconds per background worker")
+    _filter(index)
+    _timeout(index, 120)
     convert = cmd.add_parser("run", help="Build and verify a Blender asset library")
     convert.add_argument("source", type=Path)
     convert.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     convert.add_argument("--db", type=Path, default=DEFAULT_DB)
     convert.add_argument("--permission-note", required=True, help="Short note documenting permission to use the input")
     convert.add_argument("--name", help="Library name")
-    convert.add_argument("--only", help="Filter by asset name or Unity container path")
-    convert.add_argument("--source-files", type=Path, help="Companion SourceFiles for a .unitypackage")
+    _filter(convert)
+    _source_files(convert)
     convert.add_argument("--recovery", action="store_true", help="Also export AssetStudio FBX candidates into HOLD")
     convert.add_argument("--material-preview", action="store_true", help="Build editable previews for approximate materials")
-    convert.add_argument("--timeout", type=int, default=900, help="Maximum seconds per background worker")
+    _timeout(convert, 900)
 
     history = cmd.add_parser("history", help="Inspect stored passes, failures and qualified recipes")
     history.add_argument("--db", type=Path, default=DEFAULT_DB)
@@ -79,7 +90,7 @@ def show_tools():
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        if args.command in {"index", "run"} and args.timeout < 1:
+        if getattr(args, "timeout", 1) < 1:
             raise ValueError("--timeout must be at least one second")
         if args.command == "analyze":
             print_json(analyze(args.source)[2])
@@ -93,7 +104,7 @@ def main(argv=None):
                 source_files=args.source_files, progress=lambda msg: print(msg, flush=True),
             )
             print(path)
-            return 2 if sum(index["summary"].get(status, 0) for status in ("READY", "FILE", "PREVIEW")) == 0 else 0
+            return 0 if any(index["summary"].get(status, 0) for status in ("READY", "FILE", "PREVIEW")) else 2
         elif args.command == "history":
             try:
                 report = Experience(args.db).inspect()

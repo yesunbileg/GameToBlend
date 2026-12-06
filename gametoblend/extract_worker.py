@@ -1,5 +1,5 @@
-from collections import Counter
 import sys
+from collections import Counter
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -14,14 +14,18 @@ from gametoblend.unitypackage import prepare
 def extract_inputs(root, stage, request):
     entries, inventory, versions, errors = [], Counter(), [], []
     evidence = {}
-    if request["files"].get("unity-native"):
+    files = request["files"]
+    only = request.get("only")
+    selected_file = request.get("selected_file")
+    index_only = request.get("index_only", False)
+    preview = request.get("material_preview", False)
+    if files.get("unity-native"):
         try:
-            native = extract(root, stage, request["files"], request.get("only"), request.get("selected_file"),
-                             index_only=request.get("index_only", False),
-                             material_preview=request.get("material_preview", False))
+            native = extract(root, stage, files, only, selected_file,
+                             index_only=index_only, material_preview=preview)
         except Exception as exc:
             evidence["native_intake_unverified"] = True
-            errors.append({"source": request.get("selected_file") or "Unity native input",
+            errors.append({"source": selected_file or "Unity native input",
                            "reason": error_text(exc)})
         else:
             entries.extend(native["entries"])
@@ -32,12 +36,11 @@ def extract_inputs(root, stage, request):
                 if records := native.get(key):
                     evidence[key] = records
 
-    external = Path(request["source_files"]) if request.get("source_files") else None
-    for relative in request["files"].get("unity-package", []):
+    external = Path(source_files) if (source_files := request.get("source_files")) else None
+    for relative in files.get("unity-package", []):
         try:
-            assets, count = prepare(root, stage, relative, external=external, only=request.get("only"),
-                                    index_only=request.get("index_only", False),
-                                    preview=request.get("material_preview", False))
+            assets, count = prepare(root, stage, relative, external=external, only=only,
+                                    index_only=index_only, preview=preview)
         except Exception as exc:
             errors.append({"source": relative, "reason": error_text(exc)})
         else:

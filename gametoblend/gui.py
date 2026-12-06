@@ -2,12 +2,41 @@ import queue
 import subprocess
 import threading
 import tkinter as tk
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .isolation import blender_executable
 from .pipeline import run
+
+_TITLE = "Unity → Blender"
+_POLL_MS = 120
+_EVENT_BATCH = 40
+_ROW_BATCH = 100
+
+
+def _summary(library, index):
+    counts = [f"{key} {count}" for key, count in index["summary"].items()]
+    if diagnostics := index.get("input_diagnostics"):
+        counts.append(f"INPUT {len(diagnostics)}")
+    return " · ".join(counts) + f"   |   {library}"
+
+
+def _run_conversion(events, convert):
+    # The worker publishes plain values; only the GUI thread touches Tk.
+    try:
+        result = convert(progress=lambda msg: events.put(("progress", msg)))
+    except Exception as exc:
+        events.put(("error", str(exc)))
+    else:
+        events.put(("complete", result))
+
+
+def _finish(window, status):
+    window.running = False
+    window.start_button.configure(state="normal")
+    window.status.set(status)
 
 
 def result_rows(index):
@@ -45,7 +74,7 @@ class Window(ttk.Frame):
         self.columnconfigure(1, weight=1)
         self.rowconfigure(7, weight=1)
 
-        ttk.Label(self, text="Unity → Blender", font=("Sans", 19, "bold")).grid(
+        ttk.Label(self, text=_TITLE, font=("Sans", 19, "bold")).grid(
             row=0, column=0, columnspan=4, sticky="w", pady=(0, 13))
         self.field(1, "Эх файл", self.source)
         ttk.Button(self, text="Хавтас…", command=lambda: self.choose_folder(self.source)).grid(row=1, column=2, padx=4)
@@ -81,7 +110,7 @@ class Window(ttk.Frame):
         self.tree.bind("<Return>", self.open_selection)
         ttk.Label(self, textvariable=self.status, wraplength=780).grid(
             row=8, column=0, columnspan=4, pady=(12, 0), sticky="w")
-        self.root.after(120, self.poll)
+        self.root.after(_POLL_MS, self.poll)
 
     def field(self, row, label, variable):
         ttk.Label(self, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10))
@@ -103,9 +132,15 @@ class Window(ttk.Frame):
             return
         source, output, note = (item.get().strip() for item in (self.source, self.output, self.note))
         if not source or not output or not note:
-            messagebox.showinfo("Unity → Blender", "Эх файл, гаралт болон зөвшөөрлийн тэмдэглэлээ оруул.", parent=self.root)
+            messagebox.showinfo(_TITLE, "Эх файл, гаралт болон зөвшөөрлийн тэмдэглэлээ оруул.", parent=self.root)
             return
-        only, recovery = self.only.get().strip() or None, self.recovery.get()
+        convert = partial(
+            run, source, output, self.database, note,
+            only=self.only.get().strip() or None,
+            recovery=self.recovery.get(),
+            material_preview=self.material_preview.get(),
+            source_files=self.source_files.get().strip() or None,
+        )
         self.tree.delete(*self.tree.get_children())
         self.entries.clear()
         self.library = None
@@ -114,22 +149,10 @@ class Window(ttk.Frame):
         self.open_button.configure(state="disabled")
         self.status.set("Эх файлыг шалгаж байна…")
 
-        material_preview = self.material_preview.get()
-        source_files = self.source_files.get().strip() or None
-
-        def work():
-            try:
-                result = run(source, output, self.database, note, only=only, recovery=recovery, material_preview=material_preview, source_files=source_files,
-                             progress=lambda msg: self.events.put(("progress", msg)))
-            except Exception as exc:
-                self.events.put(("error", str(exc)))
-            else:
-                self.events.put(("complete", result))
-
-        threading.Thread(target=work, daemon=True).start()
+        threading.Thread(target=_run_conversion, args=(self.events, convert), daemon=True).start()
 
     def poll(self):
-        for _ in range(40):
+        for _ in range(_EVENT_BATCH):
             if self.pending_results is not None:
                 break
             try:
@@ -140,33 +163,25 @@ class Window(ttk.Frame):
                 self.status.set(payload)
                 continue
             if kind == "error":
-                self.running = False
-                self.start_button.configure(state="normal")
-                self.status.set(payload)
-                messagebox.showerror("Unity → Blender", payload, parent=self.root)
+                _finish(self, payload)
+                messagebox.showerror(_TITLE, payload, parent=self.root)
                 continue
             self.library, index = payload
             self.open_button.configure(state="normal")
-            diagnostics = index.get("input_diagnostics", [])
-            counts = [f"{key} {count}" for key, count in index["summary"].items()]
-            if diagnostics:
-                counts.append(f"INPUT {len(diagnostics)}")
-            self.pending_results = result_rows(index), " · ".join(counts) + f"   |   {self.library}"
+            self.pending_results = result_rows(index), _summary(self.library, index)
             self.status.set("Үр дүнгийн жагсаалтыг харуулж байна…")
         if self.pending_results is not None:
             rows, final_status = self.pending_results
-            batch = list(islice(rows, 100))
+            batch = list(islice(rows, _ROW_BATCH))
             for values, entry in batch:
                 row = self.tree.insert("", "end", values=values)
                 self.entries[row] = entry
-            if len(batch) == 100:
+            if len(batch) == _ROW_BATCH:
                 self.root.after(1, self.poll)
                 return
             self.pending_results = None
-            self.running = False
-            self.start_button.configure(state="normal")
-            self.status.set(final_status)
-        self.root.after(120, self.poll)
+            _finish(self, final_status)
+        self.root.after(_POLL_MS, self.poll)
 
     def open_folder(self):
         if self.library:
@@ -183,7 +198,7 @@ class Window(ttk.Frame):
         if relative:
             path = self.library / relative
             if not path.is_file():
-                messagebox.showerror("Unity → Blender", f"Файл олдсонгүй: {path}", parent=self.root)
+                messagebox.showerror(_TITLE, f"Файл олдсонгүй: {path}", parent=self.root)
                 return
             if path.suffix == ".blend":
                 self.open_blender(path)
@@ -201,7 +216,7 @@ class Window(ttk.Frame):
                 raise RuntimeError("Blender executable is unavailable")
             process = subprocess.Popen([blender, "--disable-autoexec", path], start_new_session=True)
         except (OSError, RuntimeError) as exc:
-            messagebox.showerror("Unity → Blender", str(exc), parent=self.root)
+            messagebox.showerror(_TITLE, str(exc), parent=self.root)
             return
 
         first_process = not self.blender_processes
@@ -221,7 +236,7 @@ class Window(ttk.Frame):
         try:
             subprocess.Popen(args, start_new_session=True)
         except OSError as exc:
-            messagebox.showerror("Unity → Blender", str(exc), parent=self.root)
+            messagebox.showerror(_TITLE, str(exc), parent=self.root)
 
 
 def launch(output, database):

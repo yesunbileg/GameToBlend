@@ -68,6 +68,9 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install '.[test]'
 
+      - name: Check Python code
+        run: .venv/bin/ruff check gametoblend tests
+
       - name: Check production worker isolation
         run: |
           if ! .venv/bin/python -m gametoblend tools; then

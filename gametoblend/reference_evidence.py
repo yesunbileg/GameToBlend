@@ -4,11 +4,11 @@ from heapq import nsmallest
 
 from .common import encode
 
-
 MAX_ISSUES = 32
 MAX_CANDIDATES = 12
 MAX_CHAIN = 6
 MAX_LABEL = 240
+MAX_EXTERNAL = 512
 
 
 def _label(value, limit=MAX_LABEL):
@@ -17,9 +17,9 @@ def _label(value, limit=MAX_LABEL):
 
 
 def _file(identity):
-    result = {"file": _label(identity[0]),
-              "container_chain": [_label(name) for name in identity[1:1 + MAX_CHAIN]]}
-    if len(identity) > MAX_CHAIN + 1 or any(len(name) > MAX_LABEL for name in identity[:1 + MAX_CHAIN]):
+    file, *chain = identity[:MAX_CHAIN + 1]
+    result = {"file": _label(file), "container_chain": [_label(name) for name in chain]}
+    if len(identity) > MAX_CHAIN + 1 or any(len(name) > MAX_LABEL for name in (file, *chain)):
         result["identity_truncated"] = True
     return result
 
@@ -34,8 +34,6 @@ class ReferenceTrace:
             authored=None, candidates=(), actual=None):
         if self.truncated:
             return
-        serial = getattr(pointer, "assetsfile", None)
-        source = self.sources.get(serial)
         issue = {
             "code": code,
             "pointer": {
@@ -43,21 +41,16 @@ class ReferenceTrace:
                 "path_id": str(pointer.m_PathID) if pointer is not None else None,
             },
         }
-        if source:
-            issue["origin"] = _file(source)
-        if origin is not None:
-            identity = self.sources.get(origin.assets_file)
-            if identity:
-                issue["origin"] = _file(identity) | {
-                    "path_id": str(origin.path_id), "class": origin.type.name,
-                }
+        origin_record = self._origin(pointer, origin)
+        if origin_record:
+            issue["origin"] = origin_record
         if relation is not None:
             issue["relation"] = _label(relation)
         if expected is not None:
             issue["expected_class"] = expected
         if authored is not None:
-            issue["authored_external"] = _label(authored, 512)
-            if len(authored) > 512:
+            issue["authored_external"] = _label(authored, MAX_EXTERNAL)
+            if len(authored) > MAX_EXTERNAL:
                 issue["authored_external_truncated"] = True
         if candidates:
             issue["candidate_count"] = len(candidates)
@@ -74,6 +67,13 @@ class ReferenceTrace:
             self.truncated = True
             return
         self.records[key] = issue
+
+    def _origin(self, pointer, origin):
+        if origin is not None and (identity := self.sources.get(origin.assets_file)):
+            return _file(identity) | {"path_id": str(origin.path_id), "class": origin.type.name}
+        if identity := self.sources.get(getattr(pointer, "assetsfile", None)):
+            return _file(identity)
+        return None
 
     def attach(self, entries, start):
         if not self.records:

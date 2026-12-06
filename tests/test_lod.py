@@ -7,23 +7,10 @@ from pathlib import Path
 import pytest
 
 from gametoblend.indexing import source_index
-from gametoblend.isolation import blender_executable
 from gametoblend.learning import METHODS
 from gametoblend.pipeline import install_outputs, run
 from gametoblend.unity import extract
 from tests.fixture import CAB, asset_info, bundle, filled, game_object, material, model, ptr, serialize, transform, vec, version_tree
-
-
-@pytest.fixture
-def required_blender():
-    """Require Blender only for the LOD tests that use it."""
-    try:
-        blender = blender_executable()
-    except RuntimeError as exc:
-        pytest.fail(f"Blender is required but was not found; set GAMETOBLEND_BLENDER: {exc}", pytrace=False)
-    if blender is None:
-        pytest.fail("Blender is required but was not found; set GAMETOBLEND_BLENDER.", pytrace=False)
-    return blender
 
 
 def lod_fixture(tmp_path):

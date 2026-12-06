@@ -61,7 +61,7 @@ def test_native_material_texture_filter(tmp_path, filter_mode, mip_count, index_
             assert image.size == (2, 2) and image.getpixel((0, 0)) == (255, 0, 0, 255)
     if filter_mode == 7 or (filter_mode == 2 and mip_count == 2 and not material_preview):
         assert row["status"] == "HOLD" and "spec" not in row, row
-        assert any(f"Texture2D PathID 100" in reason and f"m_FilterMode={filter_mode}" in reason
+        assert any("Texture2D PathID 100" in reason and f"m_FilterMode={filter_mode}" in reason
                    and "_MainTex" in reason for reason in row["reasons"]), row["reasons"]
     elif filter_mode == 2 and mip_count == 2 and material_preview:
         assert row["status"] == ("SOURCE_PASS" if index_only else "BUILD"), row.get("reasons")

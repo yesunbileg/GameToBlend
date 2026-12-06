@@ -3,7 +3,6 @@ import math
 
 from .common import Hold, error_text
 
-
 EFFECT_RENDERERS = {"ParticleSystemRenderer", "LineRenderer", "TrailRenderer"}
 SHADOWS_ONLY = 3  # UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly
 
@@ -324,6 +323,49 @@ def line_mesh(package, reader, node, effect, runtime_controlled):
     })
 
 
+def capture_particle_effect(package, game_object, reader, components, effect, raw):
+    graph = package.graph
+    properties = {
+        "render_mode": raw.get("m_RenderMode"), "render_alignment": raw.get("m_RenderAlignment"),
+        "min_screen_size": raw.get("m_MinParticleSize"), "max_screen_size": raw.get("m_MaxParticleSize"),
+    }
+    effect["source_properties"] = properties
+    for name, field in (("mesh_distribution", "m_MeshDistribution"), ("sort_mode", "m_SortMode")):
+        if field in raw:
+            properties[name] = raw[field]
+    if "m_Pivot" in raw:
+        properties["pivot"] = vector(raw["m_Pivot"], "xyz")
+    properties["renderer_meshes"] = particle_mesh_slots(package, reader, raw, effect)
+    systems = [comp for comp in components if comp.type.name == "ParticleSystem"]
+    if len(systems) != 1 or graph.resolve(graph.get(systems[0]).m_GameObject, "GameObject") != game_object:
+        raise Hold("Renderer has no unique ParticleSystem on the same GameObject")
+    source = systems[0]
+    package.link(reader, "particle_system", source)
+    properties.update(particle_properties(source, package))
+    modules = ", ".join(properties["enabled_modules"])
+    raise Hold(f"ParticleSystemRenderer requires Unity simulation for ParticleSystem PathID {source.path_id}: "
+               "runtime seed, emitter poses, particle birth times, and sampled position, remaining lifetime, "
+               f"size and color per particle (enabled source modules: {modules or 'none'})")
+
+
+def capture_trail_settings(package, node, effect, raw):
+    # The local frame in the bundle is evidence, not the emitter's time series.
+    effect["source_emitter"] = {
+        "transform": package.refs[node["id"]],
+        "parent_transform": package.refs.get(node["parent"]),
+        "position": node["position"], "rotation_xyzw": node["rotation"], "scale": node["scale"],
+    }
+    settings = {name: raw[key] for name, key in (
+        ("sorting_layer_id", "m_SortingLayerID"), ("sorting_order", "m_SortingOrder"),
+        ("render_priority", "m_RendererPriority"), ("cast_shadows_mode", "m_CastShadows"),
+        ("receive_shadows", "m_ReceiveShadows"),
+    ) if key in raw}
+    parameters = raw.get("m_Parameters") or {}
+    if "shadowBias" in parameters:
+        settings["shadow_bias"] = parameters["shadowBias"]
+    effect["source_renderer_settings"] = settings
+
+
 def capture_effect(package, game_object, reader, node, components, runtime_controlled):
     graph = package.graph
     kind = reader.type.name
@@ -342,43 +384,9 @@ def capture_effect(package, game_object, reader, node, components, runtime_contr
         if owner != game_object:
             raise Hold("Renderer points to a different GameObject")
         if kind == "ParticleSystemRenderer":
-            properties = {
-                "render_mode": raw.get("m_RenderMode"), "render_alignment": raw.get("m_RenderAlignment"),
-                "min_screen_size": raw.get("m_MinParticleSize"), "max_screen_size": raw.get("m_MaxParticleSize"),
-            }
-            effect["source_properties"] = properties
-            for name, field in (("mesh_distribution", "m_MeshDistribution"), ("sort_mode", "m_SortMode")):
-                if field in raw:
-                    properties[name] = raw[field]
-            if "m_Pivot" in raw:
-                properties["pivot"] = vector(raw["m_Pivot"], "xyz")
-            properties["renderer_meshes"] = particle_mesh_slots(package, reader, raw, effect)
-            systems = [comp for comp in components if comp.type.name == "ParticleSystem"]
-            if len(systems) != 1 or graph.resolve(graph.get(systems[0]).m_GameObject, "GameObject") != game_object:
-                raise Hold("Renderer has no unique ParticleSystem on the same GameObject")
-            source = systems[0]
-            package.link(reader, "particle_system", source)
-            properties.update(particle_properties(source, package))
-            modules = ", ".join(properties["enabled_modules"])
-            raise Hold(f"ParticleSystemRenderer requires Unity simulation for ParticleSystem PathID {source.path_id}: "
-                       "runtime seed, emitter poses, particle birth times, and sampled position, remaining lifetime, "
-                       f"size and color per particle (enabled source modules: {modules or 'none'})")
+            capture_particle_effect(package, game_object, reader, components, effect, raw)
         if kind == "TrailRenderer":
-            # The local frame in the bundle is evidence, not the emitter's time series.
-            effect["source_emitter"] = {
-                "transform": package.refs[node["id"]],
-                "parent_transform": package.refs.get(node["parent"]),
-                "position": node["position"], "rotation_xyzw": node["rotation"], "scale": node["scale"],
-            }
-            settings = {name: raw[key] for name, key in (
-                ("sorting_layer_id", "m_SortingLayerID"), ("sorting_order", "m_SortingOrder"),
-                ("render_priority", "m_RendererPriority"), ("cast_shadows_mode", "m_CastShadows"),
-                ("receive_shadows", "m_ReceiveShadows"),
-            ) if key in raw}
-            parameters = raw.get("m_Parameters") or {}
-            if "shadowBias" in parameters:
-                settings["shadow_bias"] = parameters["shadowBias"]
-            effect["source_renderer_settings"] = settings
+            capture_trail_settings(package, node, effect, raw)
         properties = line_parameters(raw)
         effect["source_properties"] = properties
         if kind == "TrailRenderer":

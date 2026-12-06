@@ -4,10 +4,16 @@ from pathlib import Path
 
 from .common import Hold
 
-
 UNITY_MAGIC = (b"UnityFS\0", b"UnityWeb\0", b"UnityRaw\0", b"UnityWebData1.0\0")
 UNITY_NAMES = {"globalgamemanagers", "maindata", "unity default resources", "unity_builtin_extra", "data.unity3d"}
 RESOURCES = {".ress", ".resource"}
+UNITY_DEPENDENCIES = {"unity-native", "unity-resource", "unity-unreadable"}
+ENGINE_PRIORITY = (
+    ("unity-native", "unity"),
+    ("unity-package", "unity-package"),
+    ("unity-unreadable", "unity-unreadable"),
+    *((kind, kind) for kind in ("unity-project", "godot", "unreal", "source", "archive")),
+)
 MAX_FILES = 100_000
 
 
@@ -16,6 +22,7 @@ def classify(path):
     with path.open("rb") as stream:
         header = stream.read(64)
     name = path.name.casefold()
+    suffix = path.suffix.casefold()
     if header.startswith(UNITY_MAGIC):
         return "unity-native"
     if len(header) >= 20:
@@ -24,14 +31,14 @@ def classify(path):
             metadata, length, offset = struct.unpack_from(">IQQ", header, 20)
         if 9 <= version <= 40 and length == size and 0 < metadata < size and 20 <= offset <= size:
             return "unity-native"
-    if path.suffix.casefold() in RESOURCES:
+    if suffix in RESOURCES:
         return "unity-resource"
     if name.endswith((".assets", ".bundle", ".split0")) or name in UNITY_NAMES:
         if name.endswith(".split0") or not header.startswith((b"%YAML", b"---")):
             return "unity-unreadable"
-    if path.suffix.casefold() == ".unitypackage":
+    if suffix == ".unitypackage":
         return "unity-package" if header.startswith(b"\x1f\x8b") else "archive"
-    if path.suffix.casefold() in {".apk", ".xapk"}:
+    if suffix in {".apk", ".xapk"}:
         return "archive"
     if name == "projectversion.txt" and b"m_EditorVersion:" in header:
         return "unity-project"
@@ -39,7 +46,7 @@ def classify(path):
         return "godot"
     if header.startswith((b"VBSP", b"\x34\x12\xaa\x55")):
         return "source"
-    if path.suffix.casefold() in {".uasset", ".utoc", ".umap", ".uproject"}:
+    if suffix in {".uasset", ".utoc", ".umap", ".uproject"}:
         return "unreal"
     if name.endswith(".pak") and size >= 44:
         with path.open("rb") as stream:
@@ -55,6 +62,12 @@ def _directory_candidates(path):
         dirs[:] = sorted(name for name in dirs if name != ".git")
         for name in sorted(files):
             yield Path(directory) / name
+
+
+def _engine(found):
+    if "unity-native" in found and "unity-package" in found:
+        return "unity-mixed"
+    return next((engine for kind, engine in ENGINE_PRIORITY if kind in found), "unknown")
 
 
 def analyze(path):
@@ -76,25 +89,11 @@ def analyze(path):
         if candidate.is_symlink() or not candidate.is_file():
             continue
         kind = classify(candidate)
-        if not directory_input and candidate != path and kind not in {"unity-native", "unity-resource", "unity-unreadable"}:
+        if not directory_input and candidate != path and kind not in UNITY_DEPENDENCIES:
             continue
         if kind:
             found.setdefault(kind, []).append(candidate.relative_to(root).as_posix())
 
-    engine = "unknown"
-    if found.get("unity-native") and found.get("unity-package"):
-        engine = "unity-mixed"
-    elif found.get("unity-native"):
-        engine = "unity"
-    elif found.get("unity-package"):
-        engine = "unity-package"
-    elif found.get("unity-unreadable"):
-        engine = "unity-unreadable"
-    else:
-        for kind in ("unity-project", "godot", "unreal", "source", "archive"):
-            if kind in found:
-                engine = kind
-                break
     for names in found.values():
         names.sort()
-    return path, root, {"engine": engine, "files": found, "selected_file": path.name if path.is_file() else None}
+    return path, root, {"engine": _engine(found), "files": found, "selected_file": None if directory_input else path.name}

@@ -1,34 +1,53 @@
-"""Store supported high-precision Unity RGB(A) base mips in FLOAT OpenEXR."""
+"""Shared uncompressed, planar OpenEXR writer for Unity precision textures."""
 from array import array
+from dataclasses import dataclass
 from pathlib import Path
-from struct import Struct, pack
+from struct import pack
 from sys import byteorder
 from tempfile import NamedTemporaryFile
 
 from UnityPy.enums import TextureFormat
 
-from .texture_rgba64 import decode_rgba64_row
+from .texture_rgba64 import decode_rgb48_row, decode_rgba64_row
+
+_COMPONENTS = ((b"A", 3), (b"B", 2), (b"G", 1), (b"R", 0))
+_SIGNED_INT_MAX = 0x7fffffff
 
 
-_COMPONENTS = (("A", 3), ("B", 2), ("G", 1), ("R", 0))
-_BYTES_PER_PIXEL = {TextureFormat.RGBAFloat: 16, TextureFormat.RGBA64: 8, TextureFormat.RGB48: 6}
-_RGB48_PIXEL = Struct("<3H")
-_FLOAT_RGBA_PIXEL = Struct("<4f")
-_FLOAT_CHANNELS = b"".join(
-    name.encode("ascii") + b"\0" + pack("<iB3xii", 2, 0, 1, 1)
-    for name, _ in _COMPONENTS
-) + b"\0"
+@dataclass(frozen=True)
+class ScanlineFormat:
+    exr_pixel_type: int
+    word_type: str
+    word_size: int
+    exponent_mask: int
+
+    @property
+    def pixel_size(self):
+        return 4 * self.word_size
+
+
+HALF = ScanlineFormat(1, "H", 2, 0x7c00)
+_FLOAT = ScanlineFormat(2, "I", 4, 0x7f800000)
+_PRECISION_LAYOUTS = {
+    TextureFormat.RGBAFloat: (16, None),
+    TextureFormat.RGBA64: (8, decode_rgba64_row),
+    TextureFormat.RGB48: (6, decode_rgb48_row),
+}
 
 
 def _attribute(name, kind, payload):
     return name + b"\0" + kind + b"\0" + pack("<I", len(payload)) + payload
 
 
-def _header(width, height):
+def _header(width, height, scanline_format):
+    channels = b"".join(
+        name + b"\0" + pack("<iB3xii", scanline_format.exr_pixel_type, 0, 1, 1)
+        for name, _ in _COMPONENTS
+    ) + b"\0"
     window = pack("<4i", 0, 0, width - 1, height - 1)
     return b"".join((
         pack("<II", 20000630, 2),
-        _attribute(b"channels", b"chlist", _FLOAT_CHANNELS),
+        _attribute(b"channels", b"chlist", channels),
         _attribute(b"compression", b"compression", b"\0"),
         _attribute(b"dataWindow", b"box2i", window),
         _attribute(b"displayWindow", b"box2i", window),
@@ -40,40 +59,27 @@ def _header(width, height):
     ))
 
 
-def _decode_rgb48_row(raw, width):
-    # Unity RGB48 is tightly packed RGB UNorm16 with opaque implicit alpha.
-    output = bytearray(width * _FLOAT_RGBA_PIXEL.size)
-    for index, (r, g, b) in enumerate(_RGB48_PIXEL.iter_unpack(raw)):
-        _FLOAT_RGBA_PIXEL.pack_into(output, index * _FLOAT_RGBA_PIXEL.size,
-                                    r / 65535, g / 65535, b / 65535, 1.0)
-    return output
-
-
-def write_rgba_precision_exr(path, payload, width, height, *, texture_format, mip_count=1):
-    """Write the first mip of a tightly packed, little-endian Unity 2D texture.
-
-    The caller validates platform swizzling, metadata, and color space. Later
-    mips are checked for layout but not exported. Output has one FLOAT plane per
-    channel; native f32 words are moved without numerical conversion.
-    """
-    bytes_per_pixel = _BYTES_PER_PIXEL.get(texture_format)
-    if bytes_per_pixel is None:
-        raise ValueError(f"Unsupported high-precision texture format {texture_format!r}")
+def check_layout(width, height, mip_count, scanline_format, *, dimensions_label):
     # OpenEXR uses signed 32-bit coordinates and scanline byte counts.
-    if not (1 <= width <= 0x7fffffff // 16 and 1 <= height <= 0x7fffffff):
-        raise ValueError(f"Invalid high-precision texture dimensions {width}x{height}")
+    if not (1 <= width <= _SIGNED_INT_MAX // scanline_format.pixel_size and 1 <= height <= _SIGNED_INT_MAX):
+        raise ValueError(f"Invalid {dimensions_label}dimensions {width}x{height}")
     if not (1 <= mip_count <= max(width, height).bit_length()):
         raise ValueError(f"Invalid mip count {mip_count} for {width}x{height} texture")
-    source = memoryview(payload).cast("B")
-    expected_size = bytes_per_pixel * sum(
+
+
+def mip_payload_size(width, height, mip_count, source_pixel_size):
+    return source_pixel_size * sum(
         max(1, width >> level) * max(1, height >> level)
         for level in range(mip_count)
     )
-    if len(source) != expected_size:
-        raise ValueError(f"High-precision texture payload needs {expected_size} bytes, found {len(source)}")
-    row_size_input = width * bytes_per_pixel
-    row_size_output = width * 16
-    header = _header(width, height)
+
+
+def write_scanlines(path, source, width, height, scanline_format, *, source_pixel_size,
+                    nonfinite_error, decode=None):
+    """Atomically write the first mip of a validated little-endian layout."""
+    row_size_input = width * source_pixel_size
+    row_size_output = width * scanline_format.pixel_size
+    header = _header(width, height, scanline_format)
     first_scanline = len(header) + 8 * height
     path = Path(path)
     temporary = None
@@ -85,22 +91,21 @@ def write_rgba_precision_exr(path, payload, width, height, *, texture_format, mi
                 target.write(pack("<Q", first_scanline + y * (8 + row_size_output)))
             for y in range(height):
                 # Unity's interleaved rows run bottom-up. EXR's planar rows run top-down.
-                start = (height - y - 1) * row_size_input
+                source_row = height - y - 1
+                start = source_row * row_size_input
                 raw = source[start:start + row_size_input]
-                if texture_format == TextureFormat.RGBA64:
-                    raw = decode_rgba64_row(raw, width)
-                elif texture_format == TextureFormat.RGB48:
-                    raw = _decode_rgb48_row(raw, width)
-                words = array("I")
-                if words.itemsize != 4:
-                    raise ValueError("Platform does not provide 32-bit unsigned array words")
+                if decode is not None:
+                    raw = decode(raw, width)
+                words = array(scanline_format.word_type)
+                if words.itemsize != scanline_format.word_size:
+                    bits = 8 * scanline_format.word_size
+                    raise ValueError(f"Platform does not provide {bits}-bit unsigned array words")
                 words.frombytes(raw)
                 if byteorder != "little":
                     words.byteswap()
-                if texture_format == TextureFormat.RGBAFloat and any(
-                    (word & 0x7f800000) == 0x7f800000 for word in words
-                ):
-                    raise ValueError(f"High-precision texture has a non-finite value in source row {height - y - 1}")
+                mask = scanline_format.exponent_mask
+                if decode is None and any((word & mask) == mask for word in words):
+                    raise nonfinite_error(source_row)
                 target.write(pack("<ii", y, row_size_output))
                 for _, component in _COMPONENTS:
                     plane = words[component::4]
@@ -111,3 +116,20 @@ def write_rgba_precision_exr(path, payload, width, height, *, texture_format, mi
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def write_rgba_precision_exr(path, payload, width, height, *, texture_format, mip_count=1):
+    """Write a base mip with FLOAT channels, retaining native f32 words."""
+    layout = _PRECISION_LAYOUTS.get(texture_format)
+    if layout is None:
+        raise ValueError(f"Unsupported high-precision texture format {texture_format!r}")
+    source_pixel_size, decode = layout
+    check_layout(width, height, mip_count, _FLOAT, dimensions_label="high-precision texture ")
+    source = memoryview(payload).cast("B")
+    expected_size = mip_payload_size(width, height, mip_count, source_pixel_size)
+    if len(source) != expected_size:
+        raise ValueError(f"High-precision texture payload needs {expected_size} bytes, found {len(source)}")
+    write_scanlines(
+        path, source, width, height, _FLOAT, source_pixel_size=source_pixel_size, decode=decode,
+        nonfinite_error=lambda row: ValueError(f"High-precision texture has a non-finite value in source row {row}"),
+    )

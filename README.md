@@ -75,7 +75,10 @@ Linux x86-64 дээр Python 3.11+, uv, Blender, bubblewrap хэрэгтэй. `.
 
 ### Тест
 
+Кодын бүтэц, worker-уудын заагийг [хөгжүүлэгчийн товч зураглал](docs/code-map.md)-аас харна уу.
+
 ```bash
+.venv/bin/ruff check gametoblend tests
 export GAMETOBLEND_BLENDER=/path/to/blender
 ./bin/gametoblend tools
 .venv/bin/python -m pytest -ra

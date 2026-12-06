@@ -71,7 +71,13 @@ if "--stock-only" in sys.argv:
         print("Stock Append: ", fps, "FPS, 0.5 seconds, expected source pose 3, got", expected, flush=True)
     raise SystemExit
 
-from gametoblend.blender_retime import note_native_timebase, retime_collection, register, unregister
+# Keep the stock Blender comparison above free of the add-on import.
+from gametoblend.blender_retime import (  # noqa: E402
+    note_native_timebase,
+    register,
+    retime_collection,
+    unregister,
+)
 
 note_native_timebase(collection, 30)
 bpy.ops.wm.save_as_mainfile(filepath=str(destination))

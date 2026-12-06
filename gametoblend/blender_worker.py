@@ -13,7 +13,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gametoblend.animation import channel_sample
 from gametoblend.blender_retime import TIMEBASE, note_native_timebase
-from gametoblend.common import Hold, artifact, data_hash, dump, encode, error_text, file_hash, read, safe_name
+from gametoblend.common import (
+    Hold,
+    artifact,
+    data_hash,
+    dump,
+    encode,
+    error_text,
+    file_hash,
+    read,
+    safe_name,
+)
 from gametoblend.materials import SHADERS, material_approximations
 
 UNITY_TO_BLEND = Matrix(((1, 0, 0, 0), (0, 0, 1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
@@ -718,6 +728,39 @@ def rest_actions(clips, stable_modes):
         track.lock = True
 
 
+def add_native_action_strip(owner, clip, action, action_slot, action_start, duration, looping):
+    animation = owner.animation_data_create()
+    track = animation.nla_tracks.new()
+    track.name = named(clip["name"], clip["id"])
+    strip = track.strips.new(action.name, 1, action)
+    # Blender builds no time dependency for an owner with only muted tracks.
+    strip.mute = True
+    if action_slot is not None:
+        strip.action_slot = action_slot
+    strip.use_sync_length = False
+    strip.action_frame_start = action_start
+    strip.action_frame_end = action_start + max(0.001, duration * FPS)
+    strip.frame_start = 1.
+    preview_end = 1. + strip.action_frame_end - strip.action_frame_start
+    strip.frame_end = preview_end
+    strip.extrapolation = "HOLD_FORWARD" if clip["wrap"] == 8 else "NOTHING"
+    if looping:
+        # Blender's cyclic strip time wraps into a range starting at zero.
+        # Keep the scene start at frame 1 and advance the Action from frame 0.
+        strip.frame_end = MAX_FRAME
+        strip.use_animated_time = True
+        strip.use_animated_time_cyclic = True
+        for frame, time in ((1., 0.), (preview_end, strip.action_frame_end)):
+            strip.strip_time = time
+            strip.keyframe_insert(data_path="strip_time", frame=frame)
+        time_curve = strip.fcurves.find("strip_time")
+        for key in time_curve.keyframe_points:
+            key.interpolation = "LINEAR"
+        time_curve.extrapolation = "LINEAR"
+        preview_end += strip.action_frame_end
+    bpy.context.scene.frame_end = max(bpy.context.scene.frame_end, math.ceil(preview_end))
+
+
 def actions_for_nodes(spec, nodes, renders):
     clips = [(clip, action_targets(clip, nodes, renders)) for clip in spec["actions"]]
     stable_modes = stable_rotation_modes(clips)
@@ -752,36 +795,7 @@ def actions_for_nodes(spec, nodes, renders):
                 for path, axis, keys in action_scalar_curves(binding):
                     curve = channels.new(path, index=axis)
                     animation_points(curve, keys, frame_start=action_start, loop=looping)
-            animation = owner.animation_data_create()
-            track = animation.nla_tracks.new()
-            track.name = named(clip["name"], clip["id"])
-            strip = track.strips.new(action.name, 1, action)
-            # Blender builds no time dependency for an owner with only muted tracks.
-            strip.mute = True
-            if action_slot is not None:
-                strip.action_slot = action_slot
-            strip.use_sync_length = False
-            strip.action_frame_start = action_start
-            strip.action_frame_end = action_start + max(0.001, duration * FPS)
-            strip.frame_start = 1.
-            preview_end = 1. + strip.action_frame_end - strip.action_frame_start
-            strip.frame_end = preview_end
-            strip.extrapolation = "HOLD_FORWARD" if clip["wrap"] == 8 else "NOTHING"
-            if looping:
-                # Blender's cyclic strip time wraps into a range starting at zero.
-                # Keep the scene start at frame 1 and advance the Action from frame 0.
-                strip.frame_end = MAX_FRAME
-                strip.use_animated_time = True
-                strip.use_animated_time_cyclic = True
-                for frame, time in ((1., 0.), (preview_end, strip.action_frame_end)):
-                    strip.strip_time = time
-                    strip.keyframe_insert(data_path="strip_time", frame=frame)
-                time_curve = strip.fcurves.find("strip_time")
-                for key in time_curve.keyframe_points:
-                    key.interpolation = "LINEAR"
-                time_curve.extrapolation = "LINEAR"
-                preview_end += strip.action_frame_end
-            bpy.context.scene.frame_end = max(bpy.context.scene.frame_end, math.ceil(preview_end))
+            add_native_action_strip(owner, clip, action, action_slot, action_start, duration, looping)
 
 
 def preview_objects(meshes):

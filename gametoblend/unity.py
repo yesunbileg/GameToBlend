@@ -16,17 +16,33 @@ from UnityPy.helpers.MeshHelper import MeshHandler
 from UnityPy.helpers.PackedBitVector import unpack_floats
 from UnityPy.streams import EndianBinaryReader
 
-from .animation import TRANSFORM_BINDINGS, channel_sample, packed_channels, shape_channels
+from .animation import (
+    TRANSFORM_BINDINGS,
+    channel_sample,
+    packed_channels,
+    shape_channels,
+)
 from .common import Hold, category, data_hash, dump, error_text, file_hash
 from .effects import EFFECT_RENDERERS, capture_effect
-from .materials import TYPED_PREVIEW_PROPERTIES, URP_LIT, UnsupportedAOShadow, material_approximations, plan_material
+from .materials import (
+    TYPED_PREVIEW_PROPERTIES,
+    URP_LIT,
+    UnsupportedAOShadow,
+    material_approximations,
+    plan_material,
+)
 from .reference_evidence import ReferenceTrace
 from .shader_culling import urp_lit_shader_cull_default
 from .textures import write_rgba_half, write_rgba_precision
 from .unityfs_intake import (
-    REJECTED as UNITYFS_HEADER_REJECTED, UNVERIFIED as UNITYFS_INTAKE_UNVERIFIED, probe as probe_unityfs,
+    REJECTED as UNITYFS_HEADER_REJECTED,
 )
-
+from .unityfs_intake import (
+    UNVERIFIED as UNITYFS_INTAKE_UNVERIFIED,
+)
+from .unityfs_intake import (
+    probe as probe_unityfs,
+)
 
 RENDERERS = {"MeshRenderer", "SkinnedMeshRenderer"}
 UNSUPPORTED_RENDERERS = {
@@ -234,49 +250,60 @@ class UnityGraph:
         self.containers = defaultdict(set)
         self.reference_trace = None
 
-        def index(file, physical, chain=()):
-            if isinstance(file, SerializedFile):
-                self.sources[file] = (physical, *chain)
-                self.serialized[file.name.casefold()].append(file)
-                self.readers.extend(file.objects.values())
-            elif isinstance(file, EndianBinaryReader):
-                key = (chain[-1] if chain else physical).replace("\\", "/").rsplit("/", 1)[-1]
-                self.resources[key.casefold()].append((physical, chain, file))
-            else:
-                for name, child in getattr(file, "files", {}).items():
-                    index(child, physical, (*chain, name))
-
         for name in names:
-            try:
-                try:
-                    receipt = probe_unityfs(root / name)
-                except (Hold, OSError) as exc:
-                    code = UNITYFS_HEADER_REJECTED if isinstance(exc, Hold) else UNITYFS_INTAKE_UNVERIFIED
-                    reason = error_text(exc)
-                    self.errors.append({"source": name, "reason": reason})
-                    self.input_diagnostics.append({"source": name, "code": code, "reason": reason})
-                    continue
-                if receipt is not None:
-                    self.input_evidence.append({
-                        "source": name, "evidence_scope": "unityfs_header_only", **receipt,
-                    })
-                loaded = self.env.load_file(str(root / name))
-                scene = streamed_scene_evidence(loaded)
-                if scene:
-                    self.input_diagnostics.append({
-                        "source": name,
-                        "code": STREAMED_SCENE_CODE,
-                        "reason": "Streamed Unity scene bundle is unsupported; select ordinary asset bundles.",
-                        "evidence": scene,
-                    })
-                    continue
-                index(loaded, name)
-                if loaded is None or (isinstance(loaded, EndianBinaryReader) and
-                                      not name.casefold().endswith((".ress", ".resource"))):
-                    raise Hold("Expected a readable Unity serialized file or bundle")
-            except Exception as exc:
-                self.errors.append({"source": name, "reason": error_text(exc)})
+            self._load_input(name)
+        self._index_container_paths()
 
+    def _index_file(self, file, physical, chain=()):
+        if isinstance(file, SerializedFile):
+            self.sources[file] = (physical, *chain)
+            self.serialized[file.name.casefold()].append(file)
+            self.readers.extend(file.objects.values())
+        elif isinstance(file, EndianBinaryReader):
+            name = chain[-1] if chain else physical
+            key = name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+            self.resources[key].append((physical, chain, file))
+        else:
+            for name, child in getattr(file, "files", {}).items():
+                self._index_file(child, physical, (*chain, name))
+
+    def _admit_input(self, name):
+        try:
+            receipt = probe_unityfs(self.root / name)
+        except (Hold, OSError) as exc:
+            code = UNITYFS_HEADER_REJECTED if isinstance(exc, Hold) else UNITYFS_INTAKE_UNVERIFIED
+            reason = error_text(exc)
+            self.errors.append({"source": name, "reason": reason})
+            self.input_diagnostics.append({"source": name, "code": code, "reason": reason})
+            return False
+        if receipt is not None:
+            self.input_evidence.append({
+                "source": name, "evidence_scope": "unityfs_header_only", **receipt,
+            })
+        return True
+
+    def _load_input(self, name):
+        try:
+            if not self._admit_input(name):
+                return
+            loaded = self.env.load_file(str(self.root / name))
+            scene = streamed_scene_evidence(loaded)
+            if scene:
+                self.input_diagnostics.append({
+                    "source": name,
+                    "code": STREAMED_SCENE_CODE,
+                    "reason": "Streamed Unity scene bundle is unsupported; select ordinary asset bundles.",
+                    "evidence": scene,
+                })
+                return
+            self._index_file(loaded, name)
+            if loaded is None or (isinstance(loaded, EndianBinaryReader) and
+                                  not name.casefold().endswith((".ress", ".resource"))):
+                raise Hold("Expected a readable Unity serialized file or bundle")
+        except Exception as exc:
+            self.errors.append({"source": name, "reason": error_text(exc)})
+
+    def _index_container_paths(self):
         for serial in self.sources:
             bundle = serial.assetbundle
             if bundle:
@@ -1667,6 +1694,43 @@ def source_action_evidence(spec):
     return summaries
 
 
+def _find_named_dependencies(graph, selected, filter_read_error):
+    """Find selected mesh/clip names independently of their owning GameObject."""
+    selection = {"Mesh": set(), "AnimationClip": set()}
+    for reader in graph.readers:
+        kind = reader.type.name
+        if kind in selection:
+            try:
+                if selected(graph.object_record(reader)):
+                    selection[kind].add(id(reader))
+            except DISCOVERY_READ_ERRORS as exc:
+                filter_read_error(reader, exc)
+    return selection
+
+
+def _native_asset_output(entry, spec, issues, stage, index_only):
+    """Finalize an inspected hierarchy without conflating source and build proof."""
+    if issues:
+        if spec["actions"] or spec.get("held_actions"):
+            entry = entry | {"source_actions": source_action_evidence(spec)}
+        return entry | {"status": "HOLD", "reasons": sorted(set(issues)),
+                        "dependencies": spec["dependencies"], "edges": spec["edges"]}
+
+    if not index_only:
+        path = stage / "specs" / f"{entry['id']}.json"
+        dump(path, spec)
+    status = {"status": "SOURCE_PASS"} if index_only else {
+        "status": "BUILD", "spec": path.relative_to(stage).as_posix(),
+    }
+    result = entry | status | {
+        "features": spec["features"], "dependencies": spec["dependencies"], "edges": spec["edges"],
+        "material_approximations": material_approximations(spec["materials"]),
+    }
+    if not index_only:
+        result["content_sha256"] = file_hash(path)
+    return result
+
+
 def extract(root, stage, detected, only=None, selected_file=None, *, index_only=False, material_preview=False):
     names = detected["unity-native"] + detected.get("unity-resource", [])
     graph = UnityGraph(root, names)
@@ -1693,18 +1757,8 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
             "evidence": ref,
         })
 
-    # Find matching object records before selecting roots. Mesh and clip names often
-    # differ from the name of the owning GameObject or Animator.
-    selection = {"Mesh": set(), "AnimationClip": set()}
-    if term:
-        for reader in graph.readers:
-            kind = reader.type.name
-            if kind in selection:
-                try:
-                    if selected(graph.object_record(reader)):
-                        selection[kind].add(id(reader))
-                except DISCOVERY_READ_ERRORS as exc:
-                    filter_read_error(reader, exc)
+    selection = _find_named_dependencies(graph, selected, filter_read_error) if term else {}
+    has_named_dependencies = any(selection.values())
 
     for reader in readers:
         if reader.type.name not in {"Transform", "RectTransform"}:
@@ -1736,7 +1790,7 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
                     matched = selected(graph.object_record(gm))
                 components = cache.components(gm)
                 useful |= any(comp.type.name in SELECTABLE_COMPONENTS for comp in components)
-                if not matched and any(selection.values()):
+                if not matched and has_named_dependencies:
                     # Name filtering deliberately ignores unresolved speculative
                     # links. Only record diagnostics from actual asset inspection.
                     graph.reference_trace = None
@@ -1762,22 +1816,7 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
             if spec.get("omitted_source_actions"):
                 entry = entry | {"omitted_source_actions": spec["omitted_source_actions"]}
             clip_ids.update(package.used_clips)
-            if package.issues:
-                if spec["actions"] or spec.get("held_actions"):
-                    entry = entry | {"source_actions": source_action_evidence(spec)}
-                entries.append(entry | {"status": "HOLD", "reasons": sorted(set(package.issues)),
-                                        "dependencies": spec["dependencies"], "edges": spec["edges"]})
-            elif index_only:
-                entries.append(entry | {"status": "SOURCE_PASS", "features": spec["features"],
-                                        "dependencies": spec["dependencies"], "edges": spec["edges"],
-                                        "material_approximations": material_approximations(spec["materials"])})
-            else:
-                path = stage / "specs" / f"{entry['id']}.json"
-                dump(path, spec)
-                entries.append(entry | {"status": "BUILD", "spec": path.relative_to(stage).as_posix(),
-                                        "features": spec["features"], "dependencies": spec["dependencies"], "edges": spec["edges"],
-                                        "material_approximations": material_approximations(spec["materials"]),
-                                        "content_sha256": file_hash(path)})
+            entries.append(_native_asset_output(entry, spec, package.issues, stage, index_only))
         except Exception as exc:
             if matched:
                 fallback = entry or graph.object_record(reader, f"Transform {reader.path_id}")

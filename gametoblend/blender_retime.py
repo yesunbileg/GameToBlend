@@ -1,9 +1,9 @@
 """Opt-in Blender add-on for remapping native GameToBlend NLA to a new scene rate."""
 import math
 import re
+from collections import Counter
 
 import bpy
-
 
 bl_info = {
     "name": "GameToBlend Native Collection Timing",
@@ -33,7 +33,8 @@ def _timing_owners(collection, scene):
     if collection not in scene_collections:
         raise ValueError("Append the Collection as local editable data before adapting its timing")
     subtree = set(descendants(collection))
-    if (any(scene_collections.count(child) != 1 for child in subtree)
+    scene_memberships = Counter(scene_collections)
+    if (any(scene_memberships[child] != 1 for child in subtree)
             or any(other != scene and not subtree.isdisjoint(descendants(other.collection)) for other in bpy.data.scenes)):
         raise ValueError("Collection data is reused elsewhere; append an independent copy")
     # Each native root records one rate for its entire subtree. Adapting

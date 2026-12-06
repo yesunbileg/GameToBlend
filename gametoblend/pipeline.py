@@ -15,11 +15,23 @@ from pathlib import Path
 
 from . import __version__
 from .analyzer import analyze
-from .common import CATEGORIES, Hold, artifact, contained_path, data_hash, dump, encode, error_text, file_hash, read, safe_name
+from .common import (
+    CATEGORIES,
+    Hold,
+    artifact,
+    contained_path,
+    data_hash,
+    dump,
+    encode,
+    error_text,
+    file_hash,
+    read,
+    safe_name,
+)
 from .isolation import PROJECT, TOOL_DIR, blender_executable, check_isolation, worker
-from .learning import Experience, METHODS, fingerprint, now
-from .unityfs_intake import REJECTED as UNITYFS_HEADER_REJECTED, UNVERIFIED as UNITYFS_INTAKE_UNVERIFIED
-
+from .learning import METHODS, Experience, fingerprint, now
+from .unityfs_intake import REJECTED as UNITYFS_HEADER_REJECTED
+from .unityfs_intake import UNVERIFIED as UNITYFS_INTAKE_UNVERIFIED
 
 ADAPTERS = {"unity": "UnityPy", "unity-package": "Unity package GUID index", "unity-mixed": "UnityPy and Unity package GUID index"}
 HOLD_MESSAGES = {
@@ -105,6 +117,10 @@ def publish_no_replace(temporary, destination):
         raise OSError(code, os.strerror(code), destination)
 
 
+def _valid_sha256(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
 def publish_verified_pair(products):
     # The library itself is only made visible after publication. Verify both
     # private copies before publishing either, and never replace an earlier asset.
@@ -113,7 +129,7 @@ def publish_verified_pair(products):
         for source, destination, sha in products:
             if destination.exists() or destination.is_symlink():
                 raise Hold(f"Asset output already exists: {destination.name}")
-            if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+            if not _valid_sha256(sha):
                 raise Hold(f"Missing Blender worker SHA-256 for {destination.suffix}")
             with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".publish-",
                                              suffix=".tmp", delete=False) as handle:
@@ -215,10 +231,7 @@ def compile_result_error(stage, evidence):
         if not isinstance(value, str) or not value.strip():
             return f"Blender worker did not report a valid {name}"
     hashes = evidence.get("hashes")
-    if not isinstance(hashes, dict) or not all(
-        isinstance(sha := hashes.get(name), str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)
-        for name in ("blend", "preview")
-    ):
+    if not isinstance(hashes, dict) or not all(_valid_sha256(hashes.get(name)) for name in ("blend", "preview")):
         return "Blender worker did not report valid candidate hashes"
     for kind, field in (("blend", "file"), ("preview", "preview")):
         try:
@@ -330,57 +343,80 @@ def recovery_hold(library, progress, code, reason, exports):
     return result
 
 
-def recover_fbx(stage, library, root, selected_file, only, timeout, progress):
-    def report_hold(code, reason, exports):
-        return recovery_hold(library, progress, code, reason, exports)
+def _collect_fbx_export(directory, library, mode):
+    files, discarded_empty_files = [], []
+    for path in sorted(directory.rglob("*")):
+        # Skip arbitrary extensions, links, and anything outside the worker's export directory.
+        if path.suffix.casefold() not in {".fbx", ".png", ".jpg", ".bmp", ".tga", ".webp"} or path.is_symlink():
+            continue
+        relative = path.relative_to(directory)
+        try:
+            path = artifact(directory, relative)
+        except Hold:
+            continue
+        if path.stat().st_size == 0:
+            discarded_empty_files.append(relative.as_posix())
+            continue
+        target = library / "HOLD" / "AssetStudio" / mode / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+        files.append(target.relative_to(library).as_posix())
+    return files, discarded_empty_files
 
+
+def _recovery_outcome(exports):
+    if any(export["exit"] != 0 for export in exports):
+        return "worker_failed", "At least one AssetStudioMod export failed; check its log."
+
+    def contains_fbx(field):
+        return any(Path(file).suffix.casefold() == ".fbx" for export in exports for file in export[field])
+
+    if contains_fbx("files"):
+        return "validation_required", "FBX recovery assets require original source and Blender validation."
+    if contains_fbx("discarded_empty_files"):
+        return "empty_fbx", "AssetStudioMod produced only empty FBX files; check its export logs."
+    return "no_fbx", "AssetStudioMod produced no FBX; check the source, filter and export logs."
+
+
+def recover_fbx(stage, library, root, selected_file, only, timeout, progress):
     if not RECOVERY_MODEL.is_file() or not shutil.which(str(RECOVERY_MODEL)):
-        return report_hold("tool_unavailable",
-                           f"AssetStudioMod CLI is missing or not executable at {RECOVERY_MODEL}. "
-                           "Run ./bin/setup --unity-tools with a writable GAMETOBLEND_TOOLS directory.", [])
-    requests = (
-        ("objects", ["--mode", "splitObjects", "--fbx-animation", "auto"]),
-        ("animators", ["--mode", "animator", "--fbx-animation", "auto"]),
-    )
+        return recovery_hold(
+            library, progress, "tool_unavailable",
+            f"AssetStudioMod CLI is missing or not executable at {RECOVERY_MODEL}. "
+            "Run ./bin/setup --unity-tools with a writable GAMETOBLEND_TOOLS directory.", [],
+        )
     progress("AssetStudioMod FBX export")
     exports = []
-    for key, args in requests:
+    asset_input = Path("/game-input") / (selected_file or "")
+    extras = (TOOL_DIR / "AssetStudioMod", TOOL_DIR / "dotnet")
+    for key, mode in (("objects", "splitObjects"), ("animators", "animator")):
         directory = stage / f"recovery-{key}"
         directory.mkdir()
         log = library / "logs" / f"assetstudio-{key}.log"
-        asset_input = Path("/game-input") / (selected_file or "")
-        cmd = [RECOVERY_MODEL, asset_input, *args, "--output", directory]
+        cmd = [RECOVERY_MODEL, asset_input, "--mode", mode, "--fbx-animation", "auto", "--output", directory]
         if only:
             cmd.extend(("--filter-by-name", only))
-        status = worker(cmd, stage, log, source=root, extras=(TOOL_DIR / "AssetStudioMod", TOOL_DIR / "dotnet"), timeout=timeout)
-        files = []
-        discarded_empty_files = []
-        for path in sorted(directory.rglob("*")):
-            # Skip generated arbitrary extensions, links, and anything outside the worker's export directory.
-            if path.suffix.casefold() not in {".fbx", ".png", ".jpg", ".bmp", ".tga", ".webp"} or path.is_symlink():
-                continue
-            relative = path.relative_to(directory)
-            try:
-                path = artifact(directory, relative)
-            except Hold:
-                continue
-            if path.stat().st_size == 0:
-                discarded_empty_files.append(relative.as_posix())
-                continue
-            target = library / "HOLD" / "AssetStudio" / key / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
-            files.append(target.relative_to(library).as_posix())
+        status = worker(cmd, stage, log, source=root, extras=extras, timeout=timeout)
+        files, discarded_empty_files = _collect_fbx_export(directory, library, key)
         exports.append({"mode": key, "exit": status, "files": files,
                         "discarded_empty_files": discarded_empty_files, "log": log.relative_to(library).as_posix()})
-    if any(export["exit"] != 0 for export in exports):
-        return report_hold("worker_failed", "At least one AssetStudioMod export failed; check its log.", exports)
-    if not any(Path(file).suffix.casefold() == ".fbx" for export in exports for file in export["files"]):
-        if any(Path(file).suffix.casefold() == ".fbx" for export in exports
-               for file in export["discarded_empty_files"]):
-            return report_hold("empty_fbx", "AssetStudioMod produced only empty FBX files; check its export logs.", exports)
-        return report_hold("no_fbx", "AssetStudioMod produced no FBX; check the source, filter and export logs.", exports)
-    return report_hold("validation_required", "FBX recovery assets require original source and Blender validation.", exports)
+    code, reason = _recovery_outcome(exports)
+    return recovery_hold(library, progress, code, reason, exports)
+
+
+def _recover_admitted_fbx(stage, library, root, selected_file, only, timeout, progress, extraction):
+    codes = tuple(item["code"] for item in extraction.get("input_diagnostics", []))
+    if UNITYFS_HEADER_REJECTED in codes:
+        return recovery_hold(
+            library, progress, UNITYFS_HEADER_REJECTED,
+            "Fix or remove rejected UnityFS inputs before FBX recovery.", [],
+        )
+    if extraction.get("native_intake_unverified") or UNITYFS_INTAKE_UNVERIFIED in codes:
+        return recovery_hold(
+            library, progress, UNITYFS_INTAKE_UNVERIFIED,
+            "The source worker did not verify input admission; FBX recovery was not started.", [],
+        )
+    return recover_fbx(stage, library, root, selected_file, only, timeout, progress)
 
 
 def package_source_files(probe, source_files):
@@ -392,6 +428,70 @@ def package_source_files(probe, source_files):
     if not folder.is_dir():
         raise ValueError("SourceFiles must be a directory")
     return folder
+
+
+def _initialize_workspace(pending):
+    stage, library = Path(pending) / "stage", Path(pending) / "library"
+    stage.mkdir()
+    (stage / "candidates").mkdir()
+    library.mkdir()
+    for folder in (*CATEGORIES, "HOLD", "previews", "logs"):
+        (library / folder).mkdir()
+    return stage, library, catalogs(library)
+
+
+def _extract_inputs(stage, library, source, root, probe, external, only, material_preview, timeout, progress):
+    extras = (external,) if external else ()
+    check_isolation(stage, source=root, extras=extras)
+    dump(stage / "input.json", {
+        "files": probe["files"], "only": only, "selected_file": probe["selected_file"],
+        "material_preview": material_preview, "source_files": str(external) if external else None,
+    })
+    engine = probe["engine"]
+    progress(f"{ADAPTERS[engine]} dependency mapping")
+    log_name = {"unity": "unitypy.log", "unity-package": "unitypackage.log", "unity-mixed": "unity-mixed.log"}[engine]
+    log = library / "logs" / log_name
+    status = worker([sys.executable, PROJECT / "gametoblend" / "extract_worker.py", stage],
+                    stage, log, source=root, extras=extras, timeout=timeout)
+    if status == 0:
+        try:
+            extraction = read(artifact(stage, "extraction.json"))
+            if extraction is not None:
+                return extraction
+        except (OSError, ValueError):
+            pass
+    return {
+        "entries": [], "inventory": {}, "unity_versions": [], "native_intake_unverified": True,
+        "errors": [{
+            "source": source.name,
+            "reason": f"Source worker did not complete a verified extraction (exit {status}). See logs/{log.name}.",
+        }],
+    }
+
+
+def _record_extraction(index, extraction, source, probe, progress):
+    entries = extraction["entries"]
+    index["inventory"] = extraction["inventory"]
+    index["profile"]["unity_versions"] = extraction["unity_versions"]
+    if input_evidence := extraction.get("input_evidence"):
+        index["input_evidence"] = input_evidence
+    diagnostics = extraction.get("input_diagnostics", [])
+    if diagnostics:
+        index["input_diagnostics"] = diagnostics
+        for diagnostic in diagnostics:
+            progress(f"{diagnostic['source']}: {diagnostic['reason']}")
+
+    config, selected = probe["files"], probe["selected_file"]
+    selected_native = {selected} if selected else set(config.get("unity-native", []))
+    unsupported_scenes = {item["source"] for item in diagnostics if item["code"] == "unsupported_unity_streamed_scene"}
+    scene_only = bool(selected_native and selected_native <= unsupported_scenes and not config.get("unity-package"))
+
+    entries.extend(issue_entry("unreadable", item["source"], item["reason"]) for item in extraction["errors"])
+    entries.extend(issue_entry("unreadable", file, HOLD_MESSAGES["unity-unreadable"])
+                   for file in config.get("unity-unreadable", []))
+    if not entries and not scene_only:
+        entries.append(issue_entry("empty", source.name, "No supported assets matched this input or filter"))
+    return entries, scene_only
 
 
 def run(
@@ -447,13 +547,7 @@ def run(
         warn_history(exc)
         store = None
     with tempfile.TemporaryDirectory(prefix=".building-", dir=game_folder) as pending:
-        staging, library = Path(pending) / "stage", Path(pending) / "library"
-        staging.mkdir()
-        (staging / "candidates").mkdir()
-        library.mkdir()
-        for folder in (*CATEGORIES, "HOLD", "previews", "logs"):
-            (library / folder).mkdir()
-        category_ids = catalogs(library)
+        staging, library, category_ids = _initialize_workspace(pending)
         config = probe["files"]
         index = {
             "format": 1, "pipeline": __version__, "run_id": run_id, "engine": engine, "name": project_name,
@@ -465,65 +559,16 @@ def run(
             index["profile"]["source_files"] = external.name
         attempts = []
         if engine in ADAPTERS:
-            extras = (external,) if external else ()
-            check_isolation(staging, source=root, extras=extras)
-            dump(staging / "input.json", {"files": config, "only": only, "selected_file": probe["selected_file"],
-                                          "material_preview": material_preview, "source_files": str(external) if external else None})
-            progress(f"{ADAPTERS[engine]} dependency mapping")
-            log_name = {"unity": "unitypy.log", "unity-package": "unitypackage.log", "unity-mixed": "unity-mixed.log"}[engine]
-            log = library / "logs" / log_name
-            status = worker([sys.executable, PROJECT / "gametoblend" / "extract_worker.py", staging],
-                            staging, log, source=root, extras=extras, timeout=timeout)
-            extraction = None
-            if status == 0:
-                try:
-                    extraction = read(artifact(staging, "extraction.json"))
-                except (OSError, ValueError):
-                    pass
-            if extraction is None:
-                extraction = {"entries": [], "inventory": {}, "unity_versions": [], "native_intake_unverified": True,
-                              "errors": [{
-                    "source": source.name, "reason": f"Source worker did not complete a verified extraction (exit {status}). See logs/{log.name}."
-                }]}
-            entries = extraction["entries"]
-            index["inventory"] = extraction["inventory"]
-            index["profile"]["unity_versions"] = extraction["unity_versions"]
-            if input_evidence := extraction.get("input_evidence"):
-                index["input_evidence"] = input_evidence
-            input_diagnostics = extraction.get("input_diagnostics", [])
-            if input_diagnostics:
-                index["input_diagnostics"] = input_diagnostics
-                for diagnostic in input_diagnostics:
-                    progress(f"{diagnostic['source']}: {diagnostic['reason']}")
-            selected_native = {probe["selected_file"]} if probe["selected_file"] else set(config.get("unity-native", []))
-            unsupported_scenes = {item["source"] for item in input_diagnostics
-                                  if item["code"] == "unsupported_unity_streamed_scene"}
-            scene_only = bool(selected_native and selected_native <= unsupported_scenes
-                              and not config.get("unity-package"))
-            entries.extend(issue_entry("unreadable", item["source"], item["reason"]) for item in extraction["errors"])
-            entries.extend(issue_entry("unreadable", file, HOLD_MESSAGES["unity-unreadable"])
-                           for file in config.get("unity-unreadable", []))
-            if not entries and not scene_only:
-                entries.append(issue_entry("empty", source.name, "No supported assets matched this input or filter"))
-            attempts = compile_assets(entries, staging, library, category_ids, store, run_id, tools, rev, recipe, timeout, progress,
-                                      warn_history)
+            extraction = _extract_inputs(
+                staging, library, source, root, probe, external, only, material_preview, timeout, progress,
+            )
+            entries, scene_only = _record_extraction(index, extraction, source, probe, progress)
+            attempts = compile_assets(entries, staging, library, category_ids, store, run_id, tools, rev, recipe, timeout,
+                                      progress, warn_history)
             if recovery and config.get("unity-native") and not scene_only:
-                if any(item["code"] == UNITYFS_HEADER_REJECTED for item in input_diagnostics):
-                    index["recovery"] = recovery_hold(
-                        library, progress, UNITYFS_HEADER_REJECTED,
-                        "Fix or remove rejected UnityFS inputs before FBX recovery.", [],
-                    )
-                elif extraction.get("native_intake_unverified") or any(
-                    item["code"] == UNITYFS_INTAKE_UNVERIFIED for item in input_diagnostics
-                ):
-                    index["recovery"] = recovery_hold(
-                        library, progress, UNITYFS_INTAKE_UNVERIFIED,
-                        "The source worker did not verify input admission; FBX recovery was not started.", [],
-                    )
-                else:
-                    index["recovery"] = recover_fbx(
-                        staging, library, root, probe["selected_file"], only, timeout, progress,
-                    )
+                index["recovery"] = _recover_admitted_fbx(
+                    staging, library, root, probe["selected_file"], only, timeout, progress, extraction,
+                )
         else:
             entries = [issue_entry(engine, source.name, HOLD_MESSAGES[engine])]
             index["inventory"] = {}

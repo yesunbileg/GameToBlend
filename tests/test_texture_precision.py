@@ -33,7 +33,9 @@ def test_float_exr_stores_first_mip_top_down_and_keeps_original_channel_words(tm
     data = path.read_bytes()
     assert struct.unpack_from("<II", data) == (20000630, 2)
     # After the channel list the spec writes FLOAT channels in A/B/G/R order.
-    expected = lambda row: tuple(row[i] for i in (3, 2, 1, 0) for _ in range(3))
+    def expected(row):
+        return tuple(row[i] for i in (3, 2, 1, 0) for _ in range(3))
+
     size = (8 + 12 * 4) * 2
     assert struct.unpack_from("<ii12f", data, len(data) - size) == (0, 48, *expected(top))
     assert struct.unpack_from("<ii12f", data, len(data) - size // 2) == (1, 48, *expected(bottom))

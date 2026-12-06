@@ -2,7 +2,7 @@
 import math
 
 from .common import Hold, error_text
-
+from .shader_culling import cull_mode_name
 
 SHADERS = {
     "Standard": ("_MainTex", "_Color", False),
@@ -105,25 +105,23 @@ def urp_lit_culling(label, shader, floats, ints, shader_cull_default=_CULL_NOT_I
     modes = [fields["_Cull"] for fields in (floats, ints) if "_Cull" in fields]
     if len(modes) == 2 and modes[0] != modes[1]:
         raise Hold(f"Material {label!r}: Conflicting _Cull material values {modes!r}")
-    names = {0: "Off", 1: "Front", 2: "Back"}
     if modes:
         value = modes[0]
-        if type(value) not in {int, float} or value not in names:
+        mode = cull_mode_name(value)
+        if mode is None:
             raise Hold(f"Material {label!r}: Unsupported _Cull material value {value!r}")
-        return names[value]
+        return mode
     # The editor-package path has no parsed Shader pass table. Native Unity
     # callers must pass a value explicitly, including None when unverified.
     if shader_cull_default is _CULL_NOT_INSPECTED:
         return None
-    if type(shader_cull_default) not in {int, float} or shader_cull_default not in names:
+    mode = cull_mode_name(shader_cull_default)
+    if mode is None:
         raise Hold(f"Material {label!r}: _Cull shader default or render-pass binding could not be verified")
-    return names[shader_cull_default]
+    return mode
 
 
-def plan_material(
-    material_id, label, shader, shader_id, *, textures, floats, ints, colors, keywords,
-    render_queue, preview, resolve_texture, shader_properties=None, shader_cull_default=_CULL_NOT_INSPECTED,
-):
+def _validate_saved_properties(label, floats, colors, textures):
     # Python accepts NaN/Infinity even though they are not portable JSON
     # and cannot be faithful Blender material parameters. Reject before
     # resolving textures or marking the material as mapped.
@@ -137,6 +135,13 @@ def plan_material(
         for field in ("scale", "offset"):
             if not all(math.isfinite(value) for value in binding.get(field, ())):
                 raise Hold(f"Material {label!r}: Non-finite material {field} for texture {slot!r}")
+
+
+def plan_material(
+    material_id, label, shader, shader_id, *, textures, floats, ints, colors, keywords,
+    render_queue, preview, resolve_texture, shader_properties=None, shader_cull_default=_CULL_NOT_INSPECTED,
+):
+    _validate_saved_properties(label, floats, colors, textures)
     if shader == AO_SHADOW:
         # The source pass blends procedural sphere AO against the scene;
         # a serialized legacy _Color is not an authored surface color.
