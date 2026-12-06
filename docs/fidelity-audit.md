@@ -75,3 +75,18 @@ emitter хөдөлгөөн, seed, simulation step, sample tick-ээр бэлдэ
 дараалал таарсан; 1 бол зөрүүтэй, 2 бол дутуу эсвэл тулгах боломжгүй өгөгдөл.
 Энэ хэрэгсэл хэмжилт өөрөө авахгүй, эх үүсвэр, рендер болон бусад хугацааны
 байдлыг батлахгүй. Бодит Unity reference байхгүй үед Particle/Trail `HOLD` хэвээр.
+
+Trail-ийн Blender талын capture-д хэмжих edge-chain mesh аль хэдийн байгаа
+бол `scripts/capture_blender_trail.py` ашиглана. Скрипт нь .blend-ийг
+өөрчлөхгүй, зөвхөн evaluated mesh-ээс хэмжилт авна. Mesh нь metric scene,
+`trail_order` (INT), `trail_width_m` (FLOAT) гэсэн POINT өгөгдөлтэй байна.
+Эдгээр нь exporter өөрөө гаргадаг гэсэн үг биш.
+
+```bash
+blender -b --disable-autoexec trail.blend --python-exit-code 1 \
+  --python scripts/capture_blender_trail.py -- blender.json --object Trail \
+  --fixture-id CASE --emitter-motion-id MOTION --seed 7 --ticks 0 12 24
+```
+
+Тохирох Unity capture байхгүй бол Blender-ийн ганц хэмжилтийг runtime
+дүйцэл гэж тэмдэглэхгүй.

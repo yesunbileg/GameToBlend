@@ -1008,8 +1008,16 @@ class Package:
         self.link(component, "controller", override_controller or reader)
         overrides = {}
         if override_controller is not None:
+            original_ids = set()
             for override in self.graph.get(override_controller).m_Clips or []:
-                _, original_id = self.target(override_controller, "m_OriginalClip", override.m_OriginalClip, "AnimationClip")
+                original, original_id = self.target(override_controller, "m_OriginalClip", override.m_OriginalClip,
+                                                    "AnimationClip")
+                # A repeated original does not prove which replacement (or
+                # unoverridden take) the controller actually selects.
+                if original_id in original_ids:
+                    raise Hold(f"AnimatorOverrideController PathID {override_controller.path_id} has duplicate "
+                               f"override for original AnimationClip PathID {original.path_id}")
+                original_ids.add(original_id)
                 self.used_clips.add(original_id)
                 if override.m_OverrideClip:
                     clip, clip_id = self.target(override_controller, "m_OverrideClip", override.m_OverrideClip, "AnimationClip")
