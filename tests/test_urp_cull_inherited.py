@@ -23,7 +23,7 @@ def _element(node, name):
     return _child(_child(_child(node, name), "Array"), "data")
 
 
-def _render_state(parsed, *, binding, default, conflicting_pass):
+def _render_state(parsed, *, binding, default, conflicting_pass, fixed_cull=0.0, state_light_mode="UniversalForward"):
     shader_tree = _child(fixture.version_tree("Shader"), "m_ParsedForm")
     prop_tree = _element(_child(shader_tree, "m_PropInfo"), "m_Props")
     if default is not None:
@@ -36,8 +36,8 @@ def _render_state(parsed, *, binding, default, conflicting_pass):
     forward = fixture.filled(pass_tree)
     forward["m_Name"] = "ForwardLit"
     forward["m_Tags"]["tags"] = [("LightMode", "UniversalForward")]
-    forward["m_State"]["m_Tags"]["tags"] = [("LightMode", "UniversalForward")]
-    forward["m_State"]["culling"] = {"val": 0.0, "name": binding}
+    forward["m_State"]["m_Tags"]["tags"] = [("LightMode", state_light_mode)]
+    forward["m_State"]["culling"] = {"val": fixed_cull, "name": binding}
     passes = [forward]
     if conflicting_pass is not None:
         other_pass = deepcopy(forward)
@@ -51,13 +51,15 @@ def _render_state(parsed, *, binding, default, conflicting_pass):
     parsed["m_SubShaders"] = [subshader]
 
 
-def _extract(tmp_path, monkeypatch, *, override, preview, binding="_Cull", default=2.0, conflicting_pass=None):
+def _extract(tmp_path, monkeypatch, *, override, preview, binding="_Cull", default=2.0,
+             conflicting_pass=None, fixed_cull=0.0, state_light_mode="UniversalForward"):
     serialize = fixture.serialize
 
     def authored_shader(objects, *args, **kwargs):
         if 40 in objects:
             _render_state(
-                objects[40][1]["m_ParsedForm"], binding=binding, default=default, conflicting_pass=conflicting_pass
+                objects[40][1]["m_ParsedForm"], binding=binding, default=default,
+                conflicting_pass=conflicting_pass, fixed_cull=fixed_cull, state_light_mode=state_light_mode
             )
             for path_id in (41, 42):
                 props = objects[path_id][1]["m_SavedProperties"]
@@ -117,6 +119,41 @@ def test_unverified_shader_pass_binding_holds(tmp_path, monkeypatch, binding, co
     assert entry["status"] == "HOLD", entry
     assert any("_Cull" in reason for reason in entry["reasons"])
     assert spec is None
+
+
+@pytest.mark.parametrize(("binding", "fixed_cull"), [("", 2.0), ("_DifferentCull", 0.0)],
+                         ids=["fixed-back", "different-property"])
+@pytest.mark.parametrize("preview", [False, True])
+def test_explicit_off_holds_when_serialized_color_pass_disproves_it(
+    tmp_path, monkeypatch, binding, fixed_cull, preview,
+):
+    entry, spec = _extract(tmp_path, monkeypatch, override=0, preview=preview, binding=binding,
+                           fixed_cull=fixed_cull)
+    assert entry["status"] == "HOLD", entry
+    assert any("_Cull" in reason for reason in entry["reasons"])
+    assert spec is None
+
+
+def test_explicit_off_holds_for_fixed_back_in_pass_with_disagreeing_color_tags(tmp_path, monkeypatch):
+    entry, spec = _extract(tmp_path, monkeypatch, override=0, preview=False, binding="",
+                           fixed_cull=2.0, state_light_mode="UniversalGBuffer")
+    assert entry["status"] == "HOLD", entry
+    assert any("_Cull override conflicts" in reason for reason in entry["reasons"])
+    assert spec is None
+
+
+@pytest.mark.parametrize("other_pass", ["UniversalGBuffer", ""], ids=["gbuffer", "untagged"])
+def test_explicit_off_holds_if_only_one_color_pass_conflicts(tmp_path, monkeypatch, other_pass):
+    entry, spec = _extract(tmp_path, monkeypatch, override=0, preview=False, conflicting_pass=other_pass)
+    assert entry["status"] == "HOLD", entry
+    assert spec is None
+
+
+def test_explicit_off_does_not_need_shader_default_or_matching_shadow_pass(tmp_path, monkeypatch):
+    entry, spec = _extract(tmp_path, monkeypatch, override=0, preview=False,
+                           default=None, conflicting_pass="ShadowCaster")
+    assert entry["status"] == "BUILD", entry
+    assert {mat["cull"] for mat in spec["materials"].values()} == {"Off"}
 
 
 def test_serialized_inherited_and_explicit_back_render_identically(tmp_path, monkeypatch, required_blender):

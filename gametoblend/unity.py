@@ -32,7 +32,7 @@ from .materials import (
     plan_material,
 )
 from .reference_evidence import ReferenceTrace
-from .shader_culling import urp_lit_shader_cull_default
+from .shader_culling import urp_lit_override_conflicts, urp_lit_shader_cull_default
 from .textures import write_rgba_half, write_rgba_precision
 from .unityfs_intake import (
     REJECTED as UNITYFS_HEADER_REJECTED,
@@ -659,8 +659,13 @@ class Package:
             return {"image": image_id, "scale": textures[slot]["scale"], "offset": textures[slot]["offset"]}
 
         shader_cull_default = None
-        if name == URP_LIT and "_Cull" not in floats and "_Cull" not in ints:
-            shader_cull_default = urp_lit_shader_cull_default(shader.m_ParsedForm)
+        if name == URP_LIT:
+            if "_Cull" not in floats and "_Cull" not in ints:
+                shader_cull_default = urp_lit_shader_cull_default(shader.m_ParsedForm)
+            else:
+                override = floats.get("_Cull", ints.get("_Cull"))
+                if override == ints.get("_Cull", override) and urp_lit_override_conflicts(shader.m_ParsedForm, override):
+                    raise Hold(f"Material {material.m_Name!r}: _Cull override conflicts with a serialized color pass")
         planned = plan_material(
             uid, material.m_Name, name, shader_id, textures=textures, floats=floats, ints=ints, colors=colors,
             keywords=keywords.split() if isinstance(keywords, str) else keywords,

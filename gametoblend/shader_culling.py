@@ -18,6 +18,39 @@ def _light_modes(tag_map):
     return {value for key, value in (getattr(tag_map, "tags", None) or ()) if key == "LightMode"}
 
 
+def _color_passes(parsed):
+    for subshader in getattr(parsed, "m_SubShaders", None) or ():
+        for shader_pass in getattr(subshader, "m_Passes", None) or ():
+            state = getattr(shader_pass, "m_State", None)
+            modes = _light_modes(getattr(state, "m_Tags", None))
+            modes.update(_light_modes(getattr(shader_pass, "m_Tags", None)))
+            if not modes or modes & _URP_COLOR_LIGHT_MODES:
+                yield shader_pass, modes, getattr(state, "culling", None)
+
+
+def _culling_binding(culling):
+    binding = getattr(culling, "name", None)
+    if not isinstance(binding, str):
+        binding = getattr(binding, "name", None)  # Unity FastPropertyName
+    return binding
+
+
+def urp_lit_override_conflicts(parsed, value):
+    """Reject explicit overrides when identified color passes contradict them."""
+    if cull_mode_name(value) is None:
+        return False  # The material planner diagnoses invalid authored data.
+    for shader_pass, _, culling in _color_passes(parsed):
+        if getattr(shader_pass, "m_Type", None) != _NORMAL_PASS:
+            continue  # Unknown pass metadata alone does not disprove the override.
+        binding = _culling_binding(culling)
+        if isinstance(binding, str) and binding not in {"", "_Cull"}:
+            return True
+        fixed = getattr(culling, "val", None)
+        if binding == "" and cull_mode_name(fixed) is not None and fixed != value:
+            return True
+    return False
+
+
 def urp_lit_shader_cull_default(parsed):
     """Return a numeric default only if serialized color passes bind _Cull.
 
@@ -34,20 +67,11 @@ def urp_lit_shader_cull_default(parsed):
         return None
 
     verified = False
-    for subshader in getattr(parsed, "m_SubShaders", None) or ():
-        for shader_pass in getattr(subshader, "m_Passes", None) or ():
-            state = getattr(shader_pass, "m_State", None)
-            modes = _light_modes(getattr(state, "m_Tags", None))
-            modes.update(_light_modes(getattr(shader_pass, "m_Tags", None)))
-            relevant = modes & _URP_COLOR_LIGHT_MODES
-            if modes and not relevant:
-                continue
-            # URP can also draw untagged passes as SRPDefaultUnlit. They
-            # cannot establish URP identity but must not contradict it.
-            binding = getattr(getattr(state, "culling", None), "name", None)
-            if not isinstance(binding, str):
-                binding = getattr(binding, "name", None)  # Unity FastPropertyName
-            if len(modes) > 1 or getattr(shader_pass, "m_Type", None) != _NORMAL_PASS or binding != "_Cull":
-                return None
-            verified |= bool(relevant)
+    for shader_pass, modes, culling in _color_passes(parsed):
+        # URP can also draw untagged passes as SRPDefaultUnlit. They
+        # cannot establish URP identity but must not contradict it.
+        if (len(modes) > 1 or getattr(shader_pass, "m_Type", None) != _NORMAL_PASS
+                or _culling_binding(culling) != "_Cull"):
+            return None
+        verified |= bool(modes)
     return int(default) if verified else None
