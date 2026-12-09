@@ -43,6 +43,7 @@ HOLD_MESSAGES = {
     "source": "Source engine detected. No verified Source adapter is installed.",
     "unknown": "No supported engine signature was found.",
 }
+STREAMED_SCENE_CODE = "unsupported_unity_streamed_scene"
 CATALOG_NAMESPACE = uuid.UUID("afeb2301-a8fe-450e-ace1-738a5266d9d3")
 RECOVERY_MODEL = TOOL_DIR / "AssetStudioMod" / "AssetStudioModCLI"
 DECODER_PACKAGES = ("UnityPy", "Pillow", "PyYAML", "texture2ddecoder", "etcpak", "astc-encoder-py",
@@ -54,6 +55,8 @@ def toolchain():
     if blender:
         result = subprocess.run([blender, "--version"], capture_output=True, text=True, timeout=15, check=True)
         lines = result.stdout.splitlines()
+        if not lines or not lines[0].strip().startswith("Blender "):
+            raise RuntimeError("Blender --version did not report a Blender build")
         blender_version = lines[0].strip()
         build = next((line.strip().partition(":")[2].strip() for line in lines[1:]
                       if line.strip().startswith("build hash:")), None)
@@ -61,6 +64,10 @@ def toolchain():
             blender_version += f" ({build})"
     else:
         blender_version = "Blender unavailable"
+    return _toolchain_description(blender_version)
+
+
+def _toolchain_description(blender_version):
     components = [blender_version, f"Python {'.'.join(map(str, sys.version_info[:3]))}"]
     for package in DECODER_PACKAGES:
         try:
@@ -246,6 +253,8 @@ def compile_result_error(stage, evidence):
 def compile_assets(entries, stage, library, category_ids, experience, run_id, tools, rev, recipe, timeout, progress,
                    warn_history):
     queued = [entry for entry in entries if entry["status"] == "BUILD"]
+    if not queued:
+        return []
     blender = blender_executable()
     if not blender:
         for entry in queued:
@@ -338,12 +347,20 @@ def compile_assets(entries, stage, library, category_ids, experience, run_id, to
 def recovery_hold(library, progress, code, reason, exports):
     report = library / "HOLD" / "assetstudio-recovery.json"
     result = {"status": "HOLD", "code": code, "reason": reason, "exports": exports}
-    dump(report, result)
-    progress(f"AssetStudio recovery HOLD: {reason} See HOLD/{report.name}.")
+    try:
+        with tempfile.TemporaryDirectory(prefix=".assetstudio-recovery-", dir=report.parent) as pending:
+            temporary = Path(pending) / report.name
+            dump(temporary, result)
+            temporary.replace(report)
+    except OSError as exc:
+        result["report_error"] = f"Could not write optional recovery report: {error_text(exc)}"
+        progress(f"AssetStudio recovery HOLD: {reason} {result['report_error']} See asset_index.json.")
+    else:
+        progress(f"AssetStudio recovery HOLD: {reason} See HOLD/{report.name}.")
     return result
 
 
-def _collect_fbx_export(directory, library, mode):
+def _collect_fbx_export(directory, destination, library, mode):
     files, discarded_empty_files = [], []
     for path in sorted(directory.rglob("*")):
         # Skip arbitrary extensions, links, and anything outside the worker's export directory.
@@ -357,15 +374,15 @@ def _collect_fbx_export(directory, library, mode):
         if path.stat().st_size == 0:
             discarded_empty_files.append(relative.as_posix())
             continue
-        target = library / "HOLD" / "AssetStudio" / mode / relative
+        target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
-        files.append(target.relative_to(library).as_posix())
+        files.append((library / "HOLD" / "AssetStudio" / mode / relative).relative_to(library).as_posix())
     return files, discarded_empty_files
 
 
 def _recovery_outcome(exports):
-    if any(export["exit"] != 0 for export in exports):
+    if any(export["exit"] != 0 or "error" in export for export in exports):
         return "worker_failed", "At least one AssetStudioMod export failed; check its log."
 
     def contains_fbx(field):
@@ -391,15 +408,28 @@ def recover_fbx(stage, library, root, selected_file, only, timeout, progress):
     extras = (TOOL_DIR / "AssetStudioMod", TOOL_DIR / "dotnet")
     for key, mode in (("objects", "splitObjects"), ("animators", "animator")):
         directory = stage / f"recovery-{key}"
-        directory.mkdir()
         log = library / "logs" / f"assetstudio-{key}.log"
         cmd = [RECOVERY_MODEL, asset_input, "--mode", mode, "--fbx-animation", "auto", "--output", directory]
         if only:
             cmd.extend(("--filter-by-name", only))
-        status = worker(cmd, stage, log, source=root, extras=extras, timeout=timeout)
-        files, discarded_empty_files = _collect_fbx_export(directory, library, key)
-        exports.append({"mode": key, "exit": status, "files": files,
-                        "discarded_empty_files": discarded_empty_files, "log": log.relative_to(library).as_posix()})
+        result = {"mode": key, "exit": None, "files": [], "discarded_empty_files": []}
+        try:
+            directory.mkdir()
+            result["exit"] = worker(cmd, stage, log, source=root, extras=extras, timeout=timeout)
+            destination = library / "HOLD" / "AssetStudio"
+            destination.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".recovery-", dir=destination) as pending:
+                candidate = Path(pending) / key
+                candidate.mkdir()
+                files, discarded_empty_files = _collect_fbx_export(directory, candidate, library, key)
+                if files:
+                    candidate.rename(destination / key)
+            result.update(files=files, discarded_empty_files=discarded_empty_files)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            result["error"] = error_text(exc)
+        if log.is_file():
+            result["log"] = log.relative_to(library).as_posix()
+        exports.append(result)
     code, reason = _recovery_outcome(exports)
     return recovery_hold(library, progress, code, reason, exports)
 
@@ -416,6 +446,16 @@ def _recover_admitted_fbx(stage, library, root, selected_file, only, timeout, pr
             library, progress, UNITYFS_INTAKE_UNVERIFIED,
             "The source worker did not verify input admission; FBX recovery was not started.", [],
         )
+    if selected_file is None:
+        unsupported = sorted(item["source"] for item in extraction.get("input_diagnostics", [])
+                             if item["code"] == STREAMED_SCENE_CODE)
+        if unsupported:
+            return recovery_hold(
+                library, progress, "streamed_scene_mixed_input",
+                "Directory recovery would include unsupported streamed scene files: "
+                + ", ".join(unsupported)
+                + ". Select one ordinary bundle file, or use a directory without streamed scenes.", [],
+            )
     return recover_fbx(stage, library, root, selected_file, only, timeout, progress)
 
 
@@ -483,7 +523,7 @@ def _record_extraction(index, extraction, source, probe, progress):
 
     config, selected = probe["files"], probe["selected_file"]
     selected_native = {selected} if selected else set(config.get("unity-native", []))
-    unsupported_scenes = {item["source"] for item in diagnostics if item["code"] == "unsupported_unity_streamed_scene"}
+    unsupported_scenes = {item["source"] for item in diagnostics if item["code"] == STREAMED_SCENE_CODE}
     scene_only = bool(selected_native and selected_native <= unsupported_scenes and not config.get("unity-package"))
 
     entries.extend(issue_entry("unreadable", item["source"], item["reason"]) for item in extraction["errors"])
@@ -533,7 +573,14 @@ def run(
     engine = probe["engine"]
     input_count = len(probe["files"].get("unity-native", [])) + len(probe["files"].get("unity-package", []))
     progress(f"Detected {engine} · {input_count} Unity input file(s)")
-    tools, rev = toolchain(), revision()
+    blender_error = None
+    try:
+        tools = toolchain()
+    except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
+        blender_error = f"Blender version probe failed: {error_text(exc)}"
+        tools = _toolchain_description("Blender unverified")
+        progress(blender_error)
+    rev = revision()
     history_warnings = []
 
     def warn_history(exc):
@@ -557,14 +604,22 @@ def run(
         }
         if external:
             index["profile"]["source_files"] = external.name
+        if blender_error:
+            index["toolchain_warnings"] = [blender_error]
         attempts = []
         if engine in ADAPTERS:
             extraction = _extract_inputs(
                 staging, library, source, root, probe, external, only, material_preview, timeout, progress,
             )
             entries, scene_only = _record_extraction(index, extraction, source, probe, progress)
-            attempts = compile_assets(entries, staging, library, category_ids, store, run_id, tools, rev, recipe, timeout,
-                                      progress, warn_history)
+            if blender_error:
+                for entry in entries:
+                    if entry["status"] == "BUILD":
+                        entry.update(hold_entry(entry, blender_error))
+                        entry.pop("spec", None)
+            else:
+                attempts = compile_assets(entries, staging, library, category_ids, store, run_id, tools, rev, recipe,
+                                          timeout, progress, warn_history)
             if recovery and config.get("unity-native") and not scene_only:
                 index["recovery"] = _recover_admitted_fbx(
                     staging, library, root, probe["selected_file"], only, timeout, progress, extraction,

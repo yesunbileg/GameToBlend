@@ -9,7 +9,7 @@ import subprocess
 from PIL import Image
 import pytest
 
-from gametoblend.materials import URP_LIT
+from gametoblend.materials import URP_LIT, URP_UNLIT
 from gametoblend.unity import extract
 from tests import fixture
 from tests.test_urp_cull_edges import BLENDER_SCRIPT
@@ -23,7 +23,8 @@ def _element(node, name):
     return _child(_child(_child(node, name), "Array"), "data")
 
 
-def _render_state(parsed, *, binding, default, conflicting_pass, fixed_cull=0.0, state_light_mode="UniversalForward"):
+def _render_state(parsed, *, binding, default, conflicting_pass, fixed_cull=0.0, state_light_mode="UniversalForward",
+                  pass_light_mode="UniversalForward"):
     shader_tree = _child(fixture.version_tree("Shader"), "m_ParsedForm")
     prop_tree = _element(_child(shader_tree, "m_PropInfo"), "m_Props")
     if default is not None:
@@ -35,8 +36,8 @@ def _render_state(parsed, *, binding, default, conflicting_pass, fixed_cull=0.0,
     pass_tree = _element(subshader_tree, "m_Passes")
     forward = fixture.filled(pass_tree)
     forward["m_Name"] = "ForwardLit"
-    forward["m_Tags"]["tags"] = [("LightMode", "UniversalForward")]
-    forward["m_State"]["m_Tags"]["tags"] = [("LightMode", state_light_mode)]
+    forward["m_Tags"]["tags"] = [("LightMode", pass_light_mode)] if pass_light_mode else []
+    forward["m_State"]["m_Tags"]["tags"] = [("LightMode", state_light_mode)] if state_light_mode else []
     forward["m_State"]["culling"] = {"val": fixed_cull, "name": binding}
     passes = [forward]
     if conflicting_pass is not None:
@@ -52,14 +53,16 @@ def _render_state(parsed, *, binding, default, conflicting_pass, fixed_cull=0.0,
 
 
 def _extract(tmp_path, monkeypatch, *, override, preview, binding="_Cull", default=2.0,
-             conflicting_pass=None, fixed_cull=0.0, state_light_mode="UniversalForward"):
+             conflicting_pass=None, fixed_cull=0.0, state_light_mode="UniversalForward",
+             pass_light_mode="UniversalForward", shader=URP_LIT):
     serialize = fixture.serialize
 
     def authored_shader(objects, *args, **kwargs):
         if 40 in objects:
             _render_state(
                 objects[40][1]["m_ParsedForm"], binding=binding, default=default,
-                conflicting_pass=conflicting_pass, fixed_cull=fixed_cull, state_light_mode=state_light_mode
+                conflicting_pass=conflicting_pass, fixed_cull=fixed_cull, state_light_mode=state_light_mode,
+                pass_light_mode=pass_light_mode,
             )
             for path_id in (41, 42):
                 props = objects[path_id][1]["m_SavedProperties"]
@@ -71,7 +74,7 @@ def _extract(tmp_path, monkeypatch, *, override, preview, binding="_Cull", defau
 
     with monkeypatch.context() as edits:
         edits.setattr(fixture, "serialize", authored_shader)
-        source = fixture.make_fixture(tmp_path / "input", shader_name=URP_LIT)
+        source = fixture.make_fixture(tmp_path / "input", shader_name=shader)
 
     stage = tmp_path / "stage"
     stage.mkdir()
@@ -156,15 +159,42 @@ def test_explicit_off_does_not_need_shader_default_or_matching_shadow_pass(tmp_p
     assert {mat["cull"] for mat in spec["materials"].values()} == {"Off"}
 
 
-def test_serialized_inherited_and_explicit_back_render_identically(tmp_path, monkeypatch, required_blender):
+@pytest.mark.parametrize("override", [2, None], ids=["explicit", "inherited"])
+@pytest.mark.parametrize("preview", [False, True])
+def test_urp_unlit_back_authoring_remains_unlit_in_preview(tmp_path, monkeypatch, override, preview):
+    entry, spec = _extract(tmp_path, monkeypatch, override=override, preview=preview,
+                           shader=URP_UNLIT, state_light_mode="", pass_light_mode="")
+    if not preview:
+        assert entry["status"] == "HOLD", entry
+        assert any("_Cull Back" in reason for reason in entry["reasons"])
+    else:
+        assert entry["status"] == "BUILD", entry
+        assert all(mat["unlit"] and mat["cull"] == "Back" for mat in spec["materials"].values())
+        assert all(mat["approximation"]["cull"] == {"mode": "Back", "scope": "rendered_surface_only"}
+                   for mat in spec["materials"].values())
+
+
+def test_urp_unlit_effective_off_still_builds_strict(tmp_path, monkeypatch):
+    entry, spec = _extract(tmp_path, monkeypatch, override=0, preview=False,
+                           shader=URP_UNLIT, state_light_mode="", pass_light_mode="")
+    assert entry["status"] == "BUILD", entry
+    assert all(mat["unlit"] and mat["cull"] == "Off" and mat["approximation"] is None
+               for mat in spec["materials"].values())
+
+
+@pytest.mark.parametrize("shader", [URP_LIT, URP_UNLIT], ids=["lit", "unlit"])
+def test_serialized_inherited_and_explicit_back_render_identically(tmp_path, monkeypatch, required_blender, shader):
     candidates = []
     for name, override, expected in (("explicit", 2, "Back"), ("inherited", None, "Back"), ("off", 0, "Off")):
         work = tmp_path / name
         work.mkdir()
-        entry, spec = _extract(work, monkeypatch, override=override, preview=True)
+        light_mode = "" if shader == URP_UNLIT else "UniversalForward"
+        entry, spec = _extract(work, monkeypatch, override=override, preview=True, shader=shader,
+                               pass_light_mode=light_mode, state_light_mode=light_mode)
         assert entry["status"] == "BUILD", entry
         assert {mat["cull"] for mat in spec["materials"].values()} == {expected}
         planned = next(iter(spec["materials"].values()))
+        assert planned["unlit"] == (shader == URP_UNLIT)
         if override is None:
             assert "_Cull" not in planned["original"]["floats"]
             assert "_Cull" not in planned["original"]["ints"]

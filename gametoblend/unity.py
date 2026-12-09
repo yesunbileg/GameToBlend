@@ -26,13 +26,14 @@ from .common import Hold, category, data_hash, dump, error_text, file_hash
 from .effects import EFFECT_RENDERERS, capture_effect
 from .materials import (
     TYPED_PREVIEW_PROPERTIES,
-    URP_LIT,
+    URP_CULL_SHADERS,
+    URP_UNLIT,
     UnsupportedAOShadow,
     material_approximations,
     plan_material,
 )
 from .reference_evidence import ReferenceTrace
-from .shader_culling import urp_lit_override_conflicts, urp_lit_shader_cull_default
+from .shader_culling import urp_override_conflicts, urp_shader_cull_default
 from .textures import write_rgba_half, write_rgba_precision
 from .unityfs_intake import (
     REJECTED as UNITYFS_HEADER_REJECTED,
@@ -222,17 +223,20 @@ def streamed_scene_evidence(bundle):
         chain, node = pending.pop()
         if isinstance(node, SerializedFile):
             marker = getattr(node.assetbundle, STREAMED_SCENE_MARKER, None)
-            if marker is True or marker is False:
+            if marker is True or marker is False or node.objects:
                 flags.append({
                     "container_chain": list(chain),
                     "field": STREAMED_SCENE_MARKER,
-                    "value": marker,
+                    "value": marker if isinstance(marker, bool) else None,
                 })
         else:
             pending.extend(((*chain, name), child) for name, child in getattr(node, "files", {}).items())
-    # If one physical bundle advertises both kinds, preserve the current strict
-    # extraction path instead of discarding known ordinary asset metadata.
-    return flags if flags and all(flag["value"] for flag in flags) else []
+    # A true marker always blocks admission. Other serialized members can share
+    # authored references and resources with it; metadata alone cannot prove
+    # they form independently extractable, ordinary assets.
+    return sorted(flags, key=lambda flag: flag["container_chain"]) if any(
+        flag["value"] is True for flag in flags
+    ) else []
 
 
 class UnityGraph:
@@ -289,10 +293,17 @@ class UnityGraph:
             loaded = self.env.load_file(str(self.root / name))
             scene = streamed_scene_evidence(loaded)
             if scene:
+                scene_only = all(flag["value"] is True for flag in scene)
                 self.input_diagnostics.append({
                     "source": name,
                     "code": STREAMED_SCENE_CODE,
-                    "reason": "Streamed Unity scene bundle is unsupported; select ordinary asset bundles.",
+                    "scene_scope": "streamed_only" if scene_only else "mixed_unverified",
+                    "reason": (
+                        "Streamed Unity scene bundle is unsupported; select ordinary asset bundles."
+                        if scene_only else
+                        "Unity bundle contains a streamed scene and additional serialized data with "
+                        "unverified separation; select a separate ordinary asset bundle."
+                    ),
                     "evidence": scene,
                 })
                 return
@@ -635,23 +646,24 @@ class Package:
             label = f"Texture2D PathID {texture.path_id} bound to {slot} uses m_FilterMode={mode}"
             if mode not in {0, 1, 2}:
                 raise Hold(f"{label}: unknown filter mode")
-            base_mip_preview = False
-            if mode == 2:
-                # A single level has no cross-mip interpolation. Otherwise the
-                # staged base image cannot preserve Unity's authored mip blend.
-                single_mip = tex.m_MipCount == 1 or (tex.m_MipCount is None and tex.m_MipMap is False)
-                base_mip_preview = not single_mip or bool(tex.m_MipsStripped)
-                if base_mip_preview and not self.cache.material_preview:
-                    raise Hold(f"{label}: trilinear mip filtering is not preserved")
+            single_mip = tex.m_MipCount == 1 or (tex.m_MipCount is None and tex.m_MipMap is False)
+            authored_chain = ((tex.m_MipCount is not None and tex.m_MipCount > 1)
+                              or (tex.m_MipCount is None and tex.m_MipMap is True))
+            filter_name = ("point", "bilinear", "trilinear")[mode]
+            base_mip_preview = authored_chain or bool(tex.m_MipsStripped) or (mode == 2 and not single_mip)
+            if base_mip_preview and not self.cache.material_preview:
+                raise Hold(f"{label}: {filter_name} mip filtering is not preserved")
             image = self.cache.texture(texture)
             if image.get("stream"):
                 self.refs[image_id]["stream"] = image["stream"]
             if image["wrap"] not in {0, 1}:
                 raise Hold(f"Texture {image['name']!r} uses unsupported wrap settings")
             if base_mip_preview:
-                sampling_preview.append(f"{label}: Blender uses Linear on the base mip only; Unity trilinear sampling is not reconstructed")
+                preview_filter = "Closest" if mode == 0 else "Linear"
+                sampling_preview.append(f"{label}: Blender uses {preview_filter} on the base mip only; "
+                                        f"Unity {filter_name} sampling is not reconstructed")
                 image_id += "-base-mip-preview"
-                image = image | {"id": image_id, "filter": 1, "source_filter": mode}
+                image = image | {"id": image_id, "filter": min(mode, 1), "source_filter": mode}
             if usage == "packed":
                 image_id += "-packed"
                 image = image | {"id": image_id, "alpha_mode": "CHANNEL_PACKED"}
@@ -659,12 +671,12 @@ class Package:
             return {"image": image_id, "scale": textures[slot]["scale"], "offset": textures[slot]["offset"]}
 
         shader_cull_default = None
-        if name == URP_LIT:
+        if name in URP_CULL_SHADERS:
             if "_Cull" not in floats and "_Cull" not in ints:
-                shader_cull_default = urp_lit_shader_cull_default(shader.m_ParsedForm)
+                shader_cull_default = urp_shader_cull_default(shader.m_ParsedForm, allow_untagged=name == URP_UNLIT)
             else:
                 override = floats.get("_Cull", ints.get("_Cull"))
-                if override == ints.get("_Cull", override) and urp_lit_override_conflicts(shader.m_ParsedForm, override):
+                if override == ints.get("_Cull", override) and urp_override_conflicts(shader.m_ParsedForm, override):
                     raise Hold(f"Material {material.m_Name!r}: _Cull override conflicts with a serialized color pass")
         planned = plan_material(
             uid, material.m_Name, name, shader_id, textures=textures, floats=floats, ints=ints, colors=colors,
@@ -1253,8 +1265,12 @@ class Package:
         raw = reader.parse_as_dict()
         if not (raw.get("m_Legacy") or raw.get("m_AnimationType") == 1) or any(raw.get(key) for key in unsupported):
             raise Hold(f"Clip {clip.m_Name!r} uses unsupported legacy curves or events")
-        if clip.m_WrapMode not in {0, 1, 2, 8}:
-            raise Hold(f"Clip {clip.m_Name!r} has unsupported wrap mode {clip.m_WrapMode}")
+        wrap = clip.m_WrapMode
+        if wrap == 0 and component is not None and component.type.name == "Animation":
+            # A Default clip inherits the serialized legacy Animation state.
+            wrap = self.graph.get(component).m_WrapMode
+        if wrap not in {0, 1, 2, 8}:
+            raise Hold(f"Clip {clip.m_Name!r} has unsupported wrap mode {wrap}")
         children = defaultdict(list)
         for uid, spec in self.nodes.items():
             children[spec["parent"]].append((spec["name"], uid))
@@ -1295,14 +1311,14 @@ class Package:
                 self.edges.append({"from": clip_id, "link": f"{prop}:{curve['path']}", "to": node})
         if not bindings:
             raise Hold(f"Clip {clip.m_Name!r} has no supported Transform curves")
-        if clip.m_WrapMode == 2:
+        if wrap == 2:
             ranges = {(keys[0][0], keys[-1][0]) for keys in bindings.values()}
             start, end = next(iter(ranges))
             if len(ranges) != 1 or start != 0 or end <= start:
                 raise Hold(f"Looping clip {clip.m_Name!r} has different curve ranges")
         self.actions.append({
             "id": clip_id, "name": clip.m_Name, "owner": root_id,
-            "wrap": clip.m_WrapMode, "sample_rate": clip.m_SampleRate,
+            "wrap": wrap, "sample_rate": clip.m_SampleRate,
             "duration": max(keys[-1][0] for keys in bindings.values()),
             "curves": [
                 {"node": node, "path": prop, "channels": [

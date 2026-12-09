@@ -107,19 +107,35 @@ def trim_keys(keys, start, stop, *, dense=False):
         value, slope = channel_segment(keys[idx], keys[idx + 1], time)
         return [time, value, slope, slope, keys[idx][4], 0.]
 
-    start_value = at(start)
+    def dense_bound(time):
+        # Only snap when a single computed sample rounds to the serialized
+        # float32 bound. Never replace an exact sample or merge distinct
+        # authored samples merely because the clip is long.
+        index = bisect_right(keys, time, key=lambda key: key[0])
+        if index and keys[index - 1][0] == time:
+            return time
+        candidates = []
+        for sample, *_ in keys[max(0, index - 2):index + 2]:
+            try:
+                rounded, = struct.unpack("<f", struct.pack("<f", sample))
+            except OverflowError:
+                continue
+            if rounded == time:
+                candidates.append(sample)
+        return candidates[0] if len(candidates) == 1 else time
+
+    first = dense_bound(start) if dense else start
+    start_value = at(first)
+    start_value[0] = start
     keys_in_range = [start_value]
     if stop > start:
-        margin = 0.
-        if dense:
-            # Dense times are calculated from a sample grid and can differ from the
-            # serialized clip bounds by float32 rounding. Streamed times are authored keys.
-            margin = 1e-7 * max(1, stop - start)
-            first_after = bisect_right(keys, start, key=lambda key: key[0])
-            if first_after < len(keys) and keys[first_after][0] - start <= margin:
-                start_value[1:] = keys[first_after][1:]
-        keys_in_range.extend(list(key) for key in keys if start + margin < key[0] < stop - margin)
-        keys_in_range.append(at(stop))
+        last = dense_bound(stop) if dense else stop
+        # Keep every interior key. Reserialization-equivalent endpoint
+        # samples belong to the endpoint rather than an extra FCurve key.
+        keys_in_range.extend(list(key) for key in keys if first < key[0] < last)
+        stop_value = at(last)
+        stop_value[0] = stop
+        keys_in_range.append(stop_value)
     start_value[5] = 0.
     for key in keys_in_range:
         key[0] -= start

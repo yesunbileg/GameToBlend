@@ -20,6 +20,8 @@ def _summary(library, index):
     counts = [f"{key} {count}" for key, count in index["summary"].items()]
     if diagnostics := index.get("input_diagnostics"):
         counts.append(f"INPUT {len(diagnostics)}")
+    if recovery := index.get("recovery"):
+        counts.append(f"RECOVERY {recovery['status']}")
     return " · ".join(counts) + f"   |   {library}"
 
 
@@ -49,6 +51,13 @@ def result_rows(index):
     for diagnostic in index.get("input_diagnostics", []):
         details = f"{diagnostic['reason']} · {diagnostic['code']}"
         yield (diagnostic["source"], "INPUT", details), {"report": "asset_index.json"}
+    if recovery := index.get("recovery"):
+        details = f"{recovery['status']} · {recovery['reason']} · {recovery['code']}"
+        report = "HOLD/assetstudio-recovery.json"
+        if error := recovery.get("report_error"):
+            details = f"{details} · {error}"
+            report = "asset_index.json"
+        yield ("AssetStudioMod", "RECOVERY", details), {"report": report}
 
 
 class Window(ttk.Frame):

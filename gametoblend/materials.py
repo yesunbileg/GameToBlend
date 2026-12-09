@@ -24,6 +24,8 @@ PBR_VARIANTS = {
 }
 ALBEDO_ALPHA_KEYWORD = "_SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A"
 URP_LIT = "Universal Render Pipeline/Lit"
+URP_UNLIT = "Universal Render Pipeline/Unlit"
+URP_CULL_SHADERS = {URP_LIT, URP_UNLIT}
 _CULL_NOT_INSPECTED = object()
 WHITE = (1, 1, 1, 1)
 AO_SHADOW = "Custom/AO shadow"
@@ -98,9 +100,9 @@ def cutout_opacity(shader, properties, keywords, base, tint):
     return {"cutoff": cutoff, "tint_alpha": tint[3], "texture_alpha": texture_alpha}
 
 
-def urp_lit_culling(label, shader, floats, ints, shader_cull_default=_CULL_NOT_INSPECTED):
+def urp_culling(label, shader, floats, ints, shader_cull_default=_CULL_NOT_INSPECTED):
     """Resolve authored material state before verified serialized shader evidence."""
-    if shader != URP_LIT:
+    if shader not in URP_CULL_SHADERS:
         return None
     modes = [fields["_Cull"] for fields in (floats, ints) if "_Cull" in fields]
     if len(modes) == 2 and modes[0] != modes[1]:
@@ -166,10 +168,10 @@ def plan_material(
     combined = floats | ints
     nonmetallic_workflow = urp_lit_nonmetallic_workflow(shader, combined, keywords)
     reasons = []
-    cull = urp_lit_culling(label, shader, floats, ints, shader_cull_default)
+    cull = urp_culling(label, shader, floats, ints, shader_cull_default)
     directional_cull = cull in {"Front", "Back"}
     if directional_cull:
-        reasons.append(f"URP Lit _Cull {cull} requires review: only rendered surface visibility is mapped; "
+        reasons.append(f"URP {shader.rsplit('/', 1)[-1]} _Cull {cull} requires review: only rendered surface visibility is mapped; "
                        "shadow/depth passes and Solid/Workbench are unverified")
     if not supported:
         reasons.append(f"Unsupported shader {shader!r}")
@@ -208,7 +210,7 @@ def plan_material(
                 color_slot = resolve_property(label, "base color", BASE_COLOR, colors)
             if texture_slot not in active and color_slot not in colors:
                 raise Hold(f"Material {label!r} has no recognized base color or texture")
-        unlit = False
+        unlit = unlit and shader == URP_UNLIT
         mapped = {texture_slot}
         approximation = {"reasons": reasons, "base_texture_slot": texture_slot if texture_slot in active else None,
                          "color_property": color_slot if color_slot in colors else None}
@@ -225,7 +227,7 @@ def plan_material(
             approximation["ignored_obsolete_slots"] = sorted(obsolete)
         if wz_terrain and "_SecondTex" in active:
             reasons.append("WzTerrain _SecondTex layer blending and UV selection are unverified")
-        if not wz_terrain and ((not supported and not wz_core_war) or "_EMISSION" in keywords):
+        if not unlit and not wz_terrain and ((not supported and not wz_core_war) or "_EMISSION" in keywords):
             glow = resolve_property(label, "emission tint", ("_EmisColor",) if wz_core_war else EMISSION_COLOR, colors)
             if glow and any(colors[glow][:3]):
                 # URP Lit samples the already-resolved HDR _EmissionColor.

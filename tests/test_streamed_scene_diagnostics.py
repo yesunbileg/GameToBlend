@@ -11,15 +11,13 @@ SCENE_MARKER = "m_IsStreamedSceneAssetBundle"
 SCENE_CODE = "unsupported_unity_streamed_scene"
 
 
-def write_scene(path, *, marked=True, conflicting=False):
+def write_scene(path, *, marked=True):
     metadata = {
         "m_Name": "Synthetic scene metadata",
         SCENE_MARKER: marked,
         "m_Container": [("assets/scenes/original-regression.unity", asset_info(999))],
     }
     members = {"CAB-synthetic-scene": (serialize({1: ("AssetBundle", metadata)}), 4)}
-    if conflicting:
-        members["CAB-synthetic-other"] = (serialize({1: ("AssetBundle", {SCENE_MARKER: False})}), 4)
     path.write_bytes(bundle(members))
 
 
@@ -36,6 +34,7 @@ def test_marked_scene_does_not_form_a_phantom_asset(tmp_path, selected_only):
     [diagnostic] = result["input_diagnostics"]
     assert diagnostic["source"] == scene.name
     assert diagnostic["code"] == SCENE_CODE
+    assert diagnostic["scene_scope"] == "streamed_only"
     assert diagnostic["evidence"][0]["field"] == SCENE_MARKER
     assert diagnostic["evidence"][0]["value"] is True
     if selected_only:
@@ -45,10 +44,9 @@ def test_marked_scene_does_not_form_a_phantom_asset(tmp_path, selected_only):
         assert any(row["name"] == "Survey Beacon" and row["status"] == "SOURCE_PASS" for row in result["entries"])
 
 
-@pytest.mark.parametrize("marked,conflicting", [(False, False), (True, True)])
-def test_filename_and_conflicting_markers_do_not_hide_native_errors(tmp_path, marked, conflicting):
+def test_scene_filename_does_not_hide_native_errors(tmp_path):
     scene = tmp_path / "scene-bundle-name.bundle"
-    write_scene(scene, marked=marked, conflicting=conflicting)
+    write_scene(scene, marked=False)
     _, root, probe = analyze(scene)
     stage = tmp_path / "stage"
     stage.mkdir()

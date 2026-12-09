@@ -12,8 +12,9 @@ from tests.fixture import CAB, asset_info, bundle, filled, game_object, material
 @pytest.mark.parametrize("material_preview", [False, True])
 @pytest.mark.parametrize(
     ("filter_mode", "mip_count"),
-    [(0, 2), (1, 2), (2, 1), (2, 2), (7, 2)],
-    ids=["point", "bilinear", "trilinear-single-mip", "trilinear-two-mips", "unknown"],
+    [(0, 1), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2), (7, 2)],
+    ids=["point-single", "point-two", "bilinear-single", "bilinear-two",
+         "trilinear-single-mip", "trilinear-two-mips", "unknown"],
 )
 def test_native_material_texture_filter(tmp_path, filter_mode, mip_count, index_only, material_preview):
     shader = filled(version_tree("Shader"))
@@ -59,18 +60,20 @@ def test_native_material_texture_filter(tmp_path, filter_mode, mip_count, index_
         assert len(images) == 1
         with Image.open(images[0]) as image:
             assert image.size == (2, 2) and image.getpixel((0, 0)) == (255, 0, 0, 255)
-    if filter_mode == 7 or (filter_mode == 2 and mip_count == 2 and not material_preview):
+    if filter_mode == 7 or (mip_count == 2 and not material_preview):
         assert row["status"] == "HOLD" and "spec" not in row, row
         assert any("Texture2D PathID 100" in reason and f"m_FilterMode={filter_mode}" in reason
                    and "_MainTex" in reason for reason in row["reasons"]), row["reasons"]
-    elif filter_mode == 2 and mip_count == 2 and material_preview:
+    elif mip_count == 2 and material_preview:
         assert row["status"] == ("SOURCE_PASS" if index_only else "BUILD"), row.get("reasons")
         [approx] = row["material_approximations"]
-        assert any("base mip only" in reason and "Linear" in reason for reason in approx["reasons"])
+        expected_filter = "Closest" if filter_mode == 0 else "Linear"
+        assert any("base mip only" in reason and expected_filter in reason for reason in approx["reasons"])
         if not index_only:
             spec = json.loads((stage / row["spec"]).read_text())
             image, = spec["images"].values()
-            assert image["filter"] == 1
+            assert image["filter"] == (0 if filter_mode == 0 else 1)
+            assert image["source_filter"] == filter_mode
     elif index_only:
         assert row["status"] == "SOURCE_PASS", row.get("reasons")
     else:

@@ -1,4 +1,4 @@
-"""Read only the native serialized evidence needed for URP Lit culling."""
+"""Read only the native serialized evidence needed for URP culling."""
 
 # ShaderLab's SerializedPropertyType.Float, not a material saved-property slot.
 _FLOAT_PROPERTY = 2
@@ -35,7 +35,7 @@ def _culling_binding(culling):
     return binding
 
 
-def urp_lit_override_conflicts(parsed, value):
+def urp_override_conflicts(parsed, value):
     """Reject explicit overrides when identified color passes contradict them."""
     if cull_mode_name(value) is None:
         return False  # The material planner diagnoses invalid authored data.
@@ -51,7 +51,7 @@ def urp_lit_override_conflicts(parsed, value):
     return False
 
 
-def urp_lit_shader_cull_default(parsed):
+def urp_shader_cull_default(parsed, *, allow_untagged=False):
     """Return a numeric default only if serialized color passes bind _Cull.
 
     A property declaration alone does not show that a pass consumes it. A
@@ -69,9 +69,10 @@ def urp_lit_shader_cull_default(parsed):
     verified = False
     for shader_pass, modes, culling in _color_passes(parsed):
         # URP can also draw untagged passes as SRPDefaultUnlit. They
-        # cannot establish URP identity but must not contradict it.
+        # prove the pass binding for the recognized URP Unlit shader;
+        # Lit still requires a positively recognized color tag.
         if (len(modes) > 1 or getattr(shader_pass, "m_Type", None) != _NORMAL_PASS
                 or _culling_binding(culling) != "_Cull"):
             return None
-        verified |= bool(modes)
+        verified |= bool(modes) or allow_untagged
     return int(default) if verified else None
