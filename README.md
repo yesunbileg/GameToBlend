@@ -74,7 +74,7 @@ SQLite сан `learning/experience.db` дотор Unity хувилбар, asset-
   --permission-note "GameToBlend-ийн өөрийн жишээ" --recovery
 ```
 
-Энэ жишээ хоёр `.blend`, PNG, WAV болон дутуу texture-тэй нэг `HOLD` тайлан үүсгэнэ. WAV-ийн alias индексэд бүртгэгдэнэ. Жишээ bundle, texture, mesh, motion, audio нь `tests/fixture.py`-ээр үүсдэг.
+Энэ жишээ хоёр `.blend`, PNG, WAV болон дутуу texture-тэй нэг `HOLD` тайлан үүсгэнэ. WAV-ийн alias индексэд бүртгэгдэнэ. Жишээ bundle, texture, mesh, motion, audio нь `tests/fixture.py`-ээр үүсдэг. Bundle-ийг репод хадгалахгүй; дээрх эхний командаар дахин үүсгэнэ.
 
 Одоогийн шалгалтын суурь нь **Blender 5.3.0** (Linux x86-64) ба UnityPy 1.25.4. Хуучин Blender хувилбар дээр зарим хөрвүүлэлт ажиллаж болох ч 4.3 буюу 4.3.2-оос эхлээд бүгд дэмжинэ гэсэн баталгаа биш. Blender-ийг `PATH` дээр тавих эсвэл бүтэн замыг `GAMETOBLEND_BLENDER`-ээр заана. `./bin/gametoblend tools` нь суусан хэрэгсэл, Blender хувилбар болон worker-ийн тусгаарлалтыг шалгана.
 
@@ -85,6 +85,19 @@ Linux x86-64 дээр Python 3.11+, uv, Blender, bubblewrap хэрэгтэй. `.
 ### Тест
 
 Кодын бүтэц, worker-уудын заагийг [хөгжүүлэгчийн товч зураглал](docs/code-map.md)-аас харна уу.
+
+Код, тестийн байтыг өмнөх баталгаатай хувилбартай тулгахдаа:
+
+```bash
+.venv/bin/python -m gametoblend.checkpoint_audit record . ../checkpoint.json
+trusted_sha256="энд_өмнө_итгэмжилсэн_SHA256_утгаа_оруулна"
+.venv/bin/python -m gametoblend.checkpoint_audit verify . ../checkpoint.json --expected-tree-sha256 "$trusted_sha256"
+```
+
+`record` нь `gametoblend/` ба `tests/`-ийн файлын SHA-256 бүртгэл үүсгэнэ.
+`verify` нь алга болсон, өөрчлөгдсөн, нэмэгдсэн файлуудыг JSON-оор гаргаж,
+зөрүүтэй бол 1, бүртгэл буруу эсвэл унших боломжгүй бол 2 гэсэн код буцаана.
+Энэ команд Git түүх, файлын эрх, эсвэл тоглоомын asset-ыг шалгахгүй.
 
 ```bash
 .venv/bin/ruff check gametoblend tests scripts

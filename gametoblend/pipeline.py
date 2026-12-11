@@ -539,6 +539,48 @@ def _record_extraction(index, extraction, source, probe, progress):
     return entries, scene_only
 
 
+def validate_destinations(source, root, files, external, output, db, game_folder):
+    """Reject source destinations and existing hard-link aliases before writes."""
+    directories = [path for path in (source if source.is_dir() else None, external) if path]
+    for directory in directories:
+        if any(contained_path(directory, path) for path in (output, db, game_folder)):
+            raise ValueError("Choose an output and experience database outside the input and SourceFiles directories")
+    if not game_folder.is_relative_to(output):
+        raise ValueError("Library destination resolves outside the output")
+
+    input_files = {root / relative for paths in files.values() for relative in paths}
+    if source.is_file():
+        input_files.add(source)
+    if db in input_files:
+        raise ValueError("Choose an experience database that is not an input file")
+
+    try:
+        db_stat = db.stat()
+    except FileNotFoundError:
+        return
+    if db_stat.st_nlink < 2 or not db.is_file():
+        return
+
+    def aliases_database(path, *, follow_symlinks):
+        try:
+            info = path.stat(follow_symlinks=follow_symlinks)
+        except FileNotFoundError:
+            return False
+        return (info.st_dev, info.st_ino) == (db_stat.st_dev, db_stat.st_ino)
+
+    def fail_walk(exc):
+        raise exc
+
+    message = "Choose an experience database that is not linked to an input file"
+    if any(aliases_database(path, follow_symlinks=True) for path in input_files):
+        raise ValueError(message)
+    # Unrecognized files can still be user data. Scan only for a shared inode.
+    for directory in directories:
+        for parent, _, names in os.walk(directory, followlinks=False, onerror=fail_walk):
+            if any(aliases_database(Path(parent) / name, follow_symlinks=False) for name in names):
+                raise ValueError(message)
+
+
 def run(
     source, output, db, permission, *, name=None, only=None, recovery=False, timeout=900,
     progress=print, recipe=None, material_preview=False, source_files=None, category_overrides=None,
@@ -556,28 +598,10 @@ def run(
     db = Path(db).expanduser().resolve()
     if override_path is not None and (db == override_path or db.is_file() and db.samefile(override_path)):
         raise ValueError("Choose an experience database that is not the category override file")
-    if source.is_dir() and (contained_path(source, output) or contained_path(source, db)):
-        raise ValueError("Choose an output and experience database outside the input directory")
-    if source.is_file():
-        inputs = {source, *(root / relative for names in probe["files"].values() for relative in names)}
-        # A shared inode can hide a source file behind a different database name.
-        if db in inputs or (db.is_file() and any(path.samefile(db) for path in inputs)):
-            raise ValueError("Choose an experience database that is not an input file")
-    elif db.is_file() and db.stat().st_nlink > 1:
-        # The resolved database path is outside the input directory, but a hard
-        # link can still alias an input recognized by the directory scan.
-        if any((root / relative).samefile(db) for names in probe["files"].values() for relative in names):
-            raise ValueError("Choose an experience database that is not an input file")
-    if external and any(contained_path(external, target) for target in (output, db)):
-        raise ValueError("Choose an output and experience database outside the SourceFiles directory")
-    output.mkdir(parents=True, exist_ok=True)
     project_name = name or (source.name if source.is_dir() else source.stem)
-    game_folder = output / safe_name(project_name)
-    game_folder.mkdir(exist_ok=True)
-    if (not game_folder.resolve().is_relative_to(output)
-            or (source.is_dir() and contained_path(source, game_folder))
-            or (external and contained_path(external, game_folder))):
-        raise ValueError("Library destination resolves outside the output or inside the input")
+    game_folder = (output / safe_name(project_name)).resolve()
+    validate_destinations(source, root, probe["files"], external, output, db, game_folder)
+    game_folder.mkdir(parents=True, exist_ok=True)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     library_final = game_folder / run_id
     engine = probe["engine"]

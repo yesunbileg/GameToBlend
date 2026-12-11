@@ -99,8 +99,12 @@ def main(argv=None):
         if args.command == "analyze":
             print_json(analyze(args.source)[2])
         elif args.command == "index":
-            print_json(source_index(args.source, args.only, args.timeout, source_files=args.source_files,
-                                    material_preview=args.material_preview, **options))
+            report = source_index(args.source, args.only, args.timeout, source_files=args.source_files,
+                                  material_preview=args.material_preview, **options)
+            print_json(report)
+            summary = report.get("summary", {})
+            if report.get("errors") and not any(summary.get(key) for key in ("SOURCE_PASS", "INDEXED")):
+                return 2
         elif args.command == "run":
             path, index = run(
                 args.source, args.output, args.db, args.permission_note, name=args.name,
