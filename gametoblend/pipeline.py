@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import __version__
 from .analyzer import analyze
+from .category_overrides import load_category_overrides
 from .common import (
     CATEGORIES,
     Hold,
@@ -480,13 +481,17 @@ def _initialize_workspace(pending):
     return stage, library, catalogs(library)
 
 
-def _extract_inputs(stage, library, source, root, probe, external, only, material_preview, timeout, progress):
+def _extract_inputs(stage, library, source, root, probe, external, only, material_preview, timeout, progress,
+                    *, category_overrides=None):
     extras = (external,) if external else ()
     check_isolation(stage, source=root, extras=extras)
-    dump(stage / "input.json", {
+    request = {
         "files": probe["files"], "only": only, "selected_file": probe["selected_file"],
         "material_preview": material_preview, "source_files": str(external) if external else None,
-    })
+    }
+    if category_overrides:
+        request["category_overrides"] = category_overrides
+    dump(stage / "input.json", request)
     engine = probe["engine"]
     progress(f"{ADAPTERS[engine]} dependency mapping")
     log_name = {"unity": "unitypy.log", "unity-package": "unitypackage.log", "unity-mixed": "unity-mixed.log"}[engine]
@@ -536,16 +541,21 @@ def _record_extraction(index, extraction, source, probe, progress):
 
 def run(
     source, output, db, permission, *, name=None, only=None, recovery=False, timeout=900,
-    progress=print, recipe=None, material_preview=False, source_files=None,
+    progress=print, recipe=None, material_preview=False, source_files=None, category_overrides=None,
 ):
     if not permission or not permission.strip():
         raise ValueError("A permission note is required for the input files")
     if recipe and recipe not in METHODS:
         raise ValueError("Unknown Blender recipe")
+    override_path = Path(category_overrides).expanduser().resolve() if category_overrides is not None else None
+    overrides = load_category_overrides(override_path)
+    options = {"category_overrides": overrides} if overrides else {}
     source, root, probe = analyze(source)
     external = package_source_files(probe, source_files)
     output = Path(output).expanduser().resolve()
     db = Path(db).expanduser().resolve()
+    if override_path is not None and (db == override_path or db.is_file() and db.samefile(override_path)):
+        raise ValueError("Choose an experience database that is not the category override file")
     if source.is_dir() and (contained_path(source, output) or contained_path(source, db)):
         raise ValueError("Choose an output and experience database outside the input directory")
     if source.is_file():
@@ -609,7 +619,7 @@ def run(
         attempts = []
         if engine in ADAPTERS:
             extraction = _extract_inputs(
-                staging, library, source, root, probe, external, only, material_preview, timeout, progress,
+                staging, library, source, root, probe, external, only, material_preview, timeout, progress, **options,
             )
             entries, scene_only = _record_extraction(index, extraction, source, probe, progress)
             if blender_error:

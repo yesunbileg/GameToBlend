@@ -10,3 +10,14 @@ learning/*.db*
 
 # Game inputs belong outside version control.
 /source/
+
+# Local build and evidence artifacts.
+/dist/
+/build/
+/coverage.xml
+/.coverage*
+/*.blend
+/*.blend1
+/*.db
+/*.db-shm
+/*.db-wal

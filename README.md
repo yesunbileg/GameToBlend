@@ -26,6 +26,15 @@ GUI-г Linux desktop эсвэл VM-ийн график терминалаас а
 
 `--only Beacon` нь asset-ийн нэр болон Unity container path-аар шүүнэ. Mesh, clip эсвэл child GameObject таарвал түүнийг эзэмшдэг эх hierarchy хамт шалгагдана. Нэг хавтсанд compiled bundle болон `.unitypackage` байвал хоёр адаптер ажиллана. Нэг bundle файлыг сонгоход хажуугийн Unity файлуудын dependency-г уншина. `--recovery` нь AssetStudioMod-ын FBX, texture хувилбаруудыг `HOLD/AssetStudio`-д нэмнэ. Checkout-оос ажиллуулахад үндсэн гаралт `output/<game>/<run>/` дотор үүснэ. `--output`-оор өөр хавтас сонгож болно.
 
+3D asset-ийн ангиллыг эх хавтас, дараа нь нэрийн бүтэн үгээр тогтооно. Нотолгоо
+байхгүй эсвэл зөрвөл `Unsorted` болно. `index` болон `run` дээр
+`--category-overrides categories.json` өгч, 24 тэмдэгттэй эх asset ID бүрт
+ангиллыг шууд зааж болно. Индекс `category_basis`-аар шийдвэрийн үндэслэлийг
+хадгална. Texture, audio зэрэг тусдаа файл өөрийн эх төрлийн ангиллаа хадгална.
+
+[HOLD нотолгоог шалгаж, дараалал үүсгэх хэрэгслүүд](docs/workbench-review.md)
+нь хадгалсан asset статус болон эх файлыг өөрчлөхгүй.
+
 ## Бэлэн сан
 
 | Төлөв | Үр дүн |

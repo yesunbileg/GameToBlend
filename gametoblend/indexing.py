@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 from .analyzer import analyze
+from .category_overrides import load_category_overrides
 from .common import dump, read
 from .isolation import PROJECT, check_isolation, worker
 from .pipeline import ADAPTERS, package_source_files
@@ -58,14 +59,17 @@ def entry_diagnostics(entry):
             yield {"code": code, "tool": tool, "next_check": check, "evidence": evidence, "disposition": "preview"}
 
 
-def _extract_index(root, probe, external, only, timeout, material_preview):
+def _extract_index(root, probe, external, only, timeout, material_preview, *, category_overrides=None):
     extras = (external,) if external else ()
     with tempfile.TemporaryDirectory(prefix="gametoblend-index-") as directory:
         stage = Path(directory)
         check_isolation(stage, source=root, extras=extras)
-        dump(stage / "input.json", {"files": probe["files"], "selected_file": probe["selected_file"],
-                                   "only": only, "index_only": True, "material_preview": material_preview,
-                                   "source_files": str(external) if external else None})
+        request = {"files": probe["files"], "selected_file": probe["selected_file"],
+                   "only": only, "index_only": True, "material_preview": material_preview,
+                   "source_files": str(external) if external else None}
+        if category_overrides:
+            request["category_overrides"] = category_overrides
+        dump(stage / "input.json", request)
         log = stage / "index.log"
         status = worker([sys.executable, PROJECT / "gametoblend" / "extract_worker.py", stage],
                         stage, log, source=root, extras=extras, timeout=timeout)
@@ -91,14 +95,17 @@ def _annotate_entries(entries):
     return dict(routes)
 
 
-def source_index(source, only=None, timeout=120, *, source_files=None, material_preview=False):
+def source_index(source, only=None, timeout=120, *, source_files=None, material_preview=False,
+                 category_overrides=None):
     if timeout < 1:
         raise ValueError("--timeout must be at least one second")
     _, root, probe = analyze(source)
     external = package_source_files(probe, source_files)
     if probe["engine"] not in ADAPTERS:
         raise ValueError(f"Source indexing requires readable Unity files. Detected {probe['engine']}.")
-    result = _extract_index(root, probe, external, only, timeout, material_preview)
+    overrides = load_category_overrides(Path(category_overrides).expanduser() if category_overrides is not None else None)
+    options = {"category_overrides": overrides} if overrides else {}
+    result = _extract_index(root, probe, external, only, timeout, material_preview, **options)
     entries = result["entries"]
     routes = _annotate_entries(entries)
     return {"engine": probe["engine"], "source_files": probe["files"], "mode": "source_index",
