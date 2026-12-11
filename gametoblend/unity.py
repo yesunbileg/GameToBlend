@@ -746,8 +746,12 @@ class Package:
                 label = f"{obj.m_Name} Light PathID {comp.path_id}"
                 try:
                     light = self.require_owner(comp, game_object)
-                    if not all(map(math.isfinite, (light.m_Intensity, light.m_Range))):
-                        raise Hold("Source Light intensity or range is not finite")
+                    spot_angle = getattr(light, "m_SpotAngle", None)
+                    values_to_check = [light.m_Intensity, light.m_Range]
+                    if spot_angle is not None:
+                        values_to_check.append(spot_angle)
+                    if not all(map(math.isfinite, values_to_check)):
+                        raise Hold("Source Light intensity, range or spot angle is not finite")
                     self.link(game_object, "light_component", comp)
                     # Unity can serialize m_Enabled as a byte. Preserve it
                     # without guessing an on/off state from other values.
@@ -756,7 +760,7 @@ class Package:
                     self.lights.append({
                         "source": self.graph.reference(comp), "owner": self.graph.reference(game_object),
                         "transform": uid, "type": int(light.m_Type), "color": values(light.m_Color, "rgba"),
-                        "intensity": light.m_Intensity, "range": light.m_Range,
+                        "intensity": light.m_Intensity, "range": light.m_Range, "spot_angle": spot_angle,
                         "enabled_component_raw": enabled_raw, "enabled_component": enabled,
                         "active_self": node["active_self"], "active_in_hierarchy": node["active"],
                         "initial_serialized_gate": enabled if node["active"] else False,

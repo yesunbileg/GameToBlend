@@ -21,3 +21,6 @@ learning/*.db*
 /*.db
 /*.db-shm
 /*.db-wal
+
+# Generated synthetic demo input.
+/examples/Beacon/beacons.bundle
