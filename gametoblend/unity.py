@@ -22,7 +22,7 @@ from .animation import (
     packed_channels,
     shape_channels,
 )
-from .common import Hold, category, data_hash, dump, error_text, file_hash
+from .common import Hold, classify_asset, data_hash, dump, error_text, file_hash
 from .effects import EFFECT_RENDERERS, capture_effect
 from .materials import (
     TYPED_PREVIEW_PROPERTIES,
@@ -240,7 +240,8 @@ def streamed_scene_evidence(bundle):
 
 
 class UnityGraph:
-    def __init__(self, root, names):
+    def __init__(self, root, names, category_overrides=None):
+        self.category_overrides = category_overrides or {}
         self.env = UnityPy.Environment(path=str(root))
         self.root = root
         self.sources = {}
@@ -415,9 +416,12 @@ class UnityGraph:
         ref = self.reference(reader)
         container = sorted(self.containers.get(ref["id"], []))
         label = name or getattr(self.get(reader), "m_Name", None) or reader.type.name
+        category, basis = ((scope, "source_type") if scope else classify_asset(
+            label, container, override=self.category_overrides.get(ref["id"]),
+        ))
         return {
             "id": ref["id"], "name": label, "source": ref, "container": container,
-            "category": scope or category(" ".join([label, *container])),
+            "category": category, "category_basis": basis,
         }
 
 
@@ -1760,9 +1764,10 @@ def _native_asset_output(entry, spec, issues, stage, index_only):
     return result
 
 
-def extract(root, stage, detected, only=None, selected_file=None, *, index_only=False, material_preview=False):
+def extract(root, stage, detected, only=None, selected_file=None, *, index_only=False, material_preview=False,
+            category_overrides=None):
     names = detected["unity-native"] + detected.get("unity-resource", [])
-    graph = UnityGraph(root, names)
+    graph = UnityGraph(root, names, category_overrides=category_overrides) if category_overrides else UnityGraph(root, names)
     cache = UnityCache(graph, stage, index_only, material_preview)
     (stage / "files").mkdir()
     (stage / "specs").mkdir()

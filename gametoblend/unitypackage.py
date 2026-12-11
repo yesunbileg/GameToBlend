@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 import yaml
 from PIL import Image
 
-from .common import Hold, category, data_hash, dump, error_text, file_hash
+from .common import Hold, classify_asset, data_hash, dump, error_text, file_hash
 from .materials import material_approximations, plan_material
 
 MEMBER = re.compile(r"(?:\./)?([0-9a-fA-F]{32})/(pathname|asset|asset\.meta)")
@@ -489,7 +489,7 @@ def _texture_entries(converter, selected):
     return entries
 
 
-def _model_entries(converter, model_groups, missing_models, model_orders, digests, *, cache, raw, library_path):
+def _model_entries(converter, model_groups, missing_models, model_orders, digests, *, cache, raw, library_path, category_overrides):
     archive = converter.package
     relative = converter.relative
     staging = converter.stage
@@ -551,8 +551,9 @@ def _model_entries(converter, model_groups, missing_models, model_orders, digest
 
     for guid, path, local in models:
         ref = model_ref(guid, path)
-        entry = {"id": ref["id"], "name": path.stem, "source": ref, "category": category(str(path)),
-                 "container": [str(path)]}
+        category, basis = classify_asset(path.stem, str(path), override=category_overrides.get(ref["id"]))
+        entry = {"id": ref["id"], "name": path.stem, "source": ref, "category": category,
+                 "category_basis": basis, "container": [str(path)]}
         if guid in aliases:
             ref["sha256"] = digests[guid]
             entry["source_aliases"] = [aliases[guid]]
@@ -585,7 +586,8 @@ def _model_entries(converter, model_groups, missing_models, model_orders, digest
     return entries
 
 
-def prepare(root, staging, relative, *, external=None, only=None, index_only=False, preview=False):
+def prepare(root, staging, relative, *, external=None, only=None, index_only=False, preview=False,
+            category_overrides=None):
     archive = PackArchive(root / relative)
     cache = staging / data_hash(relative)[:20]
     cache.mkdir()
@@ -632,7 +634,7 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
         dump(library_path, library)
 
     entries.extend(_model_entries(converter, model_groups, missing_models, model_orders, digests, cache=cache,
-                                  raw=raw, library_path=library_path))
+                                  raw=raw, library_path=library_path, category_overrides=category_overrides or {}))
     if not (embedded or external_models):
         entries.append({"id": data_hash([relative,"models"])[:24], "name": "FBX models", "source": {"file": relative, "class": "FBX"},
                         "category": "Objects", "status": "HOLD", "reasons": ["Package contains no FBX. Select its SourceFiles folder."]})

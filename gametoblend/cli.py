@@ -46,6 +46,7 @@ def parser():
     index = cmd.add_parser("index", help="Index source dependencies and select diagnostic tools")
     index.add_argument("source", type=Path)
     _source_files(index)
+    index.add_argument("--category-overrides", type=Path, help="JSON mapping exact asset IDs to 3D categories")
     index.add_argument("--material-preview", action="store_true", help="Include approximate material evidence")
     _filter(index)
     _timeout(index, 120)
@@ -57,6 +58,7 @@ def parser():
     convert.add_argument("--name", help="Library name")
     _filter(convert)
     _source_files(convert)
+    convert.add_argument("--category-overrides", type=Path, help="JSON mapping exact asset IDs to 3D categories")
     convert.add_argument("--recovery", action="store_true", help="Also export AssetStudio FBX candidates into HOLD")
     convert.add_argument("--material-preview", action="store_true", help="Build editable previews for approximate materials")
     _timeout(convert, 900)
@@ -92,16 +94,18 @@ def main(argv=None):
     try:
         if getattr(args, "timeout", 1) < 1:
             raise ValueError("--timeout must be at least one second")
+        override_path = getattr(args, "category_overrides", None)
+        options = {"category_overrides": override_path} if override_path is not None else {}
         if args.command == "analyze":
             print_json(analyze(args.source)[2])
         elif args.command == "index":
             print_json(source_index(args.source, args.only, args.timeout, source_files=args.source_files,
-                                    material_preview=args.material_preview))
+                                    material_preview=args.material_preview, **options))
         elif args.command == "run":
             path, index = run(
                 args.source, args.output, args.db, args.permission_note, name=args.name,
                 only=args.only, recovery=args.recovery, timeout=args.timeout, material_preview=args.material_preview,
-                source_files=args.source_files, progress=lambda msg: print(msg, flush=True),
+                source_files=args.source_files, progress=lambda msg: print(msg, flush=True), **options,
             )
             print(path)
             return 0 if any(index["summary"].get(status, 0) for status in ("READY", "FILE", "PREVIEW")) else 2
