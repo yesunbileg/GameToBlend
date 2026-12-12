@@ -22,9 +22,16 @@ def extract_inputs(root, stage, request):
     overrides = request.get("category_overrides")
     category_options = {"category_overrides": overrides} if overrides else {}
     if files.get("unity-native"):
+        native_options = dict(category_options)
+        if request.get("asset_id"):
+            native_options["asset_id"] = request["asset_id"]
+        if request.get("scene_exclusions"):
+            native_options["scene_exclusions"] = request["scene_exclusions"]
+        if request.get("static_preview"):
+            native_options["static_preview"] = True
         try:
             native = extract(root, stage, files, only, selected_file,
-                             index_only=index_only, material_preview=preview, **category_options)
+                             index_only=index_only, material_preview=preview, **native_options)
         except Exception as exc:
             evidence["native_intake_unverified"] = True
             errors.append({"source": selected_file or "Unity native input",
@@ -40,6 +47,8 @@ def extract_inputs(root, stage, request):
 
     external = Path(source_files) if (source_files := request.get("source_files")) else None
     for relative in files.get("unity-package", []):
+        if request.get("asset_id"):
+            break
         try:
             assets, count = prepare(root, stage, relative, external=external, only=only,
                                     index_only=index_only, preview=preview, **category_options)

@@ -4,7 +4,9 @@ import math
 import struct
 import sys
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
+from time import perf_counter
 
 import bpy
 from mathutils import Matrix, Quaternion, Vector
@@ -12,6 +14,12 @@ from mathutils import Matrix, Quaternion, Vector
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gametoblend.animation import channel_sample
+from gametoblend.blender_layers import (
+    map_diffuse_clamp,
+    map_layer,
+    verify_diffuse_clamp,
+    verify_layer,
+)
 from gametoblend.blender_retime import TIMEBASE, note_native_timebase
 from gametoblend.common import (
     Hold,
@@ -85,10 +93,16 @@ def source_normals(mesh, values):
     return normals
 
 
-def normals_match(mesh, normals):
-    return (mesh.has_custom_normals and len(mesh.corner_normals) == len(mesh.loops)
-            and all(close_flat(corner.vector, normals[loop.vertex_index], tol=NORMAL_TOL)
-                    for loop, corner in zip(mesh.loops, mesh.corner_normals, strict=True)))
+def normal_mismatch(mesh, normals):
+    if not mesh.has_custom_normals or len(mesh.corner_normals) != len(mesh.loops):
+        return f"Source vertex normals changed on mesh {mesh.name!r}: missing custom corner normals"
+    for loop, corner in zip(mesh.loops, mesh.corner_normals, strict=True):
+        expected = normals[loop.vertex_index]
+        if not close_flat(corner.vector, expected, tol=NORMAL_TOL):
+            error = max(abs(a - b) for a, b in zip(corner.vector, expected, strict=True))
+            return (f"Source vertex normals changed on mesh {mesh.name!r} at corner {loop.index} "
+                    f"(vertex {loop.vertex_index}): component error {error:.8g}, tolerance {NORMAL_TOL}")
+    return None
 
 
 def has_loose_vertices(mesh):
@@ -97,7 +111,8 @@ def has_loose_vertices(mesh):
 
 def verify_source_normals(mesh, values):
     normals = source_normals(mesh, values)
-    check(normals_match(mesh, normals), "Source vertex normals changed")
+    if reason := normal_mismatch(mesh, normals):
+        raise Hold(reason)
     if has_loose_vertices(mesh):
         attr = mesh.attributes.get("UnityNormal")
         check(attr is not None and attr.domain == "POINT" and attr.data_type == "FLOAT_VECTOR"
@@ -111,16 +126,19 @@ def set_source_normals(mesh, values):
     mesh.normals_split_custom_set_from_vertices([axes(value) for value in values])
     # Blender 5.1.2 supports a native float corner attribute. Keep the
     # conventional encoding unless it demonstrably loses source precision.
-    if bpy.app.version >= (5, 1, 2) and not normals_match(mesh, normals):
+    if reason := normal_mismatch(mesh, normals):
+        if bpy.app.version < (5, 1, 2):
+            raise Hold(f"{reason}. Blender {bpy.app.version_string} uses legacy normal encoding. "
+                       "Retry in Blender 5.1.2 or newer for float corner normals.")
         legacy = mesh.attributes.get("custom_normal")
         if legacy is None or legacy.domain != "CORNER" or legacy.data_type != "INT16_2D":
-            raise Hold("Source vertex normals changed")
+            raise Hold(reason)
         mesh.attributes.remove(legacy)
         attr = mesh.attributes.new(name="custom_normal", type="FLOAT_VECTOR", domain="CORNER")
         attr.data.foreach_set("vector", [v for loop in mesh.loops for v in normals[loop.vertex_index]])
         mesh.update()
-        if not normals_match(mesh, normals):
-            raise Hold("Source vertex normals changed")
+        if reason := normal_mismatch(mesh, normals):
+            raise Hold(reason)
     # The displayed normal layer is per-corner. Retain a per-point copy only
     # when some source normals cannot be represented by a face corner.
     if has_loose_vertices(mesh):
@@ -258,6 +276,15 @@ def emission_parameters(spec):
     return (r / gain, g / gain, b / gain, a), strength * gain
 
 
+def texture_sampler(settings):
+    # Native single-mip trilinear sampling reduces to linear. Authored mip
+    # chains are rejected or explicitly planned as a base-level preview.
+    mode, wrap = settings["filter"], settings["wrap"]
+    check(mode in {0, 1, 2}, f"Unsupported source texture filter mode {mode!r}")
+    check(wrap in {0, 1}, f"Unsupported source texture wrap mode {wrap!r}")
+    return ("Closest" if mode == 0 else "Linear"), ("REPEAT" if wrap == 0 else "EXTEND")
+
+
 def map_texture(graph, label, binding, textures, metadata, uv_map, y):
     create = graph.nodes.new
     uv = create("ShaderNodeUVMap")
@@ -274,9 +301,7 @@ def map_texture(graph, label, binding, textures, metadata, uv_map, y):
     tex.location = (-390, y)
     tex.image = textures[binding["image"]]
     tex["unity_image_id"] = binding["image"]
-    settings = metadata[binding["image"]]
-    tex.interpolation = "Closest" if settings["filter"] == 0 else "Linear"
-    tex.extension = "REPEAT" if settings["wrap"] == 0 else "EXTEND"
+    tex.interpolation, tex.extension = texture_sampler(metadata[binding["image"]])
     graph.links.new(mapping.outputs[0], tex.inputs["Vector"])
     return tex
 
@@ -318,7 +343,16 @@ def map_opacity(material, shader, spec):
     mask.operation = "SUBTRACT"
     mask.inputs[0].default_value = 1
     graph.links.new(below.outputs[0], mask.inputs[1])
-    graph.links.new(mask.outputs[0], shader.inputs["Alpha"])
+    if shader.bl_idname != "ShaderNodeEmission":
+        graph.links.new(mask.outputs[0], shader.inputs["Alpha"])
+        return shader
+    # Emission has no Alpha socket. Discard a failed cutout before applying culling.
+    transparent = data_node(graph, "ShaderNodeBsdfTransparent", "Cutout Transparency", (340, -440))
+    mix = data_node(graph, "ShaderNodeMixShader", "Unlit Cutout", (550, -160))
+    graph.links.new(mask.outputs[0], mix.inputs[0])
+    graph.links.new(transparent.outputs[0], mix.inputs[1])
+    graph.links.new(shader.outputs[0], mix.inputs[2])
+    return mix
 
 
 def map_surface_inputs(graph, shader, spec, images, metadata, uv_map):
@@ -395,7 +429,6 @@ def assign_material(spec, images, source_images):
     shader = graph.nodes.new("ShaderNodeEmission" if spec["unlit"] else "ShaderNodeBsdfPrincipled")
     shader.name = "GameToBlend Shader"
     shader.location = (360, 0)
-    graph.links.new(shader.outputs[0], output.inputs["Surface"])
     color = shader.inputs["Color" if spec["unlit"] else "Base Color"]
     color.default_value = spec["tint"]
     if not spec["unlit"]:
@@ -407,6 +440,28 @@ def assign_material(spec, images, source_images):
     base = spec["base"]
     if base:
         tex = link_tinted_texture(graph, "Base", color, base, spec["tint"], images, source_images, uv_map, 0)
+    if spec.get("layer"):
+        map_layer(graph, color, spec["layer"], images, source_images, map_texture)
+    if spec.get("diffuse_clamp"):
+        map_diffuse_clamp(graph, color, spec["diffuse_clamp"], spec["tint"])
+        shader.location.x += 440
+        output.location.x += 440
+    if spec.get("vertex_color"):
+        vertex = graph.nodes.new("ShaderNodeVertexColor")
+        vertex.name = "Source Vertex Color"
+        vertex.location = (0, 320)
+        vertex.layer_name = spec["vertex_color"]
+        multiply = graph.nodes.new("ShaderNodeMixRGB")
+        multiply.name = "Source Vertex Color Multiply"
+        multiply.location = (180, 230)
+        multiply.blend_type = "MULTIPLY"
+        multiply.inputs[0].default_value = 1.
+        if base:
+            graph.links.new(graph.nodes["Source Tint"].outputs[0], multiply.inputs[1])
+        else:
+            multiply.inputs[1].default_value = spec["tint"]
+        graph.links.new(vertex.outputs["Color"], multiply.inputs[2])
+        graph.links.new(multiply.outputs[0], color)
     emission = spec.get("emission")
     if emission:
         emission_color, strength = emission_parameters(emission)
@@ -417,10 +472,11 @@ def assign_material(spec, images, source_images):
             link_tinted_texture(graph, "Emission", socket, emission["texture"], emission_color,
                                 images, source_images, uv_map, -410)
     map_surface_inputs(graph, shader, spec, images, source_images, uv_map)
-    if spec.get("opacity"):
-        map_opacity(material, shader, spec["opacity"])
+    surface = map_opacity(material, shader, spec["opacity"]) if spec.get("opacity") else shader
     if spec.get("cull") in {"Front", "Back"}:
-        map_directional_cull(material, shader, output, spec["cull"])
+        map_directional_cull(material, surface, output, spec["cull"])
+    else:
+        graph.links.new(surface.outputs[0], output.inputs["Surface"])
     for i, (slot, binding) in enumerate(sorted(spec.get("retained_textures", {}).items())):
         extra = map_texture(graph, f"Unmapped {slot}", binding, images, source_images, uv_map, -1800-i*300)
         extra.label = f"{slot} | retained source, not shader-mapped"
@@ -1353,7 +1409,8 @@ def static_viewport_visibility(obj):
     return not obj.get("unity_activation_switch")
 
 
-def build(spec, staging, destination, catalog, strategy):
+def build(spec, staging, destination, catalog, strategy, *, timings=None):
+    start = perf_counter()
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.context.preferences.filepaths.save_version = 0
     entry = spec["asset"]
@@ -1384,6 +1441,9 @@ def build(spec, staging, destination, catalog, strategy):
     if spec.get("preview_reasons"):
         lib.asset_data.tags.new("Source feature preview")
         lib["unity_preview_reasons"] = encode(spec["preview_reasons"])
+    if spec.get("static_preview"):
+        lib.asset_data.tags.new("Static draft")
+        lib["unity_static_preview"] = encode(spec["static_preview"])
     lib["unity_source"] = encode(entry["source"])
     lib["unity_source_graph"] = encode({"dependencies": spec["dependencies"], "edges": spec["edges"]})
     if spec.get("effects"):
@@ -1405,7 +1465,9 @@ def build(spec, staging, destination, catalog, strategy):
         image.filepath = "//" + safe_name(image.name) + Path(image.filepath).suffix
 
     preview = destination.with_suffix(".png")
+    before_preview = perf_counter()
     thumbnail(lib, meshes, preview)
+    thumbnail_time = perf_counter() - before_preview
     if not spec.get("fbx"):
         by_id = {r["id"]: r for n in spec["nodes"] for r in n["renderers"]}
         for obj in meshes:
@@ -1416,6 +1478,8 @@ def build(spec, staging, destination, catalog, strategy):
                 obj["unity_static_viewport_visibility"] = True
         bpy.context.view_layer.update()
     bpy.ops.wm.save_as_mainfile(filepath=str(destination), compress=True)
+    if timings is not None:
+        timings.update(build=perf_counter() - start - thumbnail_time, thumbnail=thumbnail_time)
     return preview
 
 
@@ -1437,25 +1501,74 @@ def check(condition, statement):
 
 
 def linked_from(target, output):
-    return len(target.links) == 1 and target.links[0].from_socket == output
+    if not target.enabled or not output.enabled or len(target.links) != 1:
+        return False
+    link = target.links[0]
+    return (link.is_valid and not getattr(link, "is_muted", False) and not link.from_node.mute and not link.to_node.mute
+            and link.to_socket == target and link.from_socket == output)
+
+
+def verified_node(nodes, name, kind):
+    node = nodes.get(name)
+    check(node is not None and node.bl_idname == kind, f"Missing or incorrect {name} node")
+    check(not node.mute, f"{name} is muted")
+    return node
+
+
+def constant(socket, value):
+    return (not socket.is_linked and socket.enabled
+            and math.isclose(socket.default_value, value, rel_tol=1e-6, abs_tol=TOL))
+
+
+def verified_math(nodes, name, operation):
+    node = verified_node(nodes, name, "ShaderNodeMath")
+    check(node.operation == operation and not node.use_clamp, f"{name} operation changed")
+    return node
+
+
+def socket_default(socket):
+    value = getattr(socket, "default_value", None)
+    return tuple(value) if hasattr(value, "__iter__") else value
+
+
+@cache
+def shader_defaults(kind):
+    # Blender's socket set and defaults vary by version. Snapshot plain values,
+    # never RNA references that become invalid when opening the next file.
+    scratch = bpy.data.materials.new("GameToBlend validation defaults")
+    try:
+        scratch.use_nodes = True
+        shader = scratch.node_tree.nodes.new(kind)
+        return {socket.identifier: socket_default(socket) for socket in shader.inputs}
+    finally:
+        bpy.data.materials.remove(scratch)
+
+
+def verify_unused_inputs(node, mapped):
+    defaults = shader_defaults(node.bl_idname)
+    for socket in node.inputs:
+        if socket.identifier not in mapped:
+            check(not socket.is_linked and socket_default(socket) == defaults[socket.identifier],
+                  f"Unverified {node.name} input {socket.name!r} changed")
 
 
 def verify_texture(nodes, label, binding, images, uv_map):
-    tex = nodes[f"Source {label} Texture"]
-    mapping = nodes["Source UV Transform" if label == "Base" else f"Source {label} UV Transform"]
+    tex = verified_node(nodes, f"Source {label} Texture", "ShaderNodeTexImage")
+    name = "Source UV Transform" if label == "Base" else f"Source {label} UV Transform"
+    mapping = verified_node(nodes, name, "ShaderNodeMapping")
     image = tex.image
     original = images[binding["image"]]
-    check(tex["unity_image_id"] == binding["image"] and image and image.packed_file,
+    check(tex.get("unity_image_id") == binding["image"] and image and image.source == "FILE"
+          and image.library is None and len(image.packed_files) == 1 and image.packed_file,
           f"Missing source {label.lower()} texture in packed material")
     check(hashlib.sha256(image.packed_file.data).hexdigest() == original["sha256"]
           and list(image.size) == original["size"], f"Packed {label.lower()} texture differs from source")
     colorspace = {0: "Non-Color", 1: "sRGB"}.get(original["color_space"])
-    check((colorspace is None or image.colorspace_settings.name == colorspace)
+    check(image.colorspace_settings.name == colorspace
           and image.alpha_mode == original.get("alpha_mode", "STRAIGHT")
-          and tex.extension == ("REPEAT" if original["wrap"] == 0 else "EXTEND")
-          and tex.interpolation == ("Closest" if original["filter"] == 0 else "Linear"),
-          "Source texture color space, wrap or filtering changed")
-    check(mapping.bl_idname == "ShaderNodeMapping" and mapping.vector_type == "POINT"
+          and tex.projection == "FLAT" and (tex.interpolation, tex.extension) == texture_sampler(original),
+          f"Source {label.lower()} texture color space, alpha, projection, wrap or filtering changed")
+    check(mapping.vector_type == "POINT"
           and not any(mapping.inputs[name].is_linked for name in ("Scale", "Location", "Rotation"))
           and close_flat(mapping.inputs["Scale"].default_value, (*binding["scale"], 1))
           and close_flat(mapping.inputs["Location"].default_value, (*binding["offset"], 0))
@@ -1463,7 +1576,7 @@ def verify_texture(nodes, label, binding, images, uv_map):
           f"Source {label.lower()} UV transform changed")
     vector = mapping.inputs["Vector"]
     uv = vector.links[0].from_node if len(vector.links) == 1 else None
-    check(uv is not None and uv.bl_idname == "ShaderNodeUVMap" and uv.uv_map == uv_map
+    check(uv is not None and uv.bl_idname == "ShaderNodeUVMap" and not uv.from_instancer and uv.uv_map == uv_map
           and linked_from(vector, uv.outputs["UV"])
           and linked_from(tex.inputs["Vector"], mapping.outputs["Vector"]),
           f"Source {label.lower()} UV input changed")
@@ -1472,12 +1585,9 @@ def verify_texture(nodes, label, binding, images, uv_map):
 
 def verify_tinted_texture(nodes, label, color, binding, tint_value, images, uv_map, *, rgb_only=False):
     tex = verify_texture(nodes, label, binding, images, uv_map)
-    tint = nodes["Source Tint" if label == "Base" else f"Source {label} Tint"]
-    # Blender preserves the links and defaults when a node is muted, but bypasses its tint.
-    check(not tint.mute, f"Source {label.lower()} tint is muted")
-    check(tint.bl_idname == "ShaderNodeMixRGB"
-          and linked_from(color, tint.outputs[0]) and linked_from(tint.inputs[1], tex.outputs["Color"])
-          and tint.blend_type == "MULTIPLY" and not tint.use_clamp
+    tint = verified_node(nodes, "Source Tint" if label == "Base" else f"Source {label} Tint", "ShaderNodeMixRGB")
+    check(linked_from(color, tint.outputs[0]) and linked_from(tint.inputs[1], tex.outputs["Color"])
+          and tint.blend_type == "MULTIPLY" and not tint.use_clamp and not tint.use_alpha
           and not tint.inputs[0].is_linked and tint.inputs[0].default_value == 1
           and not tint.inputs[2].is_linked and close_flat(tint.inputs[2].default_value, tint_value),
           f"Source {label.lower()} RGB texture or tint is disconnected")
@@ -1488,22 +1598,29 @@ def verify_tinted_texture(nodes, label, color, binding, tint_value, images, uv_m
 
 def verify_opacity(material, shader, spec):
     nodes = material.node_tree.nodes
-    mask = nodes["Unity Alpha Cutout"]
-    below = nodes["Below Source Alpha Cutoff"]
-    check(material.surface_render_method == "DITHERED" and mask.operation == "SUBTRACT"
-          and mask.inputs[0].default_value == 1 and mask.inputs[1].links[0].from_socket == below.outputs[0]
-          and shader.inputs["Alpha"].links[0].from_socket == mask.outputs[0],
-          "Source alpha cutout output is disconnected")
-    check(below.operation == "LESS_THAN" and close_flat([below.inputs[1].default_value], [spec["cutoff"]]),
-          "Source opacity cutoff changed")
-    if spec["texture_alpha"]:
-        combine = nodes["Source Texture Alpha Times Tint"]
-        check(combine.operation == "MULTIPLY" and close_flat([combine.inputs[1].default_value], [spec["tint_alpha"]])
-              and combine.inputs[0].links[0].from_socket == nodes["Source Base Texture"].outputs["Alpha"]
-              and below.inputs[0].links[0].from_socket == combine.outputs[0], "Source texture or tint alpha changed")
+    mask = verified_math(nodes, "Unity Alpha Cutout", "SUBTRACT")
+    below = verified_math(nodes, "Below Source Alpha Cutoff", "LESS_THAN")
+    if shader.bl_idname == "ShaderNodeEmission":
+        mix = verified_node(nodes, "Unlit Cutout", "ShaderNodeMixShader")
+        transparent = verified_node(nodes, "Cutout Transparency", "ShaderNodeBsdfTransparent")
+        verify_unused_inputs(transparent, set())
+        check(linked_from(mix.inputs[1], transparent.outputs[0]) and linked_from(mix.inputs[2], shader.outputs[0]),
+              "Unlit cutout transparency changed")
+        alpha = mix.inputs[0]
     else:
-        check(not below.inputs[0].is_linked and close_flat([below.inputs[0].default_value], [spec["tint_alpha"]]),
-              "Source tint-only alpha changed")
+        alpha = shader.inputs["Alpha"]
+    check(material.surface_render_method == "DITHERED" and constant(mask.inputs[0], 1)
+          and linked_from(mask.inputs[1], below.outputs[0])
+          and linked_from(alpha, mask.outputs[0]),
+          "Source alpha cutout output is disconnected")
+    check(constant(below.inputs[1], spec["cutoff"]), "Source opacity cutoff changed")
+    if spec["texture_alpha"]:
+        combine = verified_math(nodes, "Source Texture Alpha Times Tint", "MULTIPLY")
+        check(constant(combine.inputs[1], spec["tint_alpha"])
+              and linked_from(combine.inputs[0], nodes["Source Base Texture"].outputs["Alpha"])
+              and linked_from(below.inputs[0], combine.outputs[0]), "Source texture or tint alpha changed")
+    else:
+        check(constant(below.inputs[0], spec["tint_alpha"]), "Source tint-only alpha changed")
 
 
 def verify_surface_inputs(nodes, shader, spec, images, uv_map):
@@ -1513,57 +1630,68 @@ def verify_surface_inputs(nodes, shader, spec, images, uv_map):
         texture = verify_texture(nodes, "Normal", binding, images, uv_map)
         source = texture.outputs["Color"]
         if binding["flip_green"]:
-            separate = nodes["Source Normal Channels"]
-            invert = nodes["Flip Source Green"]
-            combine = nodes["Recombine Source Normal"]
-            check(separate.inputs["Color"].links[0].from_socket == source
-                  and invert.operation == "SUBTRACT" and invert.inputs[0].default_value == 1
-                  and invert.inputs[1].links[0].from_socket == separate.outputs["Green"]
-                  and combine.inputs["Green"].links[0].from_socket == invert.outputs[0]
-                  and all(combine.inputs[name].links[0].from_socket == separate.outputs[name] for name in ("Red", "Blue")),
+            separate = verified_node(nodes, "Source Normal Channels", "ShaderNodeSeparateColor")
+            invert = verified_math(nodes, "Flip Source Green", "SUBTRACT")
+            combine = verified_node(nodes, "Recombine Source Normal", "ShaderNodeCombineColor")
+            check(separate.mode == combine.mode == "RGB" and linked_from(separate.inputs["Color"], source)
+                  and constant(invert.inputs[0], 1)
+                  and linked_from(invert.inputs[1], separate.outputs["Green"])
+                  and linked_from(combine.inputs["Green"], invert.outputs[0])
+                  and all(linked_from(combine.inputs[name], separate.outputs[name]) for name in ("Red", "Blue")),
                   "Normal map green-channel conversion changed")
             source = combine.outputs["Color"]
-        node = nodes["Unity Normal Map"]
+        node = verified_node(nodes, "Unity Normal Map", "ShaderNodeNormalMap")
         check(node.space == "TANGENT" and node.uv_map == uv_map
-              and math.isclose(node.inputs["Strength"].default_value, normal["strength"], rel_tol=1e-6, abs_tol=TOL)
-              and node.inputs["Color"].links[0].from_socket == source
-              and shader.inputs["Normal"].links[0].from_socket == node.outputs["Normal"],
+              and constant(node.inputs["Strength"], normal["strength"])
+              and linked_from(node.inputs["Color"], source)
+              and linked_from(shader.inputs["Normal"], node.outputs["Normal"]),
               "Tangent-space normal mapping changed")
     metallic = spec.get("metallic_map")
     if metallic:
         texture = verify_texture(nodes, "Metallic", metallic, images, uv_map)
-        channels = nodes["Unity Metallic Channels"]
-        check(channels.inputs["Color"].links[0].from_socket == texture.outputs["Color"]
-              and shader.inputs["Metallic"].links[0].from_socket == channels.outputs["Red"],
+        channels = verified_node(nodes, "Unity Metallic Channels", "ShaderNodeSeparateColor")
+        check(channels.mode == "RGB" and linked_from(channels.inputs["Color"], texture.outputs["Color"])
+              and linked_from(shader.inputs["Metallic"], channels.outputs["Red"]),
               "Metallic must read the red channel")
     smoothness = spec.get("smoothness_map")
     if smoothness:
         label = "Base" if smoothness["source"] == "base" else "Metallic"
         alpha = nodes[f"Source {label} Texture"].outputs["Alpha"]
-        transform = nodes["Unity Smoothness to Roughness"]
-        check(transform.operation == "MULTIPLY_ADD"
-              and close_flat((transform.inputs[1].default_value, transform.inputs[2].default_value),
-                             (-smoothness["scale"], 1))
-              and transform.inputs[0].links[0].from_socket == alpha
-              and shader.inputs["Roughness"].links[0].from_socket == transform.outputs[0],
+        transform = verified_math(nodes, "Unity Smoothness to Roughness", "MULTIPLY_ADD")
+        check(constant(transform.inputs[1], -smoothness["scale"]) and constant(transform.inputs[2], 1)
+              and linked_from(transform.inputs[0], alpha)
+              and linked_from(shader.inputs["Roughness"], transform.outputs[0]),
               "Roughness must use 1 minus the scaled source alpha")
 
 
 def material_checks(materials):
     labels = {"emission": "emission_mapping", "normal": "normal_mapping",
+              "diffuse_clamp": "diffuse_clamp_mapping",
+              "layer": "surface_layer_mapping", "vertex_color": "vertex_color_mapping",
               "metallic_map": "metallic_red_channel", "smoothness_map": "smoothness_alpha_channel",
               "opacity": "opacity_mapping", "retained_textures": "unmapped_source_textures"}
     return [check for key, check in labels.items() if any(mat.get(key) for mat in materials.values())]
 
 
 def verify_material(material, spec, images):
-    check(material["unity_shader"] == spec["shader"] and material["unity_shader_id"] == spec["shader_id"]
-          and material["unity_parameters"] == encode(spec["original"]), "Source shader metadata changed")
+    check(material.get("unity_id") == spec["id"] and material.get("unity_shader") == spec["shader"]
+          and material.get("unity_shader_id") == spec["shader_id"]
+          and material.get("unity_parameters") == encode(spec["original"]), "Source shader metadata changed")
     if spec.get("approximation"):
         check(material.get("material_approximation") == encode(spec["approximation"]), "Preview material metadata changed")
-    nodes = material.node_tree.nodes
-    shader = nodes["GameToBlend Shader"]
-    surface = next(node for node in nodes if node.type == "OUTPUT_MATERIAL").inputs["Surface"]
+    tree = material.node_tree
+    check(material.use_nodes and tree and not material.animation_data and not tree.animation_data,
+          "Source material nodes are disabled or animated")
+    nodes = tree.nodes
+    kind = "ShaderNodeEmission" if spec["unlit"] else "ShaderNodeBsdfPrincipled"
+    shader = verified_node(nodes, "GameToBlend Shader", kind)
+    output = tree.get_output_node("ALL")
+    check(output and output.bl_idname == "ShaderNodeOutputMaterial" and output.is_active_output
+          and not output.mute and output.target == "ALL"
+          and all(tree.get_output_node(target) == output for target in ("CYCLES", "EEVEE")),
+          "Active Material Output differs for Cycles or Eevee")
+    verify_unused_inputs(output, {"Surface"})
+    surface = output.inputs["Surface"]
     if material.get("unity_cast_shadows_mode") == 0:
         path = nodes.get("Source Shadow Ray")
         transparent = nodes.get("Source Shadow Off Transparency")
@@ -1579,6 +1707,8 @@ def verify_material(material, spec, images):
               and linked_from(surface, mix.outputs[0]),
               "Renderer Shadow Off switch changed or disconnected")
         surface = mix.inputs[1]
+    visible_shader = (verified_node(nodes, "Unlit Cutout", "ShaderNodeMixShader")
+                      if spec["unlit"] and spec.get("opacity") else shader)
     cull = spec.get("cull")
     if cull in {"Front", "Back"}:
         geometry = nodes.get("Source Cull Facing")
@@ -1592,38 +1722,58 @@ def verify_material(material, spec, images):
               and close_flat(transparent.inputs["Color"].default_value, (1, 1, 1, 1))
               and mix is not None and mix.bl_idname == "ShaderNodeMixShader" and not mix.mute
               and linked_from(mix.inputs[0], geometry.outputs["Backfacing"])
-              and linked_from(mix.inputs[visible], shader.outputs[0])
+              and linked_from(mix.inputs[visible], visible_shader.outputs[0])
               and linked_from(mix.inputs[discarded], transparent.outputs[0])
               and linked_from(surface, mix.outputs[0]),
               "Source directional face culling is disconnected or changed")
     else:
-        check(linked_from(surface, shader.outputs[0]), "Material shader is not connected")
+        check(linked_from(surface, visible_shader.outputs[0]), "Material shader is not connected")
         if cull == "Off":
             check(not material.use_backface_culling, "Source two-sided rendering changed")
-    if not spec["unlit"]:
-        check(close_flat([shader.inputs[name].default_value for name in ("Metallic", "Roughness")],
-                         [spec["metallic"], spec["roughness"]]), "Material parameters changed")
     color = shader.inputs["Color" if spec["unlit"] else "Base Color"]
+    mapped = {color.identifier}
+    if not spec["unlit"]:
+        for name, key, texture in (("Metallic", "metallic", "metallic_map"), ("Roughness", "roughness", "smoothness_map")):
+            socket = shader.inputs[name]
+            check((spec.get(texture) or not socket.is_linked)
+                  and math.isclose(socket.default_value, spec[key], rel_tol=1e-6, abs_tol=TOL),
+                  f"Source {name} parameter changed")
+            mapped.add(name)
+        if spec.get("normal"):
+            mapped.add("Normal")
     uv_map = spec.get("uv_map", "UV0")
     approximation = spec.get("approximation") or {}
+    if spec.get("diffuse_clamp"):
+        color = verify_diffuse_clamp(nodes, color, spec["diffuse_clamp"], linked_from, close_flat)
+    if spec.get("vertex_color"):
+        vertex = verified_node(nodes, "Source Vertex Color", "ShaderNodeVertexColor")
+        mix = verified_node(nodes, "Source Vertex Color Multiply", "ShaderNodeMixRGB")
+        check(vertex.layer_name == spec["vertex_color"]
+              and mix.blend_type == "MULTIPLY" and not mix.use_alpha and not mix.use_clamp
+              and constant(mix.inputs[0], 1.) and linked_from(mix.inputs[2], vertex.outputs["Color"])
+              and linked_from(color, mix.outputs[0]), "Source vertex-color multiplication changed")
+        color = mix.inputs[1]
     if spec["base"]:
         rgb_only = approximation.get("base_texture_alpha") == "not_sampled"
+        if spec.get("layer"):
+            color = verify_layer(nodes, color, spec["layer"], images, verify_texture, linked_from)
         verify_tinted_texture(nodes, "Base", color, spec["base"], spec["tint"], images, uv_map,
                               rgb_only=rgb_only)
-        if spec["shader"] in SHADERS or rgb_only:
+        if spec["shader"] in SHADERS or rgb_only or spec.get("opacity"):
             check(nodes["Source Base Texture"].image.alpha_mode == "CHANNEL_PACKED",
                   "Source base texture must sample RGB independently of alpha")
-        if rgb_only:
+        if rgb_only and not spec["unlit"]:
             check(not shader.inputs["Alpha"].is_linked and shader.inputs["Alpha"].default_value == 1,
                   "RGB-only preview must remain opaque")
     else:
-        check(not color.is_linked and close_flat(color.default_value, spec["tint"]), "Material color changed")
+        tint = spec["tint"][:3] if spec.get("diffuse_clamp") else spec["tint"]
+        check(not color.is_linked and close_flat(color.default_value, tint), "Material color changed")
     emission = spec.get("emission")
     if emission:
         tint, strength = emission_parameters(emission)
         socket = shader.inputs["Emission Color"]
-        check(math.isclose(shader.inputs["Emission Strength"].default_value, strength, rel_tol=1e-6, abs_tol=TOL),
-              "Source emission strength changed")
+        mapped.update(("Emission Color", "Emission Strength"))
+        check(constant(shader.inputs["Emission Strength"], strength), "Source emission strength changed")
         if emission["texture"]:
             rgb_only = approximation.get("emission", {}).get("preview_texture_alpha") == "not_sampled"
             verify_tinted_texture(nodes, "Emission", socket, emission["texture"], tint, images, uv_map,
@@ -1632,12 +1782,58 @@ def verify_material(material, spec, images):
             check(not socket.is_linked and close_flat(socket.default_value, tint), "Source emission color changed")
     verify_surface_inputs(nodes, shader, spec, images, uv_map)
     if spec.get("opacity"):
+        mapped.add("Alpha")
         verify_opacity(material, shader, spec["opacity"])
     for slot, binding in spec.get("retained_textures", {}).items():
         extra = verify_texture(nodes, f"Unmapped {slot}", binding, images, uv_map)
         check(not any(output.is_linked for output in extra.outputs),
               f"Unmapped source texture {slot!r} must not imply a verified shader connection")
+    verify_unused_inputs(shader, mapped)
 
+
+def verify_material_bindings(spec, assignments):
+    """Inspect every effective object slot, even when several slots share one material."""
+    seen = set()
+    image_ids = set()
+    check(bpy.context.view_layer.material_override is None, "View layer overrides the source materials")
+    for obj, expected, shadow_off in assignments:
+        check(len(obj.material_slots) == len(expected), f"Source material slot count changed on {obj.name!r}")
+        for index, (slot, uid) in enumerate(zip(obj.material_slots, expected, strict=True)):
+            material = slot.material
+            label = f"Renderer {obj.name!r} slot {index} material {uid}"
+            check(slot.link == ("OBJECT" if spec.get("fbx") else "DATA")
+                  and material and material.get("unity_id") == uid and uid in spec["materials"],
+                  f"{label}: material assignment changed")
+            check(material.get("unity_cast_shadows_mode") == (0 if shadow_off else None),
+                  f"{label}: renderer cast shadow mode changed")
+            source = spec["materials"][uid]
+            if material not in seen:
+                try:
+                    verify_material(material, source, spec["images"])
+                except Hold as exc:
+                    raise Hold(f"{label}: {exc}") from exc
+                seen.add(material)
+                image_ids.update(node.get("unity_image_id") for node in material.node_tree.nodes
+                                 if node.bl_idname == "ShaderNodeTexImage")
+            if (source["base"] or source.get("normal") or source.get("metallic_map")
+                    or source.get("emission") and source["emission"]["texture"]):
+                uv_map = source.get("uv_map", "UV0")
+                layers = obj.data.uv_layers
+                if uv_map:
+                    check(uv_map in layers, f"{label}: missing source UV layer {uv_map!r}")
+                else:
+                    check(layers and layers[0].active_render,
+                          f"{label}: FBX first UV layer is unavailable for rendering")
+            if source.get("vertex_color"):
+                layer = obj.data.color_attributes.get(source["vertex_color"])
+                check(layer is not None and layer.domain == "POINT" and layer.data_type == "FLOAT_COLOR",
+                      f"{label}: missing source vertex colors")
+            if source.get("layer"):
+                uv_map = source["layer"]["uv_map"]
+                check(uv_map in obj.data.uv_layers, f"{label}: missing source layer UV {uv_map!r}")
+    check({material["unity_id"] for material in seen} == set(spec["materials"]),
+          "Source renderer material set changed")
+    check(image_ids == set(spec["images"]), "Source material texture bindings changed")
 
 
 def verify_skin(obj, source, nodes, depsgraph):
@@ -1780,7 +1976,7 @@ def action_evidence(clip, dependencies):
     return f"{source['file']} PathID {source['path_id']} clip {clip['name']!r}"
 
 
-def verify_actions(expected, nodes, renders, skins, morph_meshes, dependencies):
+def verify_actions(expected, nodes, renders, skins, morph_meshes, dependencies, *, appended=False):
     rest_active = {uid: bool(node["unity_active_self"]) for uid, node in nodes.items()}
     matched = set()
     for clip in expected:
@@ -1795,7 +1991,7 @@ def verify_actions(expected, nodes, renders, skins, morph_meshes, dependencies):
             check(len(stashed) == 1, f"{label}: Action is not stashed on {owner.name}")
             track, strip = stashed[0]
             action = strip.action
-            check(action.use_fake_user and action["unity_wrap_mode"] == clip["wrap"] and strip.mute and not track.mute,
+            check((appended or action.use_fake_user) and action["unity_wrap_mode"] == clip["wrap"] and strip.mute and not track.mute,
                   f"{label}: Action settings changed on {owner.name}")
             check(strip.repeat == 1. and strip.use_animated_time == looping
                   and strip.use_animated_time_cyclic == looping and strip.action_frame_start == action_start,
@@ -1942,21 +2138,31 @@ def verify_line(obj, source):
           "LineRenderer initial visibility or static lifetime differs from source")
 
 
-def validate(spec, destination, catalog):
-    bpy.ops.wm.open_mainfile(filepath=str(destination), use_scripts=False)
+def validate(spec, destination, catalog, *, appended=None):
     entry = spec["asset"]
-    lib = next(collection for collection in bpy.data.collections if collection.get("unity_id") == entry["id"])
+    if appended is None:
+        bpy.ops.wm.open_mainfile(filepath=str(destination), use_scripts=False)
+        lib, = (col for col in bpy.data.collections if col.get("unity_id") == entry["id"])
+    else:
+        lib = appended
+    check(lib.get("unity_id") == entry["id"] and lib.library is None, "Collection identity changed")
     check(lib.asset_data and lib.asset_data.catalog_id == catalog and min(lib.preview.image_size) >= 64,
           "Asset Browser catalog or preview missing")
     check(lib["unity_source"] == encode(entry["source"]) and lib["unity_source_graph"] ==
           encode({"dependencies": spec["dependencies"], "edges": spec["edges"]}), "Source graph changed")
     if spec.get("preview_reasons"):
         check(lib.get("unity_preview_reasons") == encode(spec["preview_reasons"]), "Preview reasons changed")
+    if spec.get("static_preview"):
+        check(lib.get("unity_static_preview") == encode(spec["static_preview"]) and not spec["actions"]
+              and spec["static_preview"]["source_id"] == entry["source"]["id"]
+              and entry["id"] != entry["source"]["id"] and spec["static_preview"]["omissions"],
+              "Static preview source or omissions changed")
     if spec.get("effects"):
         check(lib.get("unity_effects") == encode(spec["effects"]), "Source effect properties changed")
     if spec.get("lod_groups"):
         check(lib.get("unity_lod_groups") == encode(spec["lod_groups"]), "Source LOD metadata changed")
-    verify_preview_center(lib.objects)
+    if appended is None:
+        verify_preview_center(lib.objects)
     if spec.get("actions") and not spec.get("fbx"):
         scene = bpy.context.scene
         rate = lib.get(TIMEBASE, {})
@@ -1976,15 +2182,12 @@ def validate(spec, destination, catalog):
               and scene.render.fps == timing["fps"] and scene.render.fps_base == timing["fps_base"],
               "FBX frame rate or playback timing changed")
         check(lib["fbx_material_slots"] == encode(spec["material_bindings"]), "Source FBX material slot evidence changed")
-        for name, binding in spec["material_bindings"].items():
-            slots = [slot.material.get("unity_id") if slot.material else None for slot in lib.objects[name].material_slots]
-            check(slots == binding["slots"], f"Source FBX material order changed on {name!r}")
-        for material in bpy.data.materials:
-            uid = material.get("unity_id")
-            if uid in spec["materials"]:
-                verify_material(material, spec["materials"][uid], spec["images"])
+        verify_material_bindings(spec, (
+            (lib.objects[name], binding["slots"], False)
+            for name, binding in spec["material_bindings"].items()
+        ))
         checks = ["asset_catalog", "preview", "preview_center", "source_graph",
-                  "fbx_import_preservation", "material_slot_order", "packed_images"]
+                  "fbx_import_preservation", "material_slot_order", "packed_images", "live_material_graph"]
         if spec["fbx_action_bindings"]:
             checks.append("fbx_action_owner_bindings")
         checks.extend(material_checks(spec["materials"]))
@@ -2074,15 +2277,18 @@ def validate(spec, destination, catalog):
             if renderer["skin"]:
                 verify_skin(obj, renderer, nodes, depsgraph)
                 skins.append((obj, renderer))
-    materials = {slot.material for obj in renders.values() for slot in obj.material_slots}
-    check({material["unity_id"] for material in materials} == set(spec["materials"]),
-          "Source renderer material set changed")
-    for material in materials:
-        verify_material(material, spec["materials"][material["unity_id"]], spec["images"])
-    verify_actions(spec["actions"], nodes, renders, skins, morph_meshes, spec["dependencies"])
+    verify_material_bindings(spec, (
+        (renders[r["id"]], r["materials"], r.get("cast_shadows_mode") == 0)
+        for node in spec["nodes"] for r in node["renderers"]
+    ))
+    verify_actions(spec["actions"], nodes, renders, skins, morph_meshes, spec["dependencies"],
+                   appended=appended is not None)
     checks = ["asset_catalog", "preview", "preview_center", "source_graph", "geometry", "uv_layers",
-              "material_mappings", "packed_images", "unity_transforms", "source_activation_state"]
+              "material_mappings", "packed_images", "unity_transforms", "source_activation_state",
+              "material_slot_order", "live_material_graph"]
     checks.extend(material_checks(spec["materials"]))
+    if spec.get("static_preview"):
+        checks.append("static_preview_omissions")
     if extended_uvs:
         checks.append("source_uv_extra_components")
     if any(obj.get("unity_cast_shadows_mode") == 0 for obj in renders.values()):
@@ -2123,6 +2329,29 @@ def validate(spec, destination, catalog):
     return checks
 
 
+def validate_append(spec, destination, catalog):
+    # Use the source frame rate for playback comparisons in an otherwise empty scene.
+    scene = bpy.context.scene
+    fps, fps_base = scene.render.fps, scene.render.fps_base
+    first, last = scene.frame_start, scene.frame_end
+    uid = spec["asset"]["id"]
+    name, = (col.name for col in bpy.data.collections if col.get("unity_id") == uid)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.context.preferences.filepaths.use_scripts_auto_execute = False
+    with bpy.data.libraries.load(str(destination), link=False, assets_only=True) as (source, target):
+        check(name in source.collections, "Saved Collection is absent from the Asset Browser")
+        target.collections = [name]
+    lib, = target.collections
+    check(lib is not None, "Could not append the saved Collection")
+    scene = bpy.context.scene
+    scene.collection.children.link(lib)
+    scene.render.fps = fps
+    scene.render.fps_base = fps_base
+    scene.frame_start, scene.frame_end = first, last
+    scene.frame_set(1)
+    return validate(spec, destination, catalog, appended=lib)
+
+
 def main(argv):
     stage = Path(argv[0])
     jobs = read(stage / argv[1])
@@ -2137,8 +2366,18 @@ def main(argv):
         try:
             spec = read(artifact(stage, job["spec"]))
             path = stage / "candidates" / (uid + ".blend")
-            preview = build(spec, stage, path, job["catalog"], job["recipe"])
-            result = {"id": uid, "checks": validate(spec, path, job["catalog"]),
+            check(spec["asset"]["id"] == uid, "Build request source identity differs from spec")
+            timings = {}
+            preview = build(spec, stage, path, job["catalog"], job["recipe"], timings=timings)
+            start = perf_counter()
+            checks = validate(spec, path, job["catalog"])
+            timings["reopen"] = perf_counter() - start
+            start = perf_counter()
+            appended = validate_append(spec, path, job["catalog"])
+            check(set(checks) == set(appended), "Collection checks changed after Append")
+            timings["append"] = perf_counter() - start
+            result = {"id": uid, "catalog": job["catalog"], "timings": timings,
+                      "checks": [*checks, "collection_append"],
                       "file": path.relative_to(stage).as_posix(), "preview": preview.relative_to(stage).as_posix(),
                       "hashes": {"blend": file_hash(path), "preview": file_hash(preview)}}
             if spec.get("fbx"):

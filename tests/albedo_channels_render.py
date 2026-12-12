@@ -5,6 +5,9 @@ import sys
 
 import bpy
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests.blender_render import set_probe_engine
+
 
 blend, out, variant, *options = sys.argv[sys.argv.index("--") + 1:]
 directory = Path(out)
@@ -33,7 +36,7 @@ assert base.image.packed_file
 # the render samples the exported input branch independently of lights/BRDF.
 for obj in list(scene.objects):
     obj.hide_render = True
-scene.render.engine = "CYCLES"
+set_probe_engine(scene, "CYCLES")
 scene.cycles.samples = 2
 scene.view_settings.view_transform = "Standard"
 scene.render.dither_intensity = 0

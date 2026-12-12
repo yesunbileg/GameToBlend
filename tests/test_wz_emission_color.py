@@ -87,3 +87,24 @@ def test_standard_emission_uses_independent_rgb_only_for_its_authored_slot(slot,
         keywords=["_EMISSION"], render_queue=-1, preview=True, resolve_texture=resolve,
     )
     assert bindings == [(slot, usage), ("_MainTex", "packed")]
+
+
+def test_reviewed_ao_layers_and_emits_with_separate_uv_inputs():
+    from gametoblend.materials import WZ_CORE_WAR_AO, TYPED_PREVIEW_PROPERTIES, reviewed_forward_pass
+
+    digest = "6d92cac9f8b3fa9f858957353e10d3b364b9b6db166c49a9e3bb1d927bdcac89"
+    slots = {slot: {"reference": [0, str(i)], "scale": [1, 1], "offset": [0, 0]}
+             for i, slot in enumerate(("_MainTex", "_AO", "_EmissivieTexture"), 1)}
+    result = plan_material(
+        "m", "AO Test", WZ_CORE_WAR_AO, "s", textures=slots,
+        floats={"_AOIntensity": 1.5, "_EmissiveIntensity": 2.0}, ints={},
+        colors={"_StandaloneColor": [1] * 4, "_EmisColor": [1] * 4},
+        keywords=[], render_queue=-1, preview=True,
+        resolve_texture=lambda slot, usage: {"image": slot + "-" + usage, "scale": [1, 1], "offset": [0, 0]},
+        shader_properties=TYPED_PREVIEW_PROPERTIES[WZ_CORE_WAR_AO],
+        shader_recipe=reviewed_forward_pass(WZ_CORE_WAR_AO, "2019.4.26f1", digest),
+    )
+    assert result["layer"]["uv_map"] == "UV1" and result["layer"]["exponent"] == 1.5
+    assert result["layer"]["channel"] == "red"
+    assert result["emission"]["texture"]["image"] == "_EmissivieTexture-packed"
+    assert not result["approximation"]["unmapped_texture_slots"]

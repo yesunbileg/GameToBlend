@@ -1,8 +1,9 @@
 """Shared uncompressed, planar OpenEXR writer for Unity precision textures."""
 from array import array
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from struct import pack
+from struct import iter_unpack, pack, pack_into
 from sys import byteorder
 from tempfile import NamedTemporaryFile
 
@@ -28,7 +29,27 @@ class ScanlineFormat:
 
 HALF = ScanlineFormat(1, "H", 2, 0x7c00)
 _FLOAT = ScanlineFormat(2, "I", 4, 0x7f800000)
-_PRECISION_LAYOUTS = {
+
+
+def _expand_channels(raw, width, *, layout):
+    """Expand linear Unity R and RG samples to float RGBA with zero blue and opaque alpha."""
+    row = bytearray(width * _FLOAT.pixel_size)
+    normalized = layout.endswith("H")
+    for index, channels in enumerate(iter_unpack("<" + layout, raw)):
+        red, green = channels if len(channels) == 2 else (channels[0], 0.)
+        if normalized:
+            red, green = red / 65535, green / 65535
+        pack_into("<4f", row, index * _FLOAT.pixel_size, red, green, 0., 1.)
+    return row
+
+
+PRECISION_LAYOUTS = {
+    TextureFormat.R16: (2, partial(_expand_channels, layout="H")),
+    TextureFormat.RG32: (4, partial(_expand_channels, layout="2H")),
+    TextureFormat.RHalf: (2, partial(_expand_channels, layout="e")),
+    TextureFormat.RGHalf: (4, partial(_expand_channels, layout="2e")),
+    TextureFormat.RFloat: (4, partial(_expand_channels, layout="f")),
+    TextureFormat.RGFloat: (8, partial(_expand_channels, layout="2f")),
     TextureFormat.RGBAFloat: (16, None),
     TextureFormat.RGBA64: (8, decode_rgba64_row),
     TextureFormat.RGB48: (6, decode_rgb48_row),
@@ -104,7 +125,7 @@ def write_scanlines(path, source, width, height, scanline_format, *, source_pixe
                 if byteorder != "little":
                     words.byteswap()
                 mask = scanline_format.exponent_mask
-                if decode is None and any((word & mask) == mask for word in words):
+                if any((word & mask) == mask for word in words):
                     raise nonfinite_error(source_row)
                 target.write(pack("<ii", y, row_size_output))
                 for _, component in _COMPONENTS:
@@ -120,7 +141,7 @@ def write_scanlines(path, source, width, height, scanline_format, *, source_pixe
 
 def write_rgba_precision_exr(path, payload, width, height, *, texture_format, mip_count=1):
     """Write a base mip with FLOAT channels, retaining native f32 words."""
-    layout = _PRECISION_LAYOUTS.get(texture_format)
+    layout = PRECISION_LAYOUTS.get(texture_format)
     if layout is None:
         raise ValueError(f"Unsupported high-precision texture format {texture_format!r}")
     source_pixel_size, decode = layout

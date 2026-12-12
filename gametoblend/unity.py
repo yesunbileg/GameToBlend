@@ -1,7 +1,9 @@
 """UnityPy adapter. Link source references by serialized file and PathID."""
 import math
 import posixpath
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
+from copy import copy
+from hashlib import sha256
 from pathlib import PurePosixPath
 from struct import error as StructError
 from zlib import crc32
@@ -22,8 +24,10 @@ from .animation import (
     packed_channels,
     shape_channels,
 )
+from .cache import SCENE_CODE as STREAMED_SCENE_CODE
 from .common import Hold, classify_asset, data_hash, dump, error_text, file_hash
 from .effects import EFFECT_RENDERERS, capture_effect
+from .library import native_evidence
 from .materials import (
     TYPED_PREVIEW_PROPERTIES,
     URP_CULL_SHADERS,
@@ -31,10 +35,13 @@ from .materials import (
     UnsupportedAOShadow,
     material_approximations,
     plan_material,
+    reviewed_forward_pass,
 )
 from .reference_evidence import ReferenceTrace
 from .shader_culling import urp_override_conflicts, urp_shader_cull_default
-from .textures import write_rgba_half, write_rgba_precision
+from .static_preview import StaticDraft, draft_id
+from .texture_precision import PRECISION_LAYOUTS
+from .textures import validate_texture, write_rgba_half, write_rgba_precision
 from .unityfs_intake import (
     REJECTED as UNITYFS_HEADER_REJECTED,
 )
@@ -59,7 +66,6 @@ UNSUPPORTED_TYPES = {"Texture2DArray": "Textures", "Cubemap": "Textures", "Terra
 # not arbitrary programming errors; conversion diagnoses the selected roots.
 DISCOVERY_READ_ERRORS = (ValueError, EOFError, StructError, TypeTreeError)
 STREAMED_SCENE_MARKER = "m_IsStreamedSceneAssetBundle"
-STREAMED_SCENE_CODE = "unsupported_unity_streamed_scene"
 SHADOW_CAST_OFF = 0
 SHADOWS_ONLY = 3  # UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly
 
@@ -109,8 +115,31 @@ def one_bone_vertex_weights(mesh, decoder, vertex_count):
     return [(1.,)] * vertex_count
 
 
-def property_map(pairs):
-    return {str(getattr(key, "name", key)): value for key, value in (pairs or [])}
+def _property_value(value):
+    if hasattr(value, "m_Texture"):
+        pointer = value.m_Texture
+        return (f"FileID {pointer.m_FileID} PathID {pointer.m_PathID} "
+                f"scale {value.m_Scale!r} offset {value.m_Offset!r}")
+    return repr(value)
+
+
+def property_map(pairs, owner="Material", table="saved properties"):
+    result = {}
+    for key, value in pairs or ():
+        name = str(getattr(key, "name", key))
+        if name in result:
+            raise Hold(f"{owner}: duplicate {table} property {name!r} "
+                       f"({_property_value(result[name])} and {_property_value(value)})")
+        result[name] = value
+    return result
+
+
+def stream_info(name, offset, size, payload):
+    """The digest covers just the authored range, before any decoding."""
+    info = {"reference": name, "offset": offset, "size": size}
+    if payload is not None:
+        info["sha256"] = sha256(payload).hexdigest()
+    return info
 
 
 def legacy_clip_pointers(animation):
@@ -240,7 +269,7 @@ def streamed_scene_evidence(bundle):
 
 
 class UnityGraph:
-    def __init__(self, root, names, category_overrides=None):
+    def __init__(self, root, names, category_overrides=None, *, scene_exclusions=None):
         self.category_overrides = category_overrides or {}
         self.env = UnityPy.Environment(path=str(root))
         self.root = root
@@ -254,6 +283,7 @@ class UnityGraph:
         self.objects = {}
         self.containers = defaultdict(set)
         self.reference_trace = None
+        self.scene_exclusions = scene_exclusions or {}
 
         for name in names:
             self._load_input(name)
@@ -291,8 +321,10 @@ class UnityGraph:
         try:
             if not self._admit_input(name):
                 return
-            loaded = self.env.load_file(str(self.root / name))
-            scene = streamed_scene_evidence(loaded)
+            scene = self.scene_exclusions.get(name)
+            if not scene:
+                loaded = self.env.load_file(str(self.root / name))
+                scene = streamed_scene_evidence(loaded)
             if scene:
                 scene_only = all(flag["value"] is True for flag in scene)
                 self.input_diagnostics.append({
@@ -361,13 +393,14 @@ class UnityGraph:
             external = authored.replace("\\", "/")
             basename = external.rsplit("/", 1)[-1]
             options = self.serialized[basename.casefold()]
-            if serial.parent is self.env and external.startswith(("./", "../")):
+            if (serial.parent is self.env and not external.casefold().startswith("archive:/")
+                    and ("/" in external or ":" in external)):
                 # These are explicit filesystem paths, not Unity archive aliases.
                 # Match only indexed loose files and never fall back to a namesake.
                 label = authored
                 parent = PurePosixPath(self.sources[serial][0]).parent
                 target = posixpath.normpath(posixpath.join(parent, external))
-                if target == ".." or target.startswith("../"):
+                if external.startswith("/") or ":" in external or target == ".." or target.startswith("../"):
                     raise unresolved("external_outside_source",
                                      f"External Unity file {authored} leaves the source root for PathID {path_id}",
                                      authored=authored)
@@ -395,22 +428,50 @@ class UnityGraph:
                              actual=reader.type.name if reader is not None else None)
         return reader
 
-    def stream(self, reader, name, offset, size):
-        name = name.replace("\\", "/").rsplit("/", 1)[-1]
-        options = self.resources[name.casefold()]
+    def _stream_options(self, reader, name):
+        path = name.replace("\\", "/")
+        basename = path.rsplit("/", 1)[-1]
+        options = self.resources.get(basename.casefold(), ())
         source, *chain = self.sources[reader.assets_file]
         if chain:
-            local = [entry for entry in options if entry[0] == source and entry[1][:-1] == tuple(chain[:-1])]
-        else:
-            local = [entry for entry in options if PurePosixPath(entry[0]).parent == PurePosixPath(source).parent]
-        options = local or options
+            # UnityFS archive aliases identify a serialized member and a
+            # sibling payload in the same (possibly nested) container.
+            if path.casefold().startswith("archive:/"):
+                alias = path[len("archive:/"):]
+                if alias != f"{chain[-1]}/{basename}":
+                    raise Hold(f"Unresolved Unity archive stream alias {name}")
+            elif "/" in path or ":" in path:
+                raise Hold(f"Unsupported Unity archive stream path {name}")
+            return [entry for entry in options if entry[0] == source
+                    and entry[1] == (*chain[:-1], basename)]
+
+        if path.startswith("/") or ":" in path:
+            raise Hold(f"Invalid loose Unity stream path {name}")
+        parent = PurePosixPath(source).parent
+        loose = [entry for entry in options if not entry[1]]
+        if "/" in path:
+            target = posixpath.normpath(posixpath.join(parent, path))
+            if target == ".." or target.startswith("../"):
+                raise Hold(f"Streamed payload {name} leaves the source root")
+            return [entry for entry in loose if entry[0] == target]
+        siblings = [entry for entry in loose if PurePosixPath(entry[0]).parent == parent]
+        return siblings or loose
+
+    def stream(self, reader, name, offset, size, *, index_only=False):
+        options = self._stream_options(reader, name)
         if len(options) != 1:
             raise Hold(f"Missing or ambiguous streamed payload {name}")
         physical, internal, resource = options[0]
         if offset < 0 or size < 1 or offset + size > resource.Length:
-            raise Hold(f"Invalid streamed payload range in {name}")
-        resource.Position = offset
-        return resource.read_bytes(size), [physical, *internal]
+            raise Hold(f"Invalid streamed payload range in {name}: offset {offset}, "
+                       f"size {size}, resource length {resource.Length}")
+        payload = None
+        if not index_only:
+            resource.Position = offset
+            payload = resource.read_bytes(size)
+            if len(payload) != size:
+                raise Hold(f"Truncated streamed payload {name}: requested {size} bytes, read {len(payload)}")
+        return payload, [physical, *internal]
 
     def object_record(self, reader, name=None, scope=None):
         ref = self.reference(reader)
@@ -493,15 +554,17 @@ def verified_mesh_uvs(mesh, decoder, packed, count, path_id):
 
 
 class Package:
-    def __init__(self, graph, cache, entry):
+    def __init__(self, graph, cache, entry, *, draft=None):
         self.graph = graph
         self.cache = cache
         self.entry = entry
+        self.draft = draft
         self.edges = []
         self.refs = {}
         self.nodes = {}
         self.meshes = {}
         self.materials = {}
+        self.held_materials = {}
         self.images = {}
         self.actions = []
         self.held_actions = []
@@ -521,7 +584,7 @@ class Package:
     def link(self, origin, relation, target):
         refs = [self.graph.reference(reader) for reader in (origin, target)]
         for ref in refs:
-            self.refs[ref["id"]] = ref
+            self.refs.setdefault(ref["id"], ref)
         self.edges.append({"from": refs[0]["id"], "link": relation, "to": refs[1]["id"]})
         return refs[1]["id"]
 
@@ -533,6 +596,11 @@ class Package:
         uid = self.graph.identity(reader)
         if uid in self.meshes:
             return self.meshes[uid]
+        if uid in self.cache.meshes:
+            self.cache.meshes.move_to_end(uid)
+            self.refs[uid].update(self.cache.mesh_streams.get(uid, {}))
+            self.meshes[uid] = self.cache.meshes[uid]
+            return self.meshes[uid]
         item = self.graph.get(reader)
         stream = item.m_StreamData
         if stream and stream.path:
@@ -540,9 +608,11 @@ class Package:
             # Use the exact resource picked by the graph, including duplicate basenames.
             item.m_VertexData.m_DataSize = payload
             item.m_StreamData = None
-            self.cache.mesh_streams[uid] = origin
+            self.cache.mesh_streams[uid] = {
+                "stream": origin, "stream_info": stream_info(stream.path, stream.offset, stream.size, payload),
+            }
         if uid in self.cache.mesh_streams:
-            self.refs[uid]["stream"] = self.cache.mesh_streams[uid]
+            self.refs[uid].update(self.cache.mesh_streams[uid])
         decoder = MeshHandler(item, endianess=reader.assets_file.header.endian)
         packed_uvs = packed_mesh_uvs(item, reader.path_id)
         decoder.process()
@@ -609,6 +679,7 @@ class Package:
             "bone_hashes": [int(h) & 0xffffffff for h in (item.m_BoneNameHashes or [])],
             "root_hash": int(getattr(item, "m_RootBoneNameHash", 0) or 0) & 0xffffffff,
         }
+        self.cache.remember_mesh(self.meshes[uid])
         return self.meshes[uid]
 
     def material(self, reader):
@@ -616,18 +687,33 @@ class Package:
         if uid in self.materials:
             return
         material = self.graph.get(reader)
+        self.refs[uid]["name"] = material.m_Name
         shader_reader, shader_id = self.target(reader, "shader", material.m_Shader, "Shader")
         shader = self.graph.get(shader_reader)
         name = getattr(shader.m_ParsedForm, "m_Name", None) or shader.m_Name
+        props = getattr(getattr(shader.m_ParsedForm, "m_PropInfo", None), "m_Props", None) or []
         shader_properties = None
+        shader_recipe = None
         if name in TYPED_PREVIEW_PROPERTIES:
-            props = getattr(getattr(shader.m_ParsedForm, "m_PropInfo", None), "m_Props", None) or []
             shader_properties = {prop.m_Name: prop.m_Type for prop in props}
+            if self.cache.material_preview:
+                if shader_id not in self.cache.shader_recipes:
+                    digest = sha256(shader_reader.get_raw_data()).hexdigest()
+                    self.cache.shader_recipes[shader_id] = reviewed_forward_pass(
+                        name, str(shader_reader.assets_file.unity_version), digest,
+                    )
+                shader_recipe = self.cache.shader_recipes[shader_id]
         properties = material.m_SavedProperties
-        floats = property_map(properties.m_Floats)
-        ints = property_map(properties.m_Ints)
-        colors = {key: values(value, "rgba") for key, value in property_map(properties.m_Colors).items()}
-        texenvs = property_map(properties.m_TexEnvs)
+        owner = f"Material {material.m_Name!r} PathID {reader.path_id} ({uid})"
+        floats = property_map(properties.m_Floats, owner, "m_Floats")
+        ints = property_map(properties.m_Ints, owner, "m_Ints")
+        for key in ints:
+            if key in floats and floats[key] != ints[key]:
+                raise Hold(f"{owner}: Conflicting {key} material values "
+                           f"m_Floats={floats[key]!r} and m_Ints={ints[key]!r}")
+        colors = {key: values(value, "rgba")
+                  for key, value in property_map(properties.m_Colors, owner, "m_Colors").items()}
+        texenvs = property_map(properties.m_TexEnvs, owner, "m_TexEnvs")
         keywords = material.m_ValidKeywords
         if keywords is None:
             keywords = material.m_ShaderKeywords or []
@@ -639,13 +725,38 @@ class Package:
         }
 
         sampling_preview = []
+        cubemaps = {}
+        cube_slots = {prop.m_Name for prop in props if prop.m_Type == 4 and prop.m_DefTexture.m_TexDim == 4}
 
         def resolve_texture(slot, usage="color"):
             # Compiled normal payloads can use platform-specific swizzles.
             if usage == "normal":
                 return None
+            if slot in cube_slots:
+                cube, cube_id = self.target(reader, slot, texenvs[slot].m_Texture, "Cubemap")
+                texture = self.graph.get(cube)
+                self.refs[cube_id]["name"] = texture.m_Name
+                if texture.m_Width <= 0 or texture.m_Height != texture.m_Width or texture.m_ImageCount != 6:
+                    raise Hold(f"Cubemap PathID {cube.path_id} lacks six square source faces")
+                stream = texture.m_StreamData
+                receipt = {}
+                if stream and stream.path:
+                    payload, origin = self.graph.stream(
+                        cube, stream.path, stream.offset, stream.size, index_only=self.cache.index_only,
+                    )
+                    receipt = {"stream": origin, "stream_info": stream_info(stream.path, stream.offset, stream.size, payload)}
+                elif texture.image_data:
+                    receipt = {"sha256": sha256(texture.image_data).hexdigest()}
+                else:
+                    raise Hold(f"Cubemap PathID {cube.path_id} has no verified payload")
+                self.refs[cube_id].update(receipt)
+                cubemaps[slot] = {"id": cube_id, "width": texture.m_Width, "faces": 6,
+                                  "format": texture.m_TextureFormat, "mips": texture.m_MipCount,
+                                  "color_space": texture.m_ColorSpace, **receipt}
+                raise Hold(f"Cubemap {slot} requires verified face orientation and Unity reflection sampling")
             texture, image_id = self.target(reader, slot, texenvs[slot].m_Texture, "Texture2D")
             tex = self.graph.get(texture)
+            self.refs[image_id]["name"] = tex.m_Name
             mode = tex.m_TextureSettings.m_FilterMode
             label = f"Texture2D PathID {texture.path_id} bound to {slot} uses m_FilterMode={mode}"
             if mode not in {0, 1, 2}:
@@ -660,6 +771,7 @@ class Package:
             image = self.cache.texture(texture)
             if image.get("stream"):
                 self.refs[image_id]["stream"] = image["stream"]
+                self.refs[image_id]["stream_info"] = image["stream_info"]
             if image["wrap"] not in {0, 1}:
                 raise Hold(f"Texture {image['name']!r} uses unsupported wrap settings")
             if base_mip_preview:
@@ -680,15 +792,41 @@ class Package:
                 shader_cull_default = urp_shader_cull_default(shader.m_ParsedForm, allow_untagged=name == URP_UNLIT)
             else:
                 override = floats.get("_Cull", ints.get("_Cull"))
-                if override == ints.get("_Cull", override) and urp_override_conflicts(shader.m_ParsedForm, override):
+                if urp_override_conflicts(shader.m_ParsedForm, override):
                     raise Hold(f"Material {material.m_Name!r}: _Cull override conflicts with a serialized color pass")
-        planned = plan_material(
-            uid, material.m_Name, name, shader_id, textures=textures, floats=floats, ints=ints, colors=colors,
-            keywords=keywords.split() if isinstance(keywords, str) else keywords,
-            render_queue=material.m_CustomRenderQueue, preview=self.cache.material_preview,
-            resolve_texture=resolve_texture, shader_properties=shader_properties,
-            shader_cull_default=shader_cull_default,
-        )
+        try:
+            planned = plan_material(
+                uid, material.m_Name, name, shader_id, textures=textures, floats=floats, ints=ints, colors=colors,
+                keywords=keywords.split() if isinstance(keywords, str) else keywords,
+                render_queue=material.m_CustomRenderQueue, preview=self.cache.material_preview,
+                resolve_texture=resolve_texture, shader_properties=shader_properties,
+                shader_cull_default=shader_cull_default, shader_recipe=shader_recipe,
+            )
+        except Hold as exc:
+            # Planning can stop at a shader keyword before visiting any texture.
+            # Preserve authored ownership for repair without sampling unknown data.
+            if not isinstance(exc, UnsupportedAOShadow) and uid not in self.held_materials:
+                linked = {edge["link"] for edge in self.edges if edge["from"] == uid}
+                for slot, item in texenvs.items():
+                    if slot in linked or not item.m_Texture:
+                        continue
+                    try:
+                        kind = "Cubemap" if slot in cube_slots else "Texture2D"
+                        image = self.graph.resolve(item.m_Texture, kind, origin=reader, relation=slot)
+                        image_id = self.link(reader, slot, image)
+                        self.refs[image_id]["name"] = self.graph.get(image).m_Name
+                    except DISCOVERY_READ_ERRORS:
+                        # The original material HOLD remains authoritative.
+                        continue
+                if all(math.isfinite(v) for tex in textures.values() for v in (*tex["scale"], *tex["offset"])):
+                    self.held_materials[uid] = {
+                        "id": uid, "name": material.m_Name, "shader": name, "shader_id": shader_id,
+                        "original": {"texture_slots": textures, "keywords": keywords, "render_queue": material.m_CustomRenderQueue},
+                        "error": str(exc),
+                    }
+            raise
+        if cubemaps:
+            planned["approximation"]["cubemap_slots"] = cubemaps
         if sampling_preview:
             if planned["approximation"] is None:
                 planned["approximation"] = {"reasons": []}
@@ -718,12 +856,19 @@ class Package:
         self.nodes[uid] = node
         for comp in components:
             kind = comp.type.name
+            if self.draft and kind in {"Animation", "Animator", "Light", *EFFECT_RENDERERS}:
+                component = self.require_owner(comp, game_object)
+                if kind == "Animator" and component.m_HasTransformHierarchy is False:
+                    raise Hold("Animator uses an optimized Transform hierarchy")
+                self.link(game_object, "omitted_component", comp)
+                self.draft.omit_component(self.graph.reference(comp), node["name"])
+                continue
             if kind in RENDERERS:
                 renderer_id = self.link(game_object, "renderer", comp)
                 try:
                     shadow_candidate = (
                         self.cache.material_preview and node["active"] and parent is not None
-                        and obj.m_Name == "ShadowPlane" and not item.m_Children and not runtime_controlled
+                        and obj.m_Name == "ShadowPlane" and not item.m_Children and (self.draft or not runtime_controlled)
                         and len(components) == 3 and kinds == {"Transform", "MeshFilter", "MeshRenderer"}
                     )
                     self.renderer(comp, node, game_object, components, renderer_id, shadow_candidate=shadow_candidate)
@@ -839,8 +984,16 @@ class Package:
             emission = converted["emission"]
             has_texture = (converted["base"] or converted["normal"] or converted["metallic_map"]
                            or (emission and emission["texture"]))
-            if has_texture and "UV0" not in mesh["uvs"]:
-                raise Hold("A textured material has no source UV0 layer")
+            uv_map = converted.get("uv_map", "UV0")
+            if has_texture and uv_map not in mesh["uvs"]:
+                raise Hold(f"A textured material has no source {uv_map} layer")
+            if self.draft:
+                self.draft.check_inputs(converted, mesh)
+            else:
+                if converted.get("vertex_color") and not mesh["colors"]:
+                    raise Hold(f"Source material {converted['name']!r} requires authored vertex colors")
+                if (layer := converted.get("layer")) and layer["uv_map"] not in mesh["uvs"]:
+                    raise Hold(f"Source material {converted['name']!r} needs {layer['uv_map']} for {layer['texture_slot']}")
             materials.append(mid)
         if shadow_errors:
             if materials:
@@ -1345,7 +1498,7 @@ class Package:
                     if edge["link"] == "root_bone" or edge["link"].startswith("bone[")}
         # Unsupported animation or behaviours may point to the candidate without
         # a complete binding graph. Do not read scripts or guess what they control.
-        safe = (not self.issues and not self.animators and not self.legacy and not self.has_scripted_components
+        safe = (not self.issues and not self.animators and not self.legacy and (self.draft or not self.has_scripted_components)
                 and any(item["enabled"] for item in renderers))
         for node_id, renderer_id, reason in self.shadow_candidates:
             node = self.nodes[node_id]
@@ -1357,6 +1510,8 @@ class Package:
                 self.issues.append(f"{label}: {reason}")
             else:
                 reasons.append(f"{label}: omitted the isolated decorative renderer: {reason}")
+                if self.draft:
+                    self.draft.omit_component(renderer, node["name"])
         return reasons
 
     def extract(self, root):
@@ -1430,6 +1585,19 @@ class Package:
             "dependencies": self.refs, "edges": self.edges, "features": features,
             "preview_reasons": preview_reasons,
         }
+        if self.draft:
+            if self.issues:
+                raise Hold(self.issues[0])
+            if not any(renderer["enabled"] for renderer in rendered):
+                raise Hold("No visible mesh for a static preview")
+            data["static_preview"] = self.draft.finish(self.materials)
+            if not self.draft.omissions:
+                raise Hold("No supported static omission applies to this root")
+            features["static_preview"] = True
+            preview_reasons.insert(0, "Static draft of a blocked source. Only the initial mesh appearance is included")
+            preview_reasons.extend(dict.fromkeys(item["reason"] for item in self.draft.omissions))
+        if self.held_materials:
+            data["held_materials"] = self.held_materials
         if self.held_actions:
             data["held_actions"] = self.held_actions
         if self.omitted_source_actions:
@@ -1450,8 +1618,24 @@ class UnityCache:
         self.images = {}
         self.component_cache = {}
         self.mesh_streams = {}
+        self.meshes = OrderedDict()
+        self.mesh_size = 0
+        self.shader_recipes = {}
         self.used_meshes = set()
         (stage / "images").mkdir()
+
+    def remember_mesh(self, mesh):
+        # Only immutable decoded arrays are shared. Visibility, slot order,
+        # bone bindings and morph weights still belong to each renderer.
+        cost = len(mesh["vertices"]) + len(mesh["faces"])
+        limit = 600_000
+        if cost > limit or mesh["blend_shapes"]:
+            return
+        while self.mesh_size + cost > limit:
+            _, old = self.meshes.popitem(last=False)
+            self.mesh_size -= len(old["vertices"]) + len(old["faces"])
+        self.meshes[mesh["id"]] = mesh
+        self.mesh_size += cost
 
     def components(self, game_object):
         key = id(game_object)
@@ -1508,26 +1692,36 @@ class UnityCache:
     def texture(self, reader):
         uid = self.graph.identity(reader)
         if uid not in self.images:
-            texture = self.graph.get(reader)
+            texture = copy(self.graph.get(reader))
             stream = texture.m_StreamData
-            origin = None
-            if self.index_only:
-                settings = texture.m_TextureSettings
-                u = settings.m_WrapU if settings.m_WrapU is not None else settings.m_WrapMode
-                v = settings.m_WrapV if settings.m_WrapV is not None else settings.m_WrapMode
-                if stream and stream.path:
-                    _, origin = self.graph.stream(reader, stream.path, stream.offset, stream.size)
-                self.images[uid] = {"id": uid, "name": texture.m_Name, "wrap": u if u == v else None, "stream": origin}
-                return self.images[uid]
-            if stream and stream.path:
-                texture.image_data, origin = self.graph.stream(reader, stream.path, stream.offset, stream.size)
+            streamed = bool(stream and stream.path)
+            length = stream.size if streamed else len(texture.image_data)
+            try:
+                if streamed:
+                    payload, origin = self.graph.stream(
+                        reader, stream.path, stream.offset, stream.size, index_only=self.index_only,
+                    )
+                    evidence = {"stream": origin, "stream_info": stream_info(stream.path, stream.offset, stream.size, payload)}
+                else:
+                    evidence = {"stream": None}
+                validate_texture(texture, reader, length)
+            except Hold as exc:
+                raise Hold(f"{uid}: {exc}") from exc
+            if streamed and not self.index_only:
+                texture.image_data = payload
                 texture.m_StreamData = None
+            settings = texture.m_TextureSettings
+            u = settings.m_WrapU if settings.m_WrapU is not None else settings.m_WrapMode
+            v = settings.m_WrapV if settings.m_WrapV is not None else settings.m_WrapMode
+            if self.index_only:
+                self.images[uid] = {"id": uid, "name": texture.m_Name, "wrap": u if u == v else None, **evidence}
+                return self.images[uid]
             size = [texture.m_Width, texture.m_Height]
             if texture.m_TextureFormat == TextureFormat.RGBAHalf:
                 path = self.stage / "images" / f"{uid}.exr"
                 write_rgba_half(path, texture, reader)
                 alpha_mode = "CHANNEL_PACKED"
-            elif texture.m_TextureFormat in {TextureFormat.RGBAFloat, TextureFormat.RGBA64, TextureFormat.RGB48}:
+            elif texture.m_TextureFormat in PRECISION_LAYOUTS:
                 path = self.stage / "images" / f"{uid}.exr"
                 write_rgba_precision(path, texture, reader)
                 alpha_mode = "CHANNEL_PACKED"
@@ -1544,7 +1738,7 @@ class UnityCache:
             self.images[uid] = {
                 "id": uid, "name": texture.m_Name, "path": path.relative_to(self.stage).as_posix(),
                 "sha256": file_hash(path), "size": size, "wrap": wrap_u if wrap_u == wrap_v else None,
-                "filter": settings.m_FilterMode, "color_space": texture.m_ColorSpace, "stream": origin,
+                "filter": settings.m_FilterMode, "color_space": texture.m_ColorSpace, **evidence,
                 "alpha_mode": alpha_mode,
             }
         return self.images[uid]
@@ -1618,16 +1812,18 @@ class UnityCache:
             }
         suffix = ".png"
         stream = None
+        receipt = {}
         if kind == "AudioClip":
             if item.m_AudioData:
                 data = bytes(item.m_AudioData)
             elif item.m_Resource and item.m_Resource.m_Source:
                 res = item.m_Resource
                 data, stream = graph.stream(reader, res.m_Source, res.m_Offset, res.m_Size)
+                receipt["stream_info"] = stream_info(res.m_Source, res.m_Offset, res.m_Size, data)
             else:
                 raise Hold("AudioClip has no original payload")
             suffix = audio_suffix(data)
-            meta = {"stream": stream, "channels": item.m_Channels, "sample_rate": item.m_Frequency,
+            meta = {"stream": stream, **receipt, "channels": item.m_Channels, "sample_rate": item.m_Frequency,
                     "seconds": item.m_Length, "subsound_index": item.m_SubsoundIndex}
         elif kind == "Font":
             data = bytes(item.m_FontData)
@@ -1747,6 +1943,7 @@ def _find_named_dependencies(graph, selected, filter_read_error):
 
 def _native_asset_output(entry, spec, issues, stage, index_only):
     """Finalize an inspected hierarchy without conflating source and build proof."""
+    entry = entry | native_evidence(spec)
     if issues:
         if spec["actions"] or spec.get("held_actions"):
             entry = entry | {"source_actions": source_action_evidence(spec)}
@@ -1768,11 +1965,37 @@ def _native_asset_output(entry, spec, issues, stage, index_only):
     return result
 
 
+def _static_variant(graph, cache, root, original, stage, index_only):
+    # Traverse from scratch, with no playback bindings or effect material
+    # state inherited from the held attempt. Keep the original trace intact.
+    entry = {key: original[key] for key in ("name", "source", "container", "category", "category_basis")}
+    entry.update(id=draft_id(original["id"]), name=original["name"] + " · Static")
+    draft = StaticDraft(original["id"])
+    package = Package(graph, cache, entry, draft=draft)
+    trace = graph.reference_trace
+    graph.reference_trace = ReferenceTrace(graph.sources)
+    try:
+        spec = package.extract(root)
+        if package.issues:
+            raise Hold(package.issues[0])
+        entry = entry | {"static_preview": spec["static_preview"], "preview_reasons": spec["preview_reasons"]}
+        if spec.get("lod_groups"):
+            entry["lod_groups"] = spec["lod_groups"]
+        result = _native_asset_output(entry, spec, [], stage, index_only)
+        graph.reference_trace.attach([result], 0)
+        return result
+    finally:
+        graph.reference_trace = trace
+
+
 def extract(root, stage, detected, only=None, selected_file=None, *, index_only=False, material_preview=False,
-            category_overrides=None):
+            category_overrides=None, asset_id=None, scene_exclusions=None, static_preview=False):
     names = detected["unity-native"] + detected.get("unity-resource", [])
-    graph = UnityGraph(root, names, category_overrides=category_overrides) if category_overrides else UnityGraph(root, names)
-    cache = UnityCache(graph, stage, index_only, material_preview)
+    options = {"category_overrides": category_overrides} if category_overrides else {}
+    if scene_exclusions:
+        options["scene_exclusions"] = scene_exclusions
+    graph = UnityGraph(root, names, **options)
+    cache = UnityCache(graph, stage, index_only, material_preview or static_preview)
     (stage / "files").mkdir()
     (stage / "specs").mkdir()
     readers = sorted(graph.readers, key=lambda reader: (*graph.sources[reader.assets_file], reader.path_id))
@@ -1801,7 +2024,7 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
     for reader in readers:
         if reader.type.name not in {"Transform", "RectTransform"}:
             continue
-        matched = not term
+        matched = not term and not asset_id
         entry = None
         start = len(entries)
         trace = None
@@ -1811,6 +2034,9 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
                 continue
             trace = graph.reference_trace = ReferenceTrace(graph.sources)
             obj_reader = graph.resolve(trans.m_GameObject, "GameObject", origin=reader, relation="game_object")
+            uid = graph.identity(obj_reader)
+            if asset_id and uid != asset_id and not (static_preview and draft_id(uid) == asset_id):
+                continue
             entry = graph.object_record(obj_reader)
             matched = selected(entry)
             # Complete root discovery includes roots whose first mesh is on a descendant.
@@ -1854,7 +2080,20 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
             if spec.get("omitted_source_actions"):
                 entry = entry | {"omitted_source_actions": spec["omitted_source_actions"]}
             clip_ids.update(package.used_clips)
-            entries.append(_native_asset_output(entry, spec, package.issues, stage, index_only))
+            original = _native_asset_output(entry, spec, package.issues, stage, index_only)
+            if asset_id and asset_id != uid and not package.issues:
+                continue
+            entries.append(original)
+            if static_preview and package.issues:
+                trace.attach(entries, start)
+                trace = graph.reference_trace = None
+                try:
+                    draft = _static_variant(graph, cache, reader, entry, stage, index_only)
+                except Exception as exc:
+                    original["static_preview_error"] = error_text(exc)
+                else:
+                    original["static_preview_id"] = draft["id"]
+                    entries.append(draft)
         except Exception as exc:
             if matched:
                 fallback = entry or graph.object_record(reader, f"Transform {reader.path_id}")
@@ -1869,6 +2108,8 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
                 trace.attach(entries, start)
 
     for reader in readers:
+        if asset_id:
+            break
         kind = reader.type.name
         if kind not in (FILE_TYPES.keys() | UNSUPPORTED_TYPES.keys() | {"Mesh", "AnimationClip", "GameObject"}):
             continue
@@ -1879,6 +2120,9 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
             if not selected(entry):
                 continue
             if kind in FILE_TYPES:
+                if index_only and kind == "Texture2D":
+                    image = cache.texture(reader)
+                    entry["file_meta"] = {key: image[key] for key in ("stream", "stream_info") if key in image}
                 entries.append(entry | {"status": "INDEXED"} if index_only else cache.export_file(reader))
             elif kind in UNSUPPORTED_TYPES:
                 entries.append(entry | {"status": "HOLD", "reasons": [f"{kind} has no verified adapter"]})

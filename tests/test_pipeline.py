@@ -229,7 +229,7 @@ def test_interrupted_blender_worker_resumes_unstarted_assets(tmp_path, monkeypat
         blend, preview = tmp_path / f"{uid}.blend", tmp_path / f"{uid}.png"
         blend.write_bytes(b"synthetic completed blend")
         preview.write_bytes(b"synthetic completed thumbnail")
-        return {"id": uid, "checks": ["geometry"], "file": blend.name, "preview": preview.name,
+        return {"id": uid, "checks": sorted(pipeline.required_checks({}, {})), "catalog": "catalog", "file": blend.name, "preview": preview.name,
                 "hashes": {"blend": file_hash(blend), "preview": file_hash(preview)}}
 
     def worker_result(command, stage, log, **kwargs):

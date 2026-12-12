@@ -10,6 +10,7 @@ import bpy
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gametoblend.blender_worker import assign_material, load_images, verify_material
 from gametoblend.common import Hold, file_hash
+from tests.blender_render import set_probe_engine
 
 
 directory = Path(sys.argv[-1])
@@ -27,7 +28,7 @@ image_settings = {
 }
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
-scene.render.engine = "CYCLES"
+set_probe_engine(scene, "CYCLES")
 scene.cycles.samples = 2
 scene.view_settings.view_transform = "Standard"
 scene.render.dither_intensity = 0

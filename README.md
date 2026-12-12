@@ -116,6 +116,18 @@ Emission-ийн пиксел, өндөр нарийвчлалтай texture, FPS
 
 `./bin/gametoblend index /path/to/Game_Data > source-index.json` нь файл хөрвүүлэхээс өмнө asset, dependency болон AnimationClip ID-ийн холбоосыг шалгана. `SOURCE_PASS` нь эхийн шалгалт давсныг заана. `diagnostics` талбарт асуудлын шалтгаан, тохирох tool болон дараагийн шалгалт бий. Индексийн зөвлөмжийг одоогоор тогтмол дүрмээр гаргадаг.
 
+### Select the source variant
+
+The same mesh can appear in an FBX with a plain material and in a prefab with textures. Use **Хувилбар хайх** in the desktop app to see both, then select one row and use **Сонгосныг хөрвүүлэх**. The index shows the renderer, submesh, material ID and texture slot for each known binding. A shared mesh suggests related models. The chosen renderer determines which material is exported.
+
+```bash
+./bin/gametoblend index /path/to/Game_Data --material-preview --cache-db ./learning/experience.db
+./bin/gametoblend index /path/to/Game_Data --material-preview --owners "material or texture name" --cache-db ./learning/experience.db
+./bin/gametoblend run /path/to/Game_Data --asset-id FULL_NATIVE_ROOT_ID --material-preview --permission-note "Authorized for conversion"
+```
+
+Use the full 24-character root ID from the index. Keep the cache database outside the Unity data folder. `--rebuild` creates a fresh run. An unchanged repeat can reuse a prior run after checking the source and published file hashes. The original run remains available if an edited output or a source change triggers a new build.
+
 Эх PPtr-ийн алдааны бүтэцтэй мэдээлэл ба UnityFS толгой шалгах хязгаарыг [REA-тай харьцуулсан тэмдэглэл](docs/rea-evidence-integration.md)-ээс харна уу.
 
 Unity `LODGroup`-ийн renderer холбоос, түвшний дараалал, дэлгэцийн босго `asset_index.json` болон `.blend`-ийн `unity_lod_groups` талбарт хадгалагдана. Идэвхтэй group-ийн 0-р түвшний renderer анх харагдах бөгөөд бусад түвшний mesh-ийг Outliner-оос нээж засварлаж болно. Unity-ийн камерын шилжилт ба cross-fade баталгаажаагүй тул гаралт `PREVIEW` төлөвтэй байна.
@@ -138,6 +150,8 @@ GUI дээр **Ойролцоо material** сонгох эсвэл CLI-д `--mat
 
 
 Олон mip түвшинтэй compiled texture-ийн эх mip chain хадгалагдахгүй тул Point, Bilinear, Trilinear аль ч шүүлтэд үндсэн горим `HOLD` өгнө. `--material-preview` асаавал Blender зөвхөн үндсэн mip-ийг Point-д Closest, бусад шүүлтэд Linear-аар харуулж, энэ ялгааг `PREVIEW` тайланд бичнэ. Тусад нь гаргах эхийн үндсэн зураг өөрчлөгдөхгүй.
+
+The reviewed WzTerrain pass connects `_SecondTex` through UV2 and multiplies the base color by the sampled red channel. The reviewed WzCoreWar pass preserves base and emission sampling. Both mappings require an exact compiled shader match. The `Preview/` Asset Browser catalogs contain these editable drafts while Unity runtime lighting is still unverified. Cubemap references preserve the source type and payload evidence. Reflections require verified face orientation and runtime sampling before they can be rendered faithfully.
 
 ## Unity editor package ба FBX
 

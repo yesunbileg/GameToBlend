@@ -1,14 +1,25 @@
 """Read-only source indexing and evidence-based tool selection."""
+import sqlite3
 import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
+from zlib import error as CompressionError
 
 from .analyzer import analyze
+from .cache import remember_scenes, scene_options, source_fingerprint, unchanged_source
 from .category_overrides import load_category_overrides
-from .common import dump, read
+from .common import data_hash, dump, read
 from .isolation import PROJECT, check_isolation, worker
-from .pipeline import ADAPTERS, package_source_files
+from .learning import Experience
+from .library import annotate_variants, find_owners
+from .pipeline import (
+    ADAPTERS,
+    _toolchain_description,
+    package_source_files,
+    revision,
+    validate_destinations,
+)
 
 MATERIAL_ROUTE = (
     "material_mapping", "AssetRipper",
@@ -16,6 +27,8 @@ MATERIAL_ROUTE = (
 )
 
 ROUTES = (
+    (("needs uv", "no source uv", "requires authored vertex colors"),
+     "mesh_attributes", "UnityPy", "Check mesh UV and color channels. Use --static-preview for a separate draft."),
     (("light pathid",),
      "light_fidelity", "UnityPy", "Compare source color, intensity, transform and on/off state against Unity and Blender."),
     (("particlesystemrenderer", "linerenderer", "trailrenderer"),
@@ -59,7 +72,8 @@ def entry_diagnostics(entry):
             yield {"code": code, "tool": tool, "next_check": check, "evidence": evidence, "disposition": "preview"}
 
 
-def _extract_index(root, probe, external, only, timeout, material_preview, *, category_overrides=None):
+def _extract_index(root, probe, external, only, timeout, material_preview, *, category_overrides=None,
+                   scene_exclusions=None, static_preview=False):
     extras = (external,) if external else ()
     with tempfile.TemporaryDirectory(prefix="gametoblend-index-") as directory:
         stage = Path(directory)
@@ -69,6 +83,10 @@ def _extract_index(root, probe, external, only, timeout, material_preview, *, ca
                    "source_files": str(external) if external else None}
         if category_overrides:
             request["category_overrides"] = category_overrides
+        if scene_exclusions:
+            request["scene_exclusions"] = scene_exclusions
+        if static_preview:
+            request["static_preview"] = True
         dump(stage / "input.json", request)
         log = stage / "index.log"
         status = worker([sys.executable, PROJECT / "gametoblend" / "extract_worker.py", stage],
@@ -95,19 +113,63 @@ def _annotate_entries(entries):
     return dict(routes)
 
 
-def source_index(source, only=None, timeout=120, *, source_files=None, material_preview=False,
-                 category_overrides=None):
+def source_index(source, only=None, timeout=900, *, source_files=None, material_preview=False,
+                 category_overrides=None, owners=None, cache_db=None, static_preview=False):
+    if owners is not None and only is not None:
+        raise ValueError("Choose --only or --owners")
     if timeout < 1:
         raise ValueError("--timeout must be at least one second")
-    _, root, probe = analyze(source)
+    source, root, probe = analyze(source)
     external = package_source_files(probe, source_files)
     if probe["engine"] not in ADAPTERS:
         raise ValueError(f"Source indexing requires readable Unity files. Detected {probe['engine']}.")
     overrides = load_category_overrides(Path(category_overrides).expanduser() if category_overrides is not None else None)
     options = {"category_overrides": overrides} if overrides else {}
-    result = _extract_index(root, probe, external, only, timeout, material_preview, **options)
+    if static_preview:
+        if not probe["files"].get("unity-native"):
+            raise ValueError("--static-preview requires native Unity files")
+        options["static_preview"] = True
+    # Index the complete inventory when an owner query uses a reusable cache.
+    if owners is not None and not owners.strip():
+        raise ValueError("--owners requires a material or texture name or ID")
+    result = None
+    cache = key = None
+    if cache_db is not None and external is None:
+        db = Path(cache_db).expanduser().resolve()
+        if category_overrides is not None:
+            override = Path(category_overrides).resolve()
+            if db == override or db.is_file() and db.samefile(override):
+                raise ValueError("Choose a cache database separate from the category override file")
+        with tempfile.TemporaryDirectory(prefix="gametoblend-index-check-") as tmp:
+            scratch = Path(tmp).resolve()
+            validate_destinations(source, root, probe["files"], external, scratch, db, scratch)
+        try:
+            context = [revision(), _toolchain_description("index")]
+            source_key = source_fingerprint(source, root, probe, context)
+            key = data_hash([source_key, only, material_preview, static_preview, overrides])
+            cache = Experience(db)
+            cached = cache.cached("source-index", key)
+            if isinstance(cached, dict) and isinstance(cached.get("entries"), list):
+                result = cached
+            else:
+                options.update(scene_options(cache, source_key))
+        except (OSError, ValueError, sqlite3.Error, CompressionError):
+            cache = None
+    hit = result is not None
+    if result is None:
+        result = _extract_index(root, probe, external, only, timeout, material_preview, **options)
+        if cache is not None and not result.get("errors"):
+            try:
+                if unchanged_source(source_key, source, root, probe, [revision(), _toolchain_description("index")]):
+                    remember_scenes(cache, source_key, result)
+                    cache.remember("source-index", key, result)
+            except (OSError, ValueError, sqlite3.Error, CompressionError):
+                pass
     entries = result["entries"]
+    annotate_variants(entries)
+    if owners is not None:
+        entries = result["entries"] = find_owners(entries, owners)
     routes = _annotate_entries(entries)
     return {"engine": probe["engine"], "source_files": probe["files"], "mode": "source_index",
             "summary": dict(Counter(entry["status"] for entry in entries)),
-            "diagnostic_counts": routes, **result}
+            "diagnostic_counts": routes, **({"cache_hit": hit} if cache_db is not None else {}), **result}

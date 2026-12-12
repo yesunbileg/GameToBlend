@@ -153,3 +153,51 @@ def test_terrain_preview_rgb_survives_packing_reopen_and_an_alpha_zero_texel(tmp
         "vector_instead_of_point_uv": "Source base UV transform changed",
         "unexpected_uv_rotation": "Source base UV transform changed",
     }
+
+
+def test_reviewed_terrain_pass_maps_independent_uv2_red_layer():
+    from gametoblend.materials import reviewed_forward_pass
+
+    digest = "3f4ee8d3fd00dde886696d39411806a87c8000b08e2fdefd78225b9f63798ce2"
+    assert reviewed_forward_pass(TERRAIN, "2019.4.26f1", digest) == "wzterrain-forward-v1"
+    assert reviewed_forward_pass(TERRAIN, "2019.4.11f1", digest) is None
+    assert reviewed_forward_pass(TERRAIN, "2019.4.26f1", "0" * 64) is None
+    textures = {
+        "_MainTex": {"reference": [0, "1"], "scale": [1, 2], "offset": [0, 1]},
+        "_SecondTex": {"reference": [0, "2"], "scale": [2, 3], "offset": [.25, -.25]},
+        "_texcoord3": {"reference": None, "scale": [4, 5], "offset": [.5, .5]},
+    }
+
+    def resolve(slot, usage):
+        return {"image": slot + "-" + usage} | {k: textures[slot][k] for k in ("scale", "offset")}
+
+    result = plan_material(
+        "m", "Test", TERRAIN, "s", textures=textures, ints={}, floats={}, colors={"_StandaloneColor": [1] * 4},
+        keywords=[], render_queue=-1, preview=True, resolve_texture=resolve,
+        shader_properties=DECLARATIONS, shader_recipe=reviewed_forward_pass(TERRAIN, "2019.4.26f1", digest),
+    )
+    assert result["layer"] == {"texture_slot": "_SecondTex", "uv_map": "UV2", "channel": "red",
+                               "operation": "multiply", "texture": {"image": "_SecondTex-packed",
+                               "scale": [8, 15], "offset": [1.25, 1.25]}}
+    assert result["approximation"] and not result["approximation"]["unmapped_texture_slots"]
+    assert not result["retained_textures"]
+
+
+def test_reviewed_vertex_color_terrain_uses_second_texture_as_base():
+    from gametoblend.materials import reviewed_forward_pass
+
+    shader = TERRAIN + "VertexColor"
+    digest = "cac9518655ec27042dbf09b1dbfbb3e9c54e670db2c8b5d9249a864012c8ff90"
+    second = {"reference": [0, "1"], "scale": [2, 3], "offset": [-1, 1]}
+    result = plan_material(
+        "m", "Vertex color", shader, "s", textures={"_SecondTex": second}, floats={}, ints={},
+        colors={"_StandaloneColor": [.125, .5, .625, 1]}, keywords=[], render_queue=-1, preview=True,
+        resolve_texture=lambda _, usage: {"image": "base-" + usage, "scale": [2, 3], "offset": [-1, 1]},
+        shader_properties={"_SecondTex": 4, "_StandaloneColor": 0},
+        shader_recipe=reviewed_forward_pass(shader, "2019.4.26f1", digest),
+    )
+    assert result["uv_map"] == "UV2" and result["vertex_color"] == "UnityColor"
+    assert result["base"]["image"] == "base-packed"
+    assert result["approximation"]["vertex_color"] == "UnityColor"
+    assert not result["approximation"]["unmapped_texture_slots"]
+    assert "layer" not in result

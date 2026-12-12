@@ -94,6 +94,7 @@ import bpy
 root, temporary = sys.argv[sys.argv.index("--") + 1:]
 sys.path.insert(0, root)
 from gametoblend.blender_worker import assign_material, create_mesh, verify_material
+from tests.blender_render import set_probe_engine
 
 tmp = Path(temporary)
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -131,7 +132,7 @@ for spec in specs:
 
 scene = bpy.context.scene
 for engine in ("CYCLES", "BLENDER_EEVEE"):
-    scene.render.engine = engine
+    set_probe_engine(scene, engine)
     scene.cycles.samples = 4
     scene.eevee.taa_render_samples = 8
     scene.render.filepath = str(tmp / f"{engine}.png")

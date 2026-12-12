@@ -60,9 +60,12 @@ bpy.ops.export_scene.fbx(filepath=str(fbx), add_leaf_bones=False, bake_anim_use_
 def poses(rig, action):
     anim = rig.animation_data
     saved_action = anim.action
-    saved_slot = anim.action_slot
+    saved_slot = getattr(anim, "action_slot", None)
     anim.action = action
-    anim.action_slot = action.slots[0]
+    if hasattr(action, "slots"):
+        slot, = action.slots
+        assert slot.target_id_type == rig.id_type
+        anim.action_slot = slot
     result = []
     first, last = list(action.frame_range)
     for frame in (int(first), int((first + last) / 2), int(last)):
@@ -70,7 +73,7 @@ def poses(rig, action):
         matrix = rig.evaluated_get(bpy.context.evaluated_depsgraph_get()).pose.bones["Joint"].matrix
         result.extend(matrix.translation)
     anim.action = saved_action
-    if saved_action is not None:
+    if saved_action is not None and hasattr(saved_action, "slots"):
         anim.action_slot = saved_slot
     return result
 
@@ -111,6 +114,8 @@ for reopen in (True, False):
     assert {action.name for action in bpy.data.actions} == set(expected), (reopen, list(bpy.data.actions.keys()))
     rig = bpy.data.collections["Packaged"].objects["Rig"]
     assert rig.animation_data.action.name == initial
+    if hasattr(rig.animation_data.action, "slots"):
+        assert rig.animation_data.action_slot == rig.animation_data.action.slots[0]
     for action in bpy.data.actions:
         assert list(action.frame_range) == ranges[action.name], action.frame_range
         assert max(abs(a - b) for a, b in zip(poses(rig, action), expected[action.name], strict=True)) <= 2e-6
@@ -118,8 +123,10 @@ for reopen in (True, False):
     track, = anim.nla_tracks
     assert track.mute
     strip, = track.strips
-    assert strip.action.name != initial and strip.action_slot == strip.action.slots[0]
-    active, active_slot = anim.action, anim.action_slot
+    assert strip.action.name != initial
+    if hasattr(strip.action, "slots"):
+        assert strip.action_slot == strip.action.slots[0]
+    active, active_slot = anim.action, getattr(anim, "action_slot", None)
     anim.action = None
     track.mute = False
     scene = bpy.context.scene
@@ -132,12 +139,13 @@ for reopen in (True, False):
     assert max(abs(a - b) for a, b in zip(via_nla, expected[strip.action.name], strict=True)) <= 2e-6, via_nla
     track.mute = True
     anim.action = active
-    anim.action_slot = active_slot
+    if hasattr(active, "slots"):
+        anim.action_slot = active_slot
     print("FBX takes evaluated:", "reopen" if reopen else "Append", sorted(expected), flush=True)
 
 # An Action name or an otherwise compatible Slot does not prove an owner.
-unproven = bpy.data.actions.new("Rig|not-imported")
-unproven.slots.new("OBJECT", "Slot")
+unproven = rig.animation_data.action.copy()
+unproven.name = "Rig|not-imported"
 try:
     retain_fbx_takes(bpy.data.collections["Packaged"], {unproven}, {})
 except Hold as exc:

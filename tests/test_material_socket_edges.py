@@ -83,6 +83,25 @@ except Hold as exc:
     assert "muted" in str(exc)
 else:
     raise AssertionError("Material verification accepted the muted tint despite the measured color change")
+
+
+for failure in ("muted image", "disconnected active output"):
+    bpy.ops.wm.open_mainfile(filepath=str(scratch / "control.blend"), use_scripts=False)
+    modified = bpy.data.materials[name]
+    nodes = modified.node_tree.nodes
+    if failure == "muted image":
+        nodes["Source Base Texture"].mute = True
+    else:
+        nodes.new("ShaderNodeOutputMaterial").is_active_output = True
+    path = str(scratch / (failure + ".blend"))
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.open_mainfile(filepath=path, use_scripts=False)
+    try:
+        verify_material(bpy.data.materials[name], spec, images)
+    except Hold:
+        pass
+    else:
+        raise AssertionError(f"Material verification accepted {failure}")
 """
     result = subprocess.run(
         [str(required_blender), "-b", "--factory-startup", "--disable-autoexec", "-t", "1",

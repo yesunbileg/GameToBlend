@@ -2,12 +2,15 @@ import queue
 import subprocess
 import threading
 import tkinter as tk
+from collections import Counter
 from functools import partial
 from itertools import islice
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from .indexing import source_index
 from .isolation import blender_executable
+from .library import find_models
 from .pipeline import run
 
 _TITLE = "Unity → Blender"
@@ -22,7 +25,9 @@ def _summary(library, index):
         counts.append(f"INPUT {len(diagnostics)}")
     if recovery := index.get("recovery"):
         counts.append(f"RECOVERY {recovery['status']}")
-    return " · ".join(counts) + f"   |   {library}"
+    if index.get("cache_hit"):
+        counts.append("Кэш ашиглав")
+    return " · ".join(counts) + (f"   |   {library}" if library else "")
 
 
 def _run_conversion(events, convert):
@@ -46,7 +51,13 @@ def result_rows(index):
         reasons = entry.get("reasons", []) + entry.get("preview_reasons", [])
         for mapping in entry.get("material_approximations", []):
             reasons.extend(mapping.get("reasons", []))
-        details = " · ".join(dict.fromkeys(filter(None, [entry.get("file"), *reasons])))
+        variant = entry.get("variant", {})
+        identity = f"{variant['kind']} · {variant['image_count']} зураг · {entry['id'][:12]}" if variant else None
+        alternatives = entry.get("related_variants", []) + entry.get("held_variants", [])
+        related = f"{len(alternatives)} холбоотой хувилбар" if alternatives else None
+        for material in entry.get("material_approximations", []):
+            reasons.extend(f"{slot} → {error}" for slot, error in material.get("unretained_texture_slots", {}).items())
+        details = " · ".join(dict.fromkeys(filter(None, [identity, related, entry.get("file"), *reasons])))
         yield (entry["name"], entry["status"], details), entry
     for diagnostic in index.get("input_diagnostics", []):
         details = f"{diagnostic['reason']} · {diagnostic['code']}"
@@ -73,6 +84,8 @@ class Window(ttk.Frame):
         self.source_files = tk.StringVar()
         self.recovery = tk.BooleanVar()
         self.material_preview = tk.BooleanVar()
+        self.static_preview = tk.BooleanVar()
+        self.lookup_source = None
         self.status = tk.StringVar(value="Unity-ийн файл эсвэл хавтас сонго.")
         self.library = None
         self.entries = {}
@@ -99,9 +112,18 @@ class Window(ttk.Frame):
         self.start_button = ttk.Button(controls, text="Blender сан үүсгэх", command=self.start)
         self.start_button.pack(side="left")
         ttk.Checkbutton(controls, text="AssetStudio FBX экспорт", variable=self.recovery).pack(side="left", padx=12)
-        ttk.Checkbutton(controls, text="Ойролцоо material", variable=self.material_preview).pack(side="left")
+        ttk.Checkbutton(controls, text="Материалын ноорог", variable=self.material_preview).pack(side="left")
+        ttk.Checkbutton(controls, text="Статик ноорог", variable=self.static_preview).pack(side="left", padx=6)
         self.open_button = ttk.Button(controls, text="Гаралтын хавтас", state="disabled", command=self.open_folder)
         self.open_button.pack(side="right")
+
+        discovery = ttk.Frame(self)
+        discovery.grid(row=9, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        ttk.Button(discovery, text="Хувилбар хайх", command=self.discover).pack(side="left")
+        ttk.Button(discovery, text="Материал, зураг ашигласан моделууд",
+                   command=lambda: self.discover(owners=True)).pack(side="left", padx=6)
+        ttk.Button(discovery, text="Сонгосныг хөрвүүлэх", command=self.convert_selection).pack(side="left")
+        ttk.Button(discovery, text="Дэлгэрэнгүй", command=self.show_details).pack(side="left", padx=6)
 
         panel = ttk.Frame(self)
         panel.grid(row=7, column=0, columnspan=4, sticky="nsew")
@@ -136,7 +158,77 @@ class Window(ttk.Frame):
         if filename:
             self.source.set(filename)
 
-    def start(self):
+    def discover(self, owners=False):
+        if self.running:
+            return
+        source, query = self.source.get().strip(), self.only.get().strip()
+        if not source or (owners and not query):
+            messagebox.showinfo(_TITLE, "Эх файл сонгоно. Материал эсвэл зураг хайх нэрийг шүүлтэд бичнэ.", parent=self.root)
+            return
+
+        source_files = self.source_files.get().strip() or None
+        static_preview = self.static_preview.get()
+
+        def lookup(progress):
+            progress("Source index · UnityPy")
+            index = source_index(
+                source, owners=query if owners else None, material_preview=True,
+                source_files=source_files, cache_db=self.database, static_preview=static_preview,
+            )
+            if not owners:
+                index["entries"] = find_models(index["entries"], query)
+                index["summary"] = dict(Counter(entry["status"] for entry in index["entries"]))
+            return None, index
+
+        self.lookup_source = source
+        self.submit(lookup)
+
+    def selected_entry(self):
+        selected = self.tree.selection()
+        return self.entries.get(selected[0]) if selected else None
+
+    def convert_selection(self):
+        entry = self.selected_entry()
+        if not entry or entry.get("source", {}).get("class") != "GameObject":
+            return
+        if self.source.get().strip() != self.lookup_source:
+            messagebox.showinfo(_TITLE, "Эх файл солигдсон. Хувилбараа дахин хайна уу.", parent=self.root)
+            return
+        if entry.get("static_preview"):
+            self.static_preview.set(True)
+        self.start(asset_id=entry["id"])
+
+    def show_details(self):
+        entry = self.selected_entry()
+        if not entry:
+            return
+        details = tk.Toplevel(self.root)
+        details.title(entry.get("name", _TITLE))
+        view = tk.Text(details, width=100, height=20, wrap="word")
+        view.pack(expand=True, fill="both")
+        lines = [entry.get("name", ""), entry.get("id", ""), *entry.get("container", []),
+                 *entry.get("reasons", []), *entry.get("preview_reasons", [])]
+        if origin := entry.get("static_preview"):
+            lines.append(f"Эх загварын ID · {origin['source_id']}")
+        if uid := entry.get("static_preview_id"):
+            lines.append(f"Статик ноорог · {uid}")
+        if error := entry.get("static_preview_error"):
+            lines.append(f"Статик ноорог үүсээгүй · {error}")
+        for material in entry.get("material_approximations", []):
+            lines.append(f"{material['material']} · {material['shader']}")
+            lines.extend(material.get("reasons", []))
+        for match in entry.get("owner_matches", []):
+            lines.append(f"{match.get('renderer_path')} · {match['slot_index']} · "
+                         f"{match['name']} · {match.get('texture_slot', '')}")
+        for slot in entry.get("texture_slots", []):
+            lines.append(f"{slot['material']} · {slot['slot']} · {slot['result']} · "
+                         f"{slot.get('texture_id') or slot['pointer']} · {slot.get('error', '')}")
+        for match in entry.get("related_variants", []) + entry.get("held_variants", []):
+            lines.append(f"{match['kind']} · {match['status']} · {match['name']} · {match['id']} · " + " ".join(match["container"]))
+        view.insert("1.0", "\n".join(lines))
+        view.configure(state="disabled")
+
+    def start(self, *, asset_id=None):
         if self.running:
             return
         source, output, note = (item.get().strip() for item in (self.source, self.output, self.note))
@@ -145,11 +237,19 @@ class Window(ttk.Frame):
             return
         convert = partial(
             run, source, output, self.database, note,
-            only=self.only.get().strip() or None,
-            recovery=self.recovery.get(),
+            only=(self.only.get().strip() or None) if asset_id is None else None,
+            asset_id=asset_id,
+            recovery=self.recovery.get() if asset_id is None else False,
             material_preview=self.material_preview.get(),
+            static_preview=self.static_preview.get(),
             source_files=self.source_files.get().strip() or None,
         )
+        self.lookup_source = source
+        self.submit(convert)
+
+    def submit(self, convert):
+        if self.running:
+            return
         self.tree.delete(*self.tree.get_children())
         self.entries.clear()
         self.library = None
@@ -176,7 +276,7 @@ class Window(ttk.Frame):
                 messagebox.showerror(_TITLE, payload, parent=self.root)
                 continue
             self.library, index = payload
-            self.open_button.configure(state="normal")
+            self.open_button.configure(state="normal" if self.library else "disabled")
             self.pending_results = result_rows(index), _summary(self.library, index)
             self.status.set("Үр дүнгийн жагсаалтыг харуулж байна…")
         if self.pending_results is not None:

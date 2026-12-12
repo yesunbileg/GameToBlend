@@ -37,7 +37,7 @@ def test_incomplete_success_record_retries_next_recipe(tmp_path, monkeypatch, mi
         _, request, outcome = command[-3:]
         [job] = read(stage / request)
         calls.append(job["recipe"])
-        record = {"id": uid, "checks": ["geometry"], "file": blend.name, "preview": thumbnail.name,
+        record = {"id": uid, "checks": sorted(pipeline.required_checks({}, {})), "catalog": job["catalog"], "file": blend.name, "preview": thumbnail.name,
                   "hashes": {"blend": file_hash(blend), "preview": file_hash(thumbnail)}}
         if len(calls) == 1:
             record.pop(missing)
@@ -79,7 +79,7 @@ def test_invalid_candidate_pair_retries_qualified_recipe(tmp_path, monkeypatch, 
         _, request, result = argv[-3:]
         (job,) = json.loads((cwd / request).read_text())
         first = job["recipe"] == "pack-images-v1"
-        record = {"id": job["id"], "checks": ["geometry"], "provenance": {}, "hashes": {}}
+        record = {"id": job["id"], "checks": sorted(pipeline.required_checks({}, {})), "catalog": job["catalog"], "provenance": {}, "hashes": {}}
         for kind, field, extension in (("blend", "file", ".blend"), ("preview", "preview", ".png")):
             name = job["recipe"] + extension
             payload = name.encode()

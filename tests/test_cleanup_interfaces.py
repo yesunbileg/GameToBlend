@@ -7,7 +7,7 @@ from gametoblend import cli, gui
 
 
 @pytest.mark.parametrize(("command", "required", "default_timeout"), [
-    ("index", [], 120),
+    ("index", [], 900),
     ("run", ["--permission-note", "synthetic"], 900),
 ])
 def test_shared_cli_source_options_keep_types_and_defaults(command, required, default_timeout):

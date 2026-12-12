@@ -2,6 +2,7 @@ import ctypes
 import errno
 import itertools
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -12,9 +13,19 @@ from collections import Counter
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from time import perf_counter
+from zlib import error as CompressionError
 
 from . import __version__
 from .analyzer import analyze
+from .cache import SCENE_CODE as STREAMED_SCENE_CODE
+from .cache import (
+    remember_scenes,
+    reusable_publication,
+    scene_options,
+    source_fingerprint,
+    unchanged_source,
+)
 from .category_overrides import load_category_overrides
 from .common import (
     CATEGORIES,
@@ -31,6 +42,7 @@ from .common import (
 )
 from .isolation import PROJECT, TOOL_DIR, blender_executable, check_isolation, worker
 from .learning import METHODS, Experience, fingerprint, now
+from .library import annotate_variants
 from .unityfs_intake import REJECTED as UNITYFS_HEADER_REJECTED
 from .unityfs_intake import UNVERIFIED as UNITYFS_INTAKE_UNVERIFIED
 
@@ -44,7 +56,7 @@ HOLD_MESSAGES = {
     "source": "Source engine detected. No verified Source adapter is installed.",
     "unknown": "No supported engine signature was found.",
 }
-STREAMED_SCENE_CODE = "unsupported_unity_streamed_scene"
+BLENDER_BATCH_SIZE = 32
 CATALOG_NAMESPACE = uuid.UUID("afeb2301-a8fe-450e-ace1-738a5266d9d3")
 RECOVERY_MODEL = TOOL_DIR / "AssetStudioMod" / "AssetStudioModCLI"
 DECODER_PACKAGES = ("UnityPy", "Pillow", "PyYAML", "texture2ddecoder", "etcpak", "astc-encoder-py",
@@ -85,7 +97,8 @@ def revision():
 
 
 def catalogs(path):
-    ids = {name: str(uuid.uuid5(CATALOG_NAMESPACE, name)) for name in CATEGORIES}
+    paths = (*CATEGORIES, *(f"Preview/{name}" for name in CATEGORIES))
+    ids = {name: str(uuid.uuid5(CATALOG_NAMESPACE, name)) for name in paths}
     definitions = ["# Blender Asset Library Catalog Definition File", "VERSION 1", ""]
     definitions.extend(f"{uid}:{name}:{name}" for name, uid in ids.items())
     (path / "blender_assets.cats.txt").write_text("\n".join(definitions) + "\n", encoding="utf-8")
@@ -226,7 +239,48 @@ def install_outputs(entries, final, staging):
     return entries
 
 
-def compile_result_error(stage, evidence):
+BASE_CHECKS = frozenset({"asset_catalog", "preview", "preview_center", "source_graph", "material_slot_order",
+                         "packed_images", "live_material_graph", "collection_append"})
+_MAPPING_CHECKS = {
+    "diffuse_clamp": "diffuse_clamp_mapping",
+    "normal": "normal_mapping", "emission": "emission_mapping", "layer": "surface_layer_mapping",
+    "metallic": "metallic_red_channel", "roughness": "smoothness_alpha_channel", "opacity": "opacity_mapping",
+    "retained_texture_slots": "unmapped_source_textures", "vertex_color": "vertex_color_mapping",
+}
+_FBX_PROVENANCE = {"material_approximations", "material_bindings", "fbx_import", "fbx_timing",
+                   "fbx_action_bindings", "dependencies", "edges"}
+
+
+def required_checks(entry, provenance):
+    features = entry.get("features", {})
+    result = set(BASE_CHECKS)
+    if features.get("adapter") == "unitypackage-fbx":
+        result.add("fbx_import_preservation")
+        if provenance.get("fbx_action_bindings"):
+            result.add("fbx_action_owner_bindings")
+    else:
+        result.update(("geometry", "uv_layers", "material_mappings", "unity_transforms", "source_activation_state"))
+        if features.get("skin"):
+            result.update(("bind_pose", "skin_weights", "source_skin_deformation"))
+        if features.get("legacy_animation") or features.get("packed_animation"):
+            result.update(("action_binding", "action_keyframes", "curve_interpolation", "action_playback"))
+        if features.get("packed_animation"):
+            result.add("packed_clip_binding")
+        if features.get("uv_extra_components"):
+            result.add("source_uv_extra_components")
+        if features.get("static_preview") or entry.get("static_preview"):
+            result.add("static_preview_omissions")
+        if entry.get("lod_groups"):
+            result.update(("lod_source_metadata", "lod_static_visibility"))
+        if features.get("line_renderer"):
+            result.update(("line_width", "line_centerline", "line_color", "line_initial_visibility",
+                           "source_effect_properties"))
+    for material in [*entry.get("material_approximations", []), *provenance.get("material_approximations", [])]:
+        result.update(label for field, label in _MAPPING_CHECKS.items() if material.get(field))
+    return result
+
+
+def compile_result_error(stage, evidence, entry=None, catalog=None):
     """Only count a result as successful when both staged artifacts match."""
     error = evidence.get("error")
     if isinstance(error, str) and error.strip():
@@ -234,6 +288,20 @@ def compile_result_error(stage, evidence):
     checks = evidence.get("checks")
     if not isinstance(checks, list) or not checks or not all(isinstance(value, str) and value for value in checks):
         return "Blender worker did not report valid checks"
+    entry = {} if entry is None else entry
+    if "id" in entry and evidence.get("id") != entry["id"]:
+        return "Blender worker result has a different asset identity"
+    if catalog is not None and catalog != evidence.get("catalog"):
+        return "Blender worker result has a different catalog"
+    provenance = evidence.get("provenance", {})
+    fbx = entry.get("features", {}).get("adapter") == "unitypackage-fbx"
+    fields = _FBX_PROVENANCE if fbx else set()
+    if (not isinstance(provenance, dict) or provenance.keys() != fields
+            or fbx and not isinstance(provenance["material_approximations"], list)):
+        return "Blender worker returned invalid or incomplete provenance"
+    missing = required_checks(entry, provenance) - set(checks)
+    if missing:
+        return "Blender worker omitted required checks: " + ", ".join(sorted(missing))
     for name in ("file", "preview"):
         value = evidence.get(name)
         if not isinstance(value, str) or not value.strip():
@@ -265,27 +333,35 @@ def compile_assets(entries, stage, library, category_ids, experience, run_id, to
     attempts = []
     configs = {}
     interrupted = {}
+    ranked = {}
     for entry in queued:
         uid = entry["id"]
         key = fingerprint(entry["features"], tools, rev)
         methods = [recipe] if recipe else [method for method, settings in METHODS.items() if settings["baseline"]]
         if not recipe and experience is not None:
             try:
-                methods = experience.compatible(key, tools, rev)
+                if key not in ranked:
+                    ranked[key] = experience.compatible(key, tools, rev)
+                methods = ranked[key]
             except (OSError, sqlite3.Error) as exc:
                 warn_history(exc)
                 experience = None
         configs[uid] = (key, iter(methods))
         entry["attempts"] = []
     for batch_number in itertools.count(1):
-        active = []
-        jobs = []
+        active, deferred, jobs = [], [], []
         for entry in queued:
+            if len(jobs) == BLENDER_BATCH_SIZE:
+                deferred.append(entry)
+                continue
             uid = entry["id"]
             method = interrupted.pop(uid, None) or next(configs[uid][1], None)
             if method:
+                category = entry["category"]
+                if entry.get("preview_reasons") or entry.get("material_approximations"):
+                    category = f"Preview/{category}"
                 jobs.append({"id": uid, "spec": entry["spec"], "recipe": method,
-                             "catalog": category_ids[entry["category"]]})
+                             "catalog": category_ids[category]})
                 active.append(entry)
             else:
                 entry.update(hold_entry(entry, "No compatible recipe passed Blender validation",
@@ -303,8 +379,11 @@ def compile_assets(entries, stage, library, category_ids, experience, run_id, to
             stage, log, extras=(blender.parent,), timeout=timeout,
         )
         try:
-            results = {record["id"]: record for record in read(artifact(stage, result))}
-        except (ValueError, OSError):
+            records = read(artifact(stage, result))
+            results = {record["id"]: record for record in records}
+            if len(results) != len(records) or not results.keys() <= {job["id"] for job in jobs}:
+                results = {}
+        except (KeyError, TypeError, ValueError, OSError):
             results = {}
         try:
             current = read(artifact(stage, Path(result).with_suffix(".active"))) if status else None
@@ -313,7 +392,7 @@ def compile_assets(entries, stage, library, category_ids, experience, run_id, to
         if status and not results and current not in [job["id"] for job in jobs]:
             detail = log.read_text(errors="replace").strip()[-1200:]
             raise RuntimeError(f"Blender worker could not start a build (exit {status}). {detail}")
-        queued = []
+        queued = deferred
         after_interruption = False
         for entry, job in zip(active, jobs, strict=True):
             uid = entry["id"]
@@ -325,7 +404,7 @@ def compile_assets(entries, stage, library, category_ids, experience, run_id, to
             after_interruption |= uid == current
             evidence = results.get(uid) or {"error": f"Blender worker returned {status} before producing validation evidence"}
             log_ref = log.relative_to(library).as_posix()
-            failure = compile_result_error(stage, evidence)
+            failure = compile_result_error(stage, evidence, entry, job["catalog"])
             passed = failure is None
             detail = {"recipe": method, "checks": evidence["checks"], "log": log_ref} if passed else {
                 "recipe": method, "error": failure, "log": log_ref,
@@ -334,6 +413,7 @@ def compile_assets(entries, stage, library, category_ids, experience, run_id, to
             attempts.append((run_id, uid, configs[uid][0], method, "PASS" if passed else "FAIL", encode(detail)))
             if passed:
                 entry.update(evidence.get("provenance", {}))
+                entry["timings"] = evidence.get("timings", {})
                 preview = entry.get("preview_reasons") or entry.get("material_approximations")
                 entry.update(status="PREVIEW" if preview else "READY", recipe=method, qa=evidence["checks"],
                              candidate=evidence["file"], candidate_preview=evidence["preview"],
@@ -482,13 +562,19 @@ def _initialize_workspace(pending):
 
 
 def _extract_inputs(stage, library, source, root, probe, external, only, material_preview, timeout, progress,
-                    *, category_overrides=None):
+                    *, category_overrides=None, asset_id=None, scene_exclusions=None, static_preview=False):
     extras = (external,) if external else ()
     check_isolation(stage, source=root, extras=extras)
     request = {
         "files": probe["files"], "only": only, "selected_file": probe["selected_file"],
         "material_preview": material_preview, "source_files": str(external) if external else None,
     }
+    if asset_id:
+        request["asset_id"] = asset_id
+    if scene_exclusions:
+        request["scene_exclusions"] = scene_exclusions
+    if static_preview:
+        request["static_preview"] = True
     if category_overrides:
         request["category_overrides"] = category_overrides
     dump(stage / "input.json", request)
@@ -584,9 +670,15 @@ def validate_destinations(source, root, files, external, output, db, game_folder
 def run(
     source, output, db, permission, *, name=None, only=None, recovery=False, timeout=900,
     progress=print, recipe=None, material_preview=False, source_files=None, category_overrides=None,
+    asset_id=None, rebuild=False, static_preview=False,
 ):
+    started = perf_counter()
     if not permission or not permission.strip():
         raise ValueError("A permission note is required for the input files")
+    if timeout < 1:
+        raise ValueError("--timeout must be at least one second")
+    if asset_id is not None and (not re.fullmatch(r"[a-f0-9]{24}", asset_id) or only is not None or recovery):
+        raise ValueError("--asset-id requires one complete 24-digit lowercase hexadecimal ID without --only or --recovery")
     if recipe and recipe not in METHODS:
         raise ValueError("Unknown Blender recipe")
     override_path = Path(category_overrides).expanduser().resolve() if category_overrides is not None else None
@@ -594,6 +686,14 @@ def run(
     options = {"category_overrides": overrides} if overrides else {}
     source, root, probe = analyze(source)
     external = package_source_files(probe, source_files)
+    if static_preview:
+        if not probe["files"].get("unity-native"):
+            raise ValueError("--static-preview requires native Unity files")
+        options["static_preview"] = True
+    if asset_id:
+        if not probe["files"].get("unity-native"):
+            raise ValueError("--asset-id requires a native Unity GameObject")
+        options["asset_id"] = asset_id
     output = Path(output).expanduser().resolve()
     db = Path(db).expanduser().resolve()
     if override_path is not None and (db == override_path or db.is_file() and db.samefile(override_path)):
@@ -627,6 +727,22 @@ def run(
     except (OSError, sqlite3.Error) as exc:
         warn_history(exc)
         store = None
+    cache_context = [tools, str(game_folder), project_name, only, asset_id, recipe, material_preview, static_preview, overrides,
+                     permission.strip()]
+    cache_key = None
+    if not recovery and external is None and engine in ADAPTERS and store and not blender_error:
+        try:
+            source_key = source_fingerprint(source, root, probe, [rev, _toolchain_description("index")])
+            cache_key = data_hash([source_key, cache_context])
+            cached = None if rebuild else reusable_publication(game_folder, store.cached("publication", cache_key))
+            if not rebuild and not cached:
+                options.update(scene_options(store, source_key))
+        except (OSError, ValueError, sqlite3.Error, CompressionError) as exc:
+            progress(f"Could not reuse prior conversion: {error_text(exc)}")
+        else:
+            if cached:
+                progress(f"Reused verified library in {perf_counter() - started:.2f}s")
+                return cached
     with tempfile.TemporaryDirectory(prefix=".building-", dir=game_folder) as pending:
         staging, library, category_ids = _initialize_workspace(pending)
         config = probe["files"]
@@ -636,15 +752,22 @@ def run(
             "profile": {"permission_note": permission.strip(), "file_filter": only, "input": source.name, "files": config},
             "catalogs": category_ids,
         }
+        if asset_id:
+            index["profile"]["asset_id"] = asset_id
+        if static_preview:
+            index["profile"]["static_preview"] = True
         if external:
             index["profile"]["source_files"] = external.name
         if blender_error:
             index["toolchain_warnings"] = [blender_error]
         attempts = []
+        phase_seconds = index["phase_seconds"] = {}
         if engine in ADAPTERS:
+            extraction_started = perf_counter()
             extraction = _extract_inputs(
                 staging, library, source, root, probe, external, only, material_preview, timeout, progress, **options,
             )
+            phase_seconds["source_extraction"] = perf_counter() - extraction_started
             entries, scene_only = _record_extraction(index, extraction, source, probe, progress)
             if blender_error:
                 for entry in entries:
@@ -652,8 +775,10 @@ def run(
                         entry.update(hold_entry(entry, blender_error))
                         entry.pop("spec", None)
             else:
+                build_started = perf_counter()
                 attempts = compile_assets(entries, staging, library, category_ids, store, run_id, tools, rev, recipe,
                                           timeout, progress, warn_history)
+                phase_seconds["blender"] = perf_counter() - build_started
             if recovery and config.get("unity-native") and not scene_only:
                 index["recovery"] = _recover_admitted_fbx(
                     staging, library, root, probe["selected_file"], only, timeout, progress, extraction,
@@ -661,7 +786,11 @@ def run(
         else:
             entries = [issue_entry(engine, source.name, HOLD_MESSAGES[engine])]
             index["inventory"] = {}
+        publish_started = perf_counter()
+        annotate_variants(entries)
         install_outputs(entries, library, staging)
+        phase_seconds["publication"] = perf_counter() - publish_started
+        phase_seconds["elapsed"] = perf_counter() - started
         index["entries"] = entries
         counts = Counter(entry["status"] for entry in entries)
         index["summary"] = {status: counts[status] for status in ("READY", "FILE", "PREVIEW", "HOLD")}
@@ -674,7 +803,19 @@ def run(
     if store is not None:
         try:
             store.record(run_id, index, library_final, attempts)
-        except (OSError, sqlite3.Error) as exc:
+            if cache_key and not extraction["errors"] and unchanged_source(
+                source_key, source, root, probe, [revision(), _toolchain_description("index")],
+            ):
+                remember_scenes(store, source_key, extraction)
+                if (counts["READY"] or counts["PREVIEW"]) and not any(
+                    entry.get("attempts") and entry["status"] == "HOLD" for entry in entries
+                ):
+                    manifest = library_final / "asset_index.json"
+                    store.remember("publication", cache_key, {
+                        "manifest": manifest.relative_to(game_folder).as_posix(), "sha256": file_hash(manifest),
+                        "catalog_sha256": file_hash(library_final / "blender_assets.cats.txt"),
+                    })
+        except (OSError, ValueError, sqlite3.Error) as exc:
             progress(f"Library saved. Experience write failed: {error_text(exc)}")
     progress(" · ".join(f"{status} {count}" for status, count in index["summary"].items()))
     return library_final, index

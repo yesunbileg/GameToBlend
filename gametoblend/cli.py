@@ -30,6 +30,8 @@ def _source_files(parser):
 
 def _filter(parser):
     parser.add_argument("--only", help="Filter by asset name or Unity container path")
+    parser.add_argument("--static-preview", action="store_true",
+                        help="Enable native material previews and add separate static drafts for eligible HOLD roots")
 
 
 def _timeout(parser, default):
@@ -49,7 +51,9 @@ def parser():
     index.add_argument("--category-overrides", type=Path, help="JSON mapping exact asset IDs to 3D categories")
     index.add_argument("--material-preview", action="store_true", help="Include approximate material evidence")
     _filter(index)
-    _timeout(index, 120)
+    index.add_argument("--owners", help="Find native renderer owners of a texture or material name or source ID")
+    index.add_argument("--cache-db", type=Path, help="Reuse source discovery in a local experience database")
+    _timeout(index, 900)
     convert = cmd.add_parser("run", help="Build and verify a Blender asset library")
     convert.add_argument("source", type=Path)
     convert.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -57,6 +61,8 @@ def parser():
     convert.add_argument("--permission-note", required=True, help="Short note documenting permission to use the input")
     convert.add_argument("--name", help="Library name")
     _filter(convert)
+    convert.add_argument("--asset-id", help="Build one native GameObject by its full source ID")
+    convert.add_argument("--rebuild", action="store_true", help="Read all inputs and build fresh artifacts")
     _source_files(convert)
     convert.add_argument("--category-overrides", type=Path, help="JSON mapping exact asset IDs to 3D categories")
     convert.add_argument("--recovery", action="store_true", help="Also export AssetStudio FBX candidates into HOLD")
@@ -96,9 +102,15 @@ def main(argv=None):
             raise ValueError("--timeout must be at least one second")
         override_path = getattr(args, "category_overrides", None)
         options = {"category_overrides": override_path} if override_path is not None else {}
+        if getattr(args, "static_preview", False):
+            options["static_preview"] = True
         if args.command == "analyze":
             print_json(analyze(args.source)[2])
         elif args.command == "index":
+            if args.owners is not None:
+                options["owners"] = args.owners
+            if args.cache_db:
+                options["cache_db"] = args.cache_db
             report = source_index(args.source, args.only, args.timeout, source_files=args.source_files,
                                   material_preview=args.material_preview, **options)
             print_json(report)
@@ -106,6 +118,10 @@ def main(argv=None):
             if report.get("errors") and not any(summary.get(key) for key in ("SOURCE_PASS", "INDEXED")):
                 return 2
         elif args.command == "run":
+            if args.asset_id is not None:
+                options["asset_id"] = args.asset_id
+            if args.rebuild:
+                options["rebuild"] = True
             path, index = run(
                 args.source, args.output, args.db, args.permission_note, name=args.name,
                 only=args.only, recovery=args.recovery, timeout=args.timeout, material_preview=args.material_preview,

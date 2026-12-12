@@ -52,6 +52,7 @@ from mathutils import Vector
 project, results = map(Path, sys.argv[sys.argv.index("--") + 1:])
 sys.path.insert(0, str(project))
 from gametoblend.blender_worker import shadow_off_material
+from tests.blender_render import set_probe_engine
 
 # Exercise Blender shader helper with original synthetic geometry, not asset decoders.
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -120,10 +121,10 @@ light.data.energy = 3
 light.data.angle = 0
 light.rotation_euler = Vector((1,0,-1)).to_track_quat("-Z","Y").to_euler()
 def render(name):
-    scene.render.filepath = str(results / (scene.render.engine + "-" + name + ".png"))
+    scene.render.filepath = str(results / (engine + "-" + name + ".png"))
     bpy.ops.render.render(write_still=True)
 for engine in ("BLENDER_EEVEE", "CYCLES"):
-    scene.render.engine = engine
+    set_probe_engine(scene, engine)
     render("source-off")
     # Bypass the Off switch only in this comparison render, leaving camera shading intact.
     for slot in renderer.material_slots:
@@ -149,12 +150,19 @@ for engine in ("BLENDER_EEVEE", "CYCLES"):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert json.loads((tmp_path / "shadow.json").read_text()) == [[0, False, True, False]] * 2
+
+    def pixels(path):
+        with Image.open(path) as rendered:
+            rgba = rendered.convert("RGBA")
+            # get_flattened_data replaced getdata in Pillow 12.1.
+            return rgba.get_flattened_data() if hasattr(rgba, "get_flattened_data") else rgba.getdata()
+
     for engine in ("BLENDER_EEVEE", "CYCLES"):
-        off, on, camera = (Image.open(tmp_path / f"{engine}-{label}.png").convert("RGBA")
+        off, on, camera = (pixels(tmp_path / f"{engine}-{label}.png")
                            for label in ("source-off", "control-on", "source-camera"))
         # The source object remains visibly opaque even with its shadow rays disabled.
-        assert sum(alpha > 245 for _, _, _, alpha in camera.getdata()) > 60, engine
+        assert sum(alpha > 245 for _, _, _, alpha in camera) > 60, engine
         # The receiver, outside the caster silhouette, is darker only in the forced-On control.
-        differences = [sum(a[:3]) - sum(b[:3]) for a, b, mask in zip(
-            off.getdata(), on.getdata(), camera.getdata(), strict=True) if mask[3] == 0]
+        differences = [sum(a[:3]) - sum(b[:3]) for a, b, mask in zip(off, on, camera, strict=True)
+                       if mask[3] == 0]
         assert sum(diff > 100 for diff in differences) > 40, engine

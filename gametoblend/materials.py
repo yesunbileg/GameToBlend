@@ -3,6 +3,14 @@ import math
 
 from .common import Hold, error_text
 from .shader_culling import cull_mode_name
+from .shader_passes import (
+    SURFACE_PASSES,
+    SURFACE_PROPERTIES,
+    SURFACES,
+    compose_uv,
+    surface_cutout,
+    surface_uv,
+)
 
 SHADERS = {
     "Standard": ("_MainTex", "_Color", False),
@@ -32,17 +40,43 @@ AO_SHADOW = "Custom/AO shadow"
 WZ_CORE_WAR = "Custom/Standalone/WzCoreWar"
 # Do not expand by prefix: blinking, layered and transparent variants
 # require distinct source evidence and do not share this preview contract.
-WZ_CORE_WAR_SHADERS = {WZ_CORE_WAR, WZ_CORE_WAR + "NoFog"}
+WZ_CORE_WAR_AO = WZ_CORE_WAR + "AO"
+WZ_CORE_WAR_SHADERS = {WZ_CORE_WAR, WZ_CORE_WAR + "NoFog", WZ_CORE_WAR_AO}
 WZ_CORE_WAR_PROPERTIES = {
     "_MainTex": 4, "_StandaloneColor": 0, "_EmissivieTexture": 4,
     "_EmisColor": 0, "_EmissiveIntensity": 3,
 }
 WZ_TERRAIN = "Custom/Standalone/WzTerrain"
+WZ_TERRAIN_NIGHT = WZ_TERRAIN + "Night"
+WZ_TERRAIN_VERTEX = WZ_TERRAIN + "VertexColor"
 WZ_TERRAIN_PROPERTIES = {"_MainTex": 4, "_SecondTex": 4, "_StandaloneColor": 0}
 TYPED_PREVIEW_PROPERTIES = {
+    **SURFACE_PROPERTIES,
     **{name: WZ_CORE_WAR_PROPERTIES for name in WZ_CORE_WAR_SHADERS},
+    WZ_CORE_WAR_AO: WZ_CORE_WAR_PROPERTIES | {"_AO": 4, "_AOIntensity": 3},
     WZ_TERRAIN: WZ_TERRAIN_PROPERTIES,
+    WZ_TERRAIN_NIGHT: WZ_TERRAIN_PROPERTIES,
+    WZ_TERRAIN_VERTEX: {"_SecondTex": 4, "_StandaloneColor": 0},
 }
+
+
+# The reviewed serialized Shader objects include the complete pass, bindings and
+# compiled D3D11 programs. A similarly named shader does not qualify.
+_FORWARD_PASSES = {
+    **SURFACE_PASSES,
+    (WZ_CORE_WAR, "16fe9617da4d53deab56f7e0afc60afe4dc7e066e10298f3796af8a0f9dc202a"): "wzcorewar-forward-v1",
+    (WZ_CORE_WAR + "NoFog", "5abfbecfcbb3071f1418e77bca5133a4283a3cbc8b1863be1eddf278e59d0482"): "wzcorewar-nofog-forward-v1",
+    (WZ_CORE_WAR_AO, "6d92cac9f8b3fa9f858957353e10d3b364b9b6db166c49a9e3bb1d927bdcac89"): "wzcorewar-ao-forward-v1",
+    (WZ_TERRAIN, "3f4ee8d3fd00dde886696d39411806a87c8000b08e2fdefd78225b9f63798ce2"): "wzterrain-forward-v1",
+    (WZ_TERRAIN_NIGHT, "7c99f2adbbcd328f9607a129542f026fae703dde9ec0043d937f3176e8b8bfe9"): "wzterrain-night-forward-v1",
+    (WZ_TERRAIN_VERTEX, "cac9518655ec27042dbf09b1dbfbb3e9c54e670db2c8b5d9249a864012c8ff90"): "wzterrain-vertex-forward-v1",
+}
+
+
+def reviewed_forward_pass(name, version, source_hash):
+    if version == "2019.4.26f1":
+        return _FORWARD_PASSES.get((name, source_hash))
+    return None
 
 
 class UnsupportedAOShadow(Hold):
@@ -142,6 +176,7 @@ def _validate_saved_properties(label, floats, colors, textures):
 def plan_material(
     material_id, label, shader, shader_id, *, textures, floats, ints, colors, keywords,
     render_queue, preview, resolve_texture, shader_properties=None, shader_cull_default=_CULL_NOT_INSPECTED,
+    shader_recipe=None,
 ):
     _validate_saved_properties(label, floats, colors, textures)
     if shader == AO_SHADOW:
@@ -154,26 +189,44 @@ def plan_material(
     supported = shader in SHADERS
     texture_slot, color_slot, unlit = SHADERS.get(shader, (None, None, False))
     declarations = TYPED_PREVIEW_PROPERTIES.get(shader)
+    surface = SURFACES.get(shader_recipe) if preview else None
+    if surface and surface.name != shader:
+        raise Hold(f"Material {label!r}: reviewed pass does not belong to shader {shader!r}")
+    if shader in SURFACE_PROPERTIES and not surface:
+        declarations = None
+    if shader in {WZ_TERRAIN_NIGHT, WZ_TERRAIN_VERTEX} and shader_recipe is None:
+        declarations = None
     typed_preview = declarations is not None and declarations.items() <= (shader_properties or {}).items()
     wz_core_war = typed_preview and shader in WZ_CORE_WAR_SHADERS
-    wz_terrain = typed_preview and shader == WZ_TERRAIN
+    wz_terrain = typed_preview and shader in {WZ_TERRAIN, WZ_TERRAIN_NIGHT, WZ_TERRAIN_VERTEX}
+    vertex_terrain = typed_preview and shader == WZ_TERRAIN_VERTEX
+    vertex_color = vertex_terrain or (surface and surface.vertex_color)
     active = {key: slot for key, slot in textures.items() if slot["reference"] is not None}
     if preview and declarations is not None and not typed_preview:
         # Saved materials can contain stale slots from a previous shader.
         raise Hold(f"Material {label!r}: {shader.rsplit('/', 1)[-1]} preview requires verified shader property declarations")
-    if typed_preview:
-        texture_slot, color_slot = "_MainTex", "_StandaloneColor"
+    if surface:
+        texture_slot = "_MainTex" if surface.textured else None
+        color_slot, unlit = surface.tint, surface.unlit
+        if color_slot not in colors:
+            raise Hold(f"Material {label!r}: reviewed pass requires saved {color_slot}")
+    elif typed_preview:
+        texture_slot, color_slot = ("_SecondTex" if vertex_terrain else "_MainTex"), "_StandaloneColor"
     if preview and wz_terrain and (texture_slot not in active or color_slot not in colors):
-        raise Hold(f"Material {label!r}: WzTerrain preview requires saved _MainTex and _StandaloneColor")
+        raise Hold(f"Material {label!r}: WzTerrain preview requires saved {texture_slot} and _StandaloneColor")
     combined = floats | ints
     nonmetallic_workflow = urp_lit_nonmetallic_workflow(shader, combined, keywords)
     reasons = []
     cull = urp_culling(label, shader, floats, ints, shader_cull_default)
+    if surface:
+        cull = surface.cull
     directional_cull = cull in {"Front", "Back"}
-    if directional_cull:
+    if directional_cull and not surface:
         reasons.append(f"URP {shader.rsplit('/', 1)[-1]} _Cull {cull} requires review: only rendered surface visibility is mapped; "
                        "shadow/depth passes and Solid/Workbench are unverified")
-    if not supported:
+    if surface:
+        reasons.append(f"Static preview of {shader!r} using the reviewed D3D11 pass")
+    elif not supported:
         reasons.append(f"Unsupported shader {shader!r}")
     modes = ("_Surface", "_AlphaClip", "_SmoothnessTextureChannel")
     if shader != URP_LIT:
@@ -193,7 +246,7 @@ def plan_material(
         raise Hold(f"Material {label!r}: {reasons[0]}")
 
     emitter = normal = metallic_map = smoothness_map = None
-    approximation = None
+    approximation = layer = None
 
     def pbr_texture(slot, usage="color"):
         binding = resolve_texture(slot, usage) if usage != "color" else resolve_texture(slot)
@@ -210,11 +263,10 @@ def plan_material(
                 color_slot = resolve_property(label, "base color", BASE_COLOR, colors)
             if texture_slot not in active and color_slot not in colors:
                 raise Hold(f"Material {label!r} has no recognized base color or texture")
-        unlit = unlit and shader == URP_UNLIT
         mapped = {texture_slot}
         approximation = {"reasons": reasons, "base_texture_slot": texture_slot if texture_slot in active else None,
                          "color_property": color_slot if color_slot in colors else None}
-        if directional_cull:
+        if directional_cull or surface:
             approximation["cull"] = {"mode": cull, "scope": "rendered_surface_only"}
         if not supported and not typed_preview:
             approximation["mapping_scope"] = "heuristic_material_fallback"
@@ -225,31 +277,81 @@ def plan_material(
                 reasons.append("Opaque placeholder; authored render queue alone does not establish source opacity")
         if obsolete:
             approximation["ignored_obsolete_slots"] = sorted(obsolete)
-        if wz_terrain and "_SecondTex" in active:
-            reasons.append("WzTerrain _SecondTex layer blending and UV selection are unverified")
-        if not unlit and not wz_terrain and ((not supported and not wz_core_war) or "_EMISSION" in keywords):
-            glow = resolve_property(label, "emission tint", ("_EmisColor",) if wz_core_war else EMISSION_COLOR, colors)
-            if glow and any(colors[glow][:3]):
+        terrain_layer = wz_terrain and shader_recipe in {"wzterrain-forward-v1", "wzterrain-night-forward-v1"}
+        core_emission = wz_core_war and shader_recipe in {
+            "wzcorewar-forward-v1", "wzcorewar-nofog-forward-v1", "wzcorewar-ao-forward-v1",
+        }
+        if terrain_layer or vertex_terrain or core_emission or surface:
+            approximation["reviewed_forward_pass"] = shader_recipe
+            reasons.append("Texture sampling follows the reviewed D3D11 pass. "
+                           "Unity lighting and runtime appearance require review")
+        if shader_recipe == "wzblink-v1":
+            reasons.append("Emission shows peak intensity. Unity time-dependent blinking is omitted")
+        if shader_recipe in {"wzwind-v1", "wzwind-both-v1"}:
+            reasons.append("The preview uses the source mesh without runtime wind")
+        if surface and surface.ao:
+            reasons.append("Cubemap reflections and global environment lighting require Unity runtime evidence")
+        if vertex_color:
+            approximation["vertex_color"] = "UnityColor"
+        if vertex_terrain:
+            reasons.append("Runtime reflection probes in the terrain vertex-color pass require Unity evidence")
+        if wz_terrain and not vertex_terrain and "_SecondTex" in active:
+            if terrain_layer:
+                binding = resolve_texture("_SecondTex", "packed")
+                if not binding:
+                    raise Hold(f"Material {label!r}: missing _SecondTex for the reviewed terrain pass")
+                layer = {"texture_slot": "_SecondTex", "uv_map": "UV2", "channel": "red", "operation": "multiply",
+                         "texture": compose_uv(binding, textures.get("_texcoord3"))}
+                approximation["layer"] = {key: value for key, value in layer.items() if key != "texture"}
+                mapped.add("_SecondTex")
+            else:
+                reasons.append("WzTerrain _SecondTex layer blending and UV selection are unverified")
+        ao_slot = "_AOTexture" if surface and surface.ao else (
+            "_AO" if wz_core_war and shader_recipe == "wzcorewar-ao-forward-v1" else None
+        )
+        if ao_slot in active:
+            intensity = combined.get("_AOIntensity")
+            if intensity is not None and intensity > 0 and texture_slot in active:
+                binding = resolve_texture(ao_slot, "packed")
+                if not binding:
+                    raise Hold(f"Material {label!r}: missing {ao_slot} for the reviewed ambient occlusion pass")
+                layer = {"texture_slot": ao_slot, "uv_map": "UV1", "channel": "red", "operation": "multiply",
+                         "exponent": intensity, "texture": compose_uv(binding, textures.get("_texcoord2"))}
+                approximation["layer"] = {key: value for key, value in layer.items() if key != "texture"}
+                mapped.add(ao_slot)
+            else:
+                reasons.append("Reviewed AO mapping requires a base image and positive _AOIntensity")
+        custom_emission = wz_core_war or (surface and surface.emission)
+        use_emission = surface.emission if surface else (
+            core_emission or (not supported and not wz_core_war) or "_EMISSION" in keywords
+        )
+        if not unlit and not wz_terrain and use_emission:
+            glow = resolve_property(label, "emission tint", ("_EmisColor",) if custom_emission else EMISSION_COLOR, colors)
+            if glow and (any(colors[glow][:3]) or custom_emission and "_EmissivieTexture" in active):
                 # URP Lit samples the already-resolved HDR _EmissionColor.
                 # Its Inspector intensity controls do not multiply it in the shader.
                 strength = None if shader == URP_LIT else resolve_property(
                     label, "emission strength",
-                    ("_EmissiveIntensity",) if wz_core_war else EMISSION_STRENGTH, combined,
+                    ("_EmissiveIntensity",) if custom_emission else EMISSION_STRENGTH, combined,
                 )
                 emission_slot = resolve_property(label, "emission texture",
-                                                 ("_EmissivieTexture",) if wz_core_war else EMISSION_TEXTURE, active)
-                if wz_core_war and (not strength or not emission_slot):
-                    reasons.append("WzCoreWar emission requires the saved intensity and texture")
+                                                 ("_EmissivieTexture",) if custom_emission else EMISSION_TEXTURE, active)
+                if custom_emission and (not strength or not emission_slot):
+                    reasons.append(f"{shader.rsplit('/', 1)[-1]} emission requires the saved intensity and texture")
                 else:
                     # In this RGB preview, alpha is not connected. Keep it from
                     # dimming the sampled color via Blender's straight-alpha handling.
                     # The packed image variant preserves source bytes and color space.
-                    rgb_only = wz_core_war or (shader in PBR_VARIANTS and emission_slot == "_EmissionMap")
+                    rgb_only = custom_emission or (shader in PBR_VARIANTS and emission_slot == "_EmissionMap")
                     usage = "packed" if rgb_only else "color"
                     emitter = {
                         "color": colors[glow], "strength": combined.get(strength, 1),
                         "texture": pbr_texture(emission_slot, usage) if emission_slot else None,
                     }
+                    if surface:
+                        emitter["texture"] = surface_uv(surface, emitter["texture"], textures)
+                    elif core_emission:
+                        emitter["texture"] = compose_uv(emitter["texture"], textures.get("_texcoord"))
                     approximation["emission"] = {"color_property": glow, "texture_slot": emission_slot,
                                                   "strength_property": strength}
                     if rgb_only:
@@ -276,22 +378,32 @@ def plan_material(
     # zero alpha, including when the same alpha is used for a data channel.
     # Use the byte-preserving, channel-independent variant; cutout and
     # smoothness may still read its original Alpha output explicitly.
-    rgb_only_wz_preview = wz_core_war or wz_terrain
+    packed_preview = wz_core_war or wz_terrain or surface
     if texture_slot in active:
-        base = (resolve_texture(texture_slot, "packed") if supported or rgb_only_wz_preview
+        base = (resolve_texture(texture_slot, "packed") if supported or packed_preview
                 else resolve_texture(texture_slot))
     else:
         base = None
-    if approximation and rgb_only_wz_preview and base:
+    if approximation and packed_preview and base and not (surface and surface.cutout):
         approximation["base_texture_alpha"] = "not_sampled"
+    if surface and base:
+        base = surface_uv(surface, base, textures)
+    elif approximation and approximation.get("reviewed_forward_pass"):
+        base = compose_uv(base, textures.get("_texcoord3" if vertex_terrain else "_texcoord"))
     tint = colors.get(color_slot, WHITE)
     opacity = cutout_opacity(shader, combined, keywords, base, tint)
+    if surface and surface.cutout:
+        opacity = surface_cutout(surface, label, combined, tint, base)
+    if surface and surface.clamp:
+        if "_LambertWrapHack" not in combined:
+            raise Hold(f"Material {label!r}: reviewed pass requires saved _LambertWrapHack")
+        approximation["diffuse_clamp"] = {"scale": combined["_LambertWrapHack"], "min": .1, "max": 3.}
     if approximation:
         if opacity:
             approximation["opacity"] = {"mode": "cutout", "cutoff": opacity["cutoff"],
                                         "texture_slot": texture_slot if opacity["texture_alpha"] else None,
                                         "color_property": color_slot if color_slot in colors else None}
-        elif (tint[3] != 1 or any("ALPHA" in key or "TRANSPARENT" in key for key in keywords)
+        elif not surface and (tint[3] != 1 or any("ALPHA" in key or "TRANSPARENT" in key for key in keywords)
               or any(combined.get(key, 0) for key in ("_Mode", "_AlphaClip", "_Surface"))
               or render_queue is not None and render_queue >= 2450):
             reasons.append("Source opacity mode is outside the verified cutout mapping")
@@ -309,7 +421,12 @@ def plan_material(
                 "channel": "alpha", "scale_property": smoothness_map["scale_property"],
                 "scale": smoothness_map["scale"],
             }
-        approximation["unmapped_texture_slots"] = sorted(active.keys() - mapped - obsolete)
+        unmapped = sorted(active.keys() - mapped - obsolete)
+        approximation["unmapped_texture_slots"] = unmapped
+        if approximation.get("reviewed_forward_pass") and extra:
+            reasons.remove(f"Additional source slots: {', '.join(sorted(extra))}")
+            if unmapped:
+                reasons.append(f"Unmapped source slots: {', '.join(unmapped)}")
 
     retained = {}
     if approximation:
@@ -337,7 +454,12 @@ def plan_material(
         "base": base,
         "tint": tint, "metallic": 0 if typed_preview or nonmetallic_workflow else combined.get("_Metallic", 0),
         "roughness": 1 - smoothness,
-        "emission": emitter, "normal": normal, "metallic_map": metallic_map, "smoothness_map": smoothness_map,
+        "emission": emitter, "normal": normal, "metallic_map": metallic_map,
+        **({"layer": layer} if layer else {}),
+        **({"vertex_color": "UnityColor"} if vertex_color else {}),
+        **({"uv_map": "UV2"} if vertex_terrain else {}),
+        **({"diffuse_clamp": approximation["diffuse_clamp"]} if surface and surface.clamp else {}),
+        "smoothness_map": smoothness_map,
         "opacity": opacity,
         "cull": cull,
         "approximation": approximation, "retained_textures": retained,

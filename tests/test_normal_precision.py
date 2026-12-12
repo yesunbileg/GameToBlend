@@ -2,8 +2,6 @@
 import subprocess
 from pathlib import Path
 
-import pytest
-
 
 def test_recover_normal_encoding_without_relaxing_comparison(tmp_path, required_blender):
     blender = required_blender
@@ -14,13 +12,9 @@ import sys
 import bpy
 from mathutils import Vector
 
-if bpy.app.version < (5, 1, 2):
-    print("float corner normals unsupported")
-    sys.exit(0)
-
 repo, build = sys.argv[sys.argv.index("--") + 1:]
 sys.path.insert(0, repo)
-from gametoblend.blender_worker import axes, close_flat, create_mesh
+from gametoblend.blender_worker import axes, close_flat, create_mesh, verify_source_normals
 from gametoblend.common import Hold
 
 def spec(name, vertices, normals):
@@ -35,19 +29,32 @@ slender = spec(
      (0.9457936882972717, 0.3185197412967682, -0.06339956820011139)],
 )
 
-def assert_result(mesh):
+def assert_result(mesh, source, encoding):
+    verify_source_normals(mesh, source["normals"])
     assert mesh.has_custom_normals
-    assert mesh.attributes["custom_normal"].domain == "CORNER"
-    assert mesh.attributes["custom_normal"].data_type == "FLOAT_VECTOR"
+    # Blender 4.3 stores its legacy layer outside the generic attribute API.
+    if bpy.app.version >= (5, 1, 2) or "custom_normal" in mesh.attributes:
+        assert mesh.attributes["custom_normal"].domain == "CORNER"
+        assert mesh.attributes["custom_normal"].data_type == encoding
     assert list(mesh.polygons[0].vertices) == [0, 1, 2]
     for normal, loop in zip(mesh.corner_normals, mesh.loops, strict=True):
-        expected = Vector(axes(slender["normals"][loop.vertex_index])).normalized()
+        expected = Vector(axes(source["normals"][loop.vertex_index])).normalized()
         assert close_flat(normal.vector, expected, tol=0.0012)
 
-mesh = create_mesh(slender)
-assert_result(mesh)
-standard = spec("Standard", [(0,0,0), (1,0,0), (0,1,0)], [(0,0,1)] * 3)
-assert create_mesh(standard).attributes["custom_normal"].data_type == "INT16_2D"
+standard = spec("Standard", [(0,0,0), (1,0,0), (0,1,0)], [(0,0,1), (.6,0,.8), (0,.6,.8)])
+cases = [(standard, "INT16_2D")]
+if bpy.app.version >= (5, 1, 2):
+    cases.append((slender, "FLOAT_VECTOR"))
+else:
+    try:
+        create_mesh(slender)
+    except Hold as exc:
+        message = str(exc)
+        assert "Precision" in message and "corner 1 (vertex 1)" in message, message
+        assert "tolerance 0.0012" in message and bpy.app.version_string in message, message
+        assert "Blender 5.1.2 or newer" in message and "float corner normals" in message, message
+    else:
+        raise AssertionError("Accepted legacy normal encoding outside tolerance")
 
 for malformed in ([slender["normals"][0]], [(0, 0, 0)] * 3,
                   [(float("nan"), 1, 0)] * 3, [(1, 0)] * 3):
@@ -60,11 +67,15 @@ for malformed in ([slender["normals"][0]], [(0, 0, 0)] * 3,
 
 asset = bpy.data.collections.new("Precision")
 asset.asset_mark()
-asset.objects.link(bpy.data.objects.new("Precision", mesh))
+for source, encoding in cases:
+    mesh = create_mesh(source)
+    assert_result(mesh, source, encoding)
+    asset.objects.link(bpy.data.objects.new(source["name"], mesh))
 bpy.context.scene.collection.children.link(asset)
 bpy.ops.wm.save_as_mainfile(filepath=build)
 bpy.ops.wm.open_mainfile(filepath=build, use_scripts=False)
-assert_result(bpy.data.objects["Precision"].data)
+for source, encoding in cases:
+    assert_result(bpy.data.objects[source["name"]].data, source, encoding)
 bpy.ops.wm.read_factory_settings(use_empty=True)
 with bpy.data.libraries.load(build, link=False, assets_only=True) as (src, dst):
     assert "Precision" in src.collections
@@ -72,9 +83,16 @@ with bpy.data.libraries.load(build, link=False, assets_only=True) as (src, dst):
 asset, = dst.collections
 bpy.context.scene.collection.children.link(asset)
 bpy.context.view_layer.update()
-obj = asset.objects["Precision"]
-assert_result(obj.data)
-assert_result(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data)
+for source, encoding in cases:
+    obj = asset.objects[source["name"]]
+    assert_result(obj.data, source, encoding)
+    assert_result(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data, source, encoding)
+    try:
+        verify_source_normals(obj.data, [(1, 0, 0)] * 3)
+    except Hold as exc:
+        assert "Source vertex normals changed" in str(exc), str(exc)
+    else:
+        raise AssertionError("Accepted changed normals after Append")
 print("normal precision: reopened and appended without tolerance change")
 """)
     result = subprocess.run(
@@ -83,7 +101,5 @@ print("normal precision: reopened and appended without tolerance change")
          str(Path(__file__).resolve().parents[1]), str(tmp_path / "precision.blend")],
         capture_output=True, text=True, timeout=60,
     )
-    if result.returncode == 0 and "float corner normals unsupported" in result.stdout:
-        pytest.skip("Float custom normals fallback requires Blender 5.1.2")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "normal precision: reopened and appended" in result.stdout

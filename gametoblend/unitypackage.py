@@ -3,9 +3,10 @@ import hashlib
 import math
 import re
 import shutil
+import struct
 import tarfile
 from collections import Counter, defaultdict
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import yaml
 from PIL import Image
@@ -155,7 +156,8 @@ def open_package(path):
 
 class PackArchive:
     def __init__(self, path):
-        self.path = path
+        self.path = Path(path)
+        self.source = self._source_signature()
         self.assets = {}
         self.has_payload = set()
         self.sizes = {}
@@ -181,6 +183,10 @@ class PackArchive:
                 elif field == "asset":
                     self.has_payload.add(guid)
 
+    def _source_signature(self):
+        stat = self.path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
     @staticmethod
     def bounded_members(archive):
         # Streaming tar still has to pass over unselected member payloads.
@@ -198,22 +204,25 @@ class PackArchive:
                            f"at member {member.name!r}")
             yield member
 
-    def read_assets(self, selected, text_assets, files, *, digests=None):
+    def read_assets(self, selected, text_assets, files, *, digests=None, records=None):
         # Unity archives can place the GUID payload before its pathname.
-        # A second sequential pass avoids loading the entire archive into RAM.
-        records = {}
-        text_size = 0
+        # All passes share one text budget, including filtered dependencies.
+        if records is None:
+            records = {}
+        text_size = sum(len(data) for fields in records.values() for data in fields.values())
         seen = set()
         with open_package(self.path) as archive:
             for member in self.bounded_members(archive):
                 parts = MEMBER.fullmatch(member.name)
-                if not parts or parts[1].casefold() not in selected or parts[2] == "pathname":
+                if not parts:
                     continue
                 guid, field = parts[1].casefold(), parts[2]
                 key = guid, field
                 if not member.isfile() or key in seen or self.sizes.get(key) != member.size:
                     raise Hold(f"Package member {guid}/{field} changed between archive passes")
                 seen.add(key)
+                if guid not in selected or field == "pathname":
+                    continue
                 if guid in files and field == "asset":
                     with archive.extractfile(member) as handle, files[guid].open("wb") as out:
                         shutil.copyfileobj(handle, out)
@@ -229,6 +238,8 @@ class PackArchive:
                                    f"at {guid}/{field}")
                     with archive.extractfile(member) as handle:
                         records.setdefault(guid, {})[field] = handle.read()
+        if seen != self.sizes.keys() or self._source_signature() != self.source:
+            raise Hold("Package changed between archive passes")
         return records
 
     def require_text(self, records, guid, field):
@@ -282,9 +293,15 @@ class Materials:
         v = int(settings.get("wrapV", wrap))
         if u != v or u not in (0, 1):
             raise Hold(f"Texture GUID {guid} uses unsupported wrap settings")
+        filter_mode = int(settings.get("filterMode", 1))
+        if filter_mode not in {0, 1, 2}:
+            raise Hold(f"Texture GUID {guid} uses unknown filterMode={filter_mode}")
+        mipmaps_enabled = unity_switch(mipmaps.get("enableMipMap", 0))
+        if (filter_mode == 2 or mipmaps_enabled) and not self.preview:
+            raise Hold(f"Texture GUID {guid} requires a preview for Unity mip sampling")
         result = {
             "id": self.identity(guid), "name": path.stem, "wrap": u,
-            "filter": int(settings.get("filterMode", 1)), "color_space": int(srgb and not normal_type),
+            "filter": min(filter_mode, 1), "source_filter": filter_mode, "source_mipmaps": mipmaps_enabled, "color_space": int(srgb and not normal_type),
             "authored_normal": normal_type and not from_height, "flip_green": flip_green,
             "alpha_from_input": int(importer.get("alphaUsage", 1)) == 1,
         }
@@ -353,6 +370,7 @@ class Materials:
         if keywords is None:
             keywords = obj.get("m_ShaderKeywords") or []
         images = {}
+        sampling = set()
 
         def resolve_texture(slot, usage="color"):
             pointer = textures[slot]["reference"]
@@ -360,6 +378,8 @@ class Materials:
             if pointer["file_id"] != MAIN_TEXTURE_FILE_ID:
                 raise Hold(f"Texture slot {slot!r} GUID {target} FileID {pointer['file_id']} does not identify a supported main Texture2D")
             image = self.texture(target)
+            if image["source_mipmaps"] or image["source_filter"] == 2:
+                sampling.add(f"{slot}: Blender uses the base image; Unity mip sampling requires review")
             if usage == "normal" and not image["authored_normal"]:
                 return None
             if usage in {"normal", "packed"}:
@@ -375,6 +395,9 @@ class Materials:
             colors=colors, keywords=keywords.split() if isinstance(keywords, str) else keywords,
             render_queue=int(obj.get("m_CustomRenderQueue", -1)), preview=self.preview, resolve_texture=resolve_texture,
         )
+        if sampling:
+            spec["approximation"] = spec["approximation"] or {"reasons": []}
+            spec["approximation"]["reasons"].extend(sorted(sampling))
         return {"spec": spec, "source": self.reference(guid, "Material"),
                 "images": images, "dependencies": references, "edges": edges}
 
@@ -439,13 +462,13 @@ def _asset_entry(converter, guid, path, kind, category):
     return {"id": ref["id"], "name": path.stem, "source": ref, "category": category, "container": [str(path)]}
 
 
-def _material_entries(converter, selected):
+def _material_entries(converter, selected, material_guids=None):
     archive = converter.package
     library = defaultdict(list)
     entries = []
 
     for guid, path in sorted(archive.assets.items()):
-        if path.suffix.casefold() != ".mat":
+        if path.suffix.casefold() != ".mat" or material_guids is not None and guid not in material_guids:
             continue
         entry = _asset_entry(converter, guid, path, "Material", "Objects")
         try:
@@ -586,6 +609,112 @@ def _model_entries(converter, model_groups, missing_models, model_orders, digest
     return entries
 
 
+def _fbx_material_names(path):
+    """Read only names in the Objects table of a binary FBX. Unknown layouts fall back."""
+    with path.open("rb") as stream:
+        size = path.stat().st_size
+        if stream.read(23) != b"Kaydara FBX Binary  \x00\x1a\x00":
+            raise ValueError("Unknown FBX header")
+        version, = struct.unpack("<I", stream.read(4))
+        if not 7100 <= version <= 7800:
+            raise ValueError("Unknown FBX version")
+        header = struct.Struct("<QQQB" if version >= 7500 else "<IIIB")
+        names = set()
+        found = False
+
+        def nodes(limit):
+            for _ in range(MAX_TAR_HEADERS):
+                start = stream.tell()
+                if start == limit:
+                    return
+                end, count, length, name_size = header.unpack(stream.read(header.size))
+                if end == count == length == name_size == 0:
+                    return
+                name = stream.read(name_size)
+                if not start < stream.tell() <= stream.tell() + length <= end <= limit:
+                    raise ValueError("Invalid FBX node bounds")
+                yield name, stream.tell() + length, end, count
+                stream.seek(end)
+            raise ValueError("Too many FBX nodes")
+
+        for tag, children, end, _ in nodes(size):
+            if tag != b"Objects":
+                continue
+            if found:
+                raise ValueError("Multiple FBX Objects tables")
+            found = True
+            stream.seek(children)
+            for name, properties_end, _, count in nodes(end):
+                if name != b"Material":
+                    continue
+                uid_type = stream.read(1)
+                if count < 2 or uid_type not in {b"I", b"L"}:
+                    raise ValueError("Unknown FBX material identifier")
+                stream.read(8 if uid_type == b"L" else 4)
+                if stream.read(1) != b"S":
+                    raise ValueError("Unknown FBX material name")
+                length, = struct.unpack("<I", stream.read(4))
+                if length > 1024 or stream.tell() + length > properties_end:
+                    raise ValueError("Invalid FBX material name length")
+                label, sep, kind = stream.read(length).partition(b"\x00\x01")
+                if not sep or kind != b"Material" or not label or len(label) > 63:
+                    raise ValueError("Unknown FBX material name")
+                label = label.decode("utf-8")
+                if label in names:
+                    raise ValueError("Duplicate FBX material name")
+                names.add(label)
+        if not found:
+            raise ValueError("Missing FBX Objects table")
+        return names
+
+
+def _filtered_materials(converter, selected, model_groups, model_orders):
+    labels = set()
+    all_models = False
+    for sources in model_groups.values():
+        for guid, path, local in sources:
+            try:
+                local = converter.extracted.get(guid) if guid else local
+                if local is None:
+                    raise ValueError("Unavailable FBX payload")
+                labels.update(_fbx_material_names(local))
+            except (OSError, ValueError, struct.error):
+                all_models = True
+            source = model_orders[bool(guid)]
+            for (prefab, _mesh), slots in source[1].items():
+                if prefab == path.stem:
+                    for label in slots:
+                        labels.add(label)
+                        if label.endswith(")") and " (" in label:
+                            labels.add(label.rsplit(" (", 1)[0])
+    rows = {}
+    selected_names = set()
+    for guid, path in converter.package.assets.items():
+        if path.suffix.casefold() != ".mat":
+            continue
+        try:
+            obj = converter.material_record(guid)
+            name = str(obj.get("m_Name") or path.stem)
+        except (ValueError, KeyError, OSError, AttributeError, TypeError, yaml.YAMLError):
+            obj, name = {}, path.stem
+        rows[guid] = (name, obj)
+        if selected(path) or selected(name):
+            selected_names.add(name)
+    selected_names.update(labels)
+    guids = {guid for guid, (name, _) in rows.items() if all_models or name in selected_names}
+    textures = set()
+    for guid in guids:
+        try:
+            for slot in properties(rows[guid][1].get("m_SavedProperties", {}).get("m_TexEnvs")).values():
+                texture = (slot.get("m_Texture") or {}).get("guid")
+                if texture:
+                    textures.add(str(texture).casefold())
+        except (ValueError, TypeError, AttributeError):
+            # Normal material planning reports invalid serialized properties.
+            continue
+    return guids, textures
+
+
 def prepare(root, staging, relative, *, external=None, only=None, index_only=False, preview=False,
             category_overrides=None):
     archive = PackArchive(root / relative)
@@ -619,14 +748,22 @@ def prepare(root, staging, relative, *, external=None, only=None, index_only=Fal
         for guid in wanted:
             path = archive.assets[guid]
             suffix = path.suffix.casefold()
-            if suffix in TEXTURE_TYPES or suffix == ".fbx" and guid in candidate_guids:
+            if (not term and suffix in TEXTURE_TYPES) or suffix == ".fbx" and guid in candidate_guids:
                 extracted[guid] = raw / (guid + suffix)
     text_assets = {guid for guid in wanted if archive.assets[guid].suffix.casefold() in {".mat", ".shader"}}
     records = archive.read_assets(wanted, text_assets | set(internal_lists), extracted, digests=digests)
 
     model_orders = _material_orders(archive, records, embedded, lists, internal_lists, external)
     converter = Materials(archive, relative, records, extracted, staging, index_only, preview)
-    entries, library = _material_entries(converter, selected)
+    material_guids = None
+    if term and not index_only:
+        material_guids, textures = _filtered_materials(converter, selected, model_groups, model_orders)
+        needed = {guid: raw / (guid + path.suffix.casefold()) for guid, path in archive.assets.items()
+                  if path.suffix.casefold() in TEXTURE_TYPES and (guid in textures or selected(path))}
+        if needed:
+            archive.read_assets(set(needed), set(), needed, records=records)
+            extracted.update(needed)
+    entries, library = _material_entries(converter, selected, material_guids)
     entries.extend(_texture_entries(converter, selected))
 
     library_path = cache / "materials.json"

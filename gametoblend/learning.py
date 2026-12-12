@@ -3,6 +3,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from zlib import compress, decompress
 
 from .common import data_hash, encode, read
 
@@ -45,12 +46,45 @@ class Experience:
                     detail TEXT NOT NULL,
                     PRIMARY KEY (run_id, asset_id, method)
                 );
+                CREATE TABLE IF NOT EXISTS publication (
+                    run_id TEXT NOT NULL,
+                    asset_id TEXT NOT NULL,
+                    disposition TEXT NOT NULL,
+                    evidence TEXT NOT NULL,
+                    PRIMARY KEY (run_id, asset_id)
+                );
+                CREATE TABLE IF NOT EXISTS reuse (
+                    scope TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    touched TEXT NOT NULL,
+                    PRIMARY KEY (scope, fingerprint)
+                );
                 CREATE INDEX IF NOT EXISTS attempt_rank
                     ON attempts (fingerprint, method);
             """)
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=15)
+
+    def cached(self, scope, key):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT value FROM reuse WHERE scope = ? AND fingerprint = ?", (scope, key)).fetchone()
+        if row is None:
+            return None
+        value, = row
+        return json.loads(decompress(value) if isinstance(value, bytes) else value)
+
+    def remember(self, scope, key, value):
+        content = encode(value)
+        if scope == "source-index":
+            content = compress(content.encode("utf-8"), level=1)
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO reuse VALUES (?, ?, ?, ?)", (scope, key, content, now()))
+            # Keep bounded history per cache type, independent of conversion evidence.
+            db.execute("""DELETE FROM reuse WHERE scope = ? AND fingerprint IN (
+                SELECT fingerprint FROM reuse WHERE scope = ? ORDER BY touched DESC, rowid DESC LIMIT -1 OFFSET ?
+            )""", (scope, scope, 4 if scope == "source-index" else 128))
 
     def qualify(self, toolchain, revision, evidence):
         with closing(self.connect()) as db, db:
@@ -81,6 +115,14 @@ class Experience:
             db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)",
                        (run_id, index["engine"], str(path), encode(index["profile"]), now()))
             db.executemany("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?)", attempts)
+            db.executemany("INSERT INTO publication VALUES (?, ?, ?, ?)", [
+                (run_id, entry["id"], entry["status"], encode({
+                    "checks": entry.get("qa", []), "timings": entry.get("timings", {}),
+                    "reasons": entry.get("reasons", []),
+                    "shader_approximations": entry.get("material_approximations", []),
+                }))
+                for entry in index.get("entries", []) if entry.get("variant")
+            ])
 
     def inspect(self):
         with closing(self.connect()) as db, db:
@@ -92,6 +134,9 @@ class Experience:
                         "SELECT method, revision, toolchain, tested_at, evidence FROM qualifications ORDER BY method"
                     )
                 ],
+                "publication_outcomes": dict(db.execute(
+                    "SELECT disposition, COUNT(*) FROM publication GROUP BY disposition ORDER BY disposition"
+                )),
                 "outcomes": [
                     {"method": method, "outcome": outcome, "count": count} for method, outcome, count in db.execute(
                         "SELECT method, outcome, COUNT(*) FROM attempts GROUP BY method, outcome ORDER BY method, outcome"
