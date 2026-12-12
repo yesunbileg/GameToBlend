@@ -1,38 +1,56 @@
-# GameToBlend Creator Library handoff
+# GameToBlend · Creator Library
 
-## What is complete
+[Дараагийн агент руу шууд хуулж өгөх промпт, дараалал ба командууд](docs/next-agent-prompt.md)
 
-The Creator Library branch has been retested from `6a991a1`. This follow-up fixes a false HOLD that affected static previews with distant, nonuniformly scaled parents. The validator now checks the mesh's authored local basis and parent inverse rather than reconstructing its local transform from evaluated world matrices. It still requires identity and does not relax tolerances. A regression test covers the case.
+2026-12-12 UTC · `cloud/creator-library-20261212` · хөрвүүлэгчийн `revision()` утга `49e5ed7dbe88747f21e3`
 
-- **Blender 5.3.1:** 823 tests and 10 subtests passed in the isolated cloud QA copy, including 126 focused tests. The unmodified branch passed 822 tests and 10 subtests in that same setup before the fix.
-- **Runner limitation:** the stock runner cannot create its isolated network namespace on this cloud host (`NETLINK_ROUTE` permission denied). The passing QA used a read-only source mount and a socket-denying sandbox in a separate copy. No isolation changes are included in this commit.
-- **Packaging:** Ruff, wheel/sdist build, and a clean wheel install with CLI smoke passed.
-- **Source reindex:** 5,011 original roots, 4,220 SOURCE_PASS, 791 HOLD, and zero extraction errors. An additional 366 static drafts passed source checks; that is not Blender certification.
-- **Real-source smoke:** two cellar alternates, `GenericTerrain_A_HouseWithCellar` and `GenericTerrain_B_RocksAndCellar`, now reach PREVIEW. Both passed scripts-off Blender 5.3.1 reopen and fresh Collection Append. The original prefab dispositions remain unchanged.
+## Юу өөрчлөгдсөн бэ
 
-## How to resume
+- Хүссэн загвар бүрийн бүтэн ID-г давтан өгч нэг удаагийн уншилтаар багц хөрвүүлнэ. Давхардсан ID-г нэгтгэнэ. Нэг ID алга бол бусдын үр дүнг хадгалж, дутуу сонголтын тайлан гаргана.
+- Нэг submesh-ийн материал алдаатай байсан ч бусад байрлалыг шалгана. `renderer_slot_errors` нь renderer-ийн зам, байрлал, материалыг заана. UV дутсан хэрэглээг `missing_uv_renderers`-ээр олно. Зөвхөн хадгалсан зургийг холбогдсон зургийн тоонд оруулахгүй.
+- Статик ноорог үүсгэхэд салбарын төгсгөлд байрласан, зөвхөн процедурын AO сүүдэр зурдаг туслах renderer-ийг орхиж болно. Скриптийн дотоод өгөгдлийг задлахгүй. Орхисон компонент бүр болон шалтгааныг хадгална. Өөр материал, LOD эсвэл ясны хамааралтай эргэлзээтэй тохиолдолд шалгалтыг үргэлжлүүлнэ.
+- Blender устгадаг давхар гурвалжнуудыг статик ноорогт тусдаа оройгоор дүрслэв. Чиглэл, материалын байрлал, UV, жин, хэлбэрийн өөрчлөлтийг хадгалж, эх индексийг `UnitySourceVertex`-д бичнэ. Нормалын дөрөв дэх утга зөвхөн тэг байвал `UnityNormalW`-д хадгална.
+- Ясны ижил харьцаатай эерэг масштабыг эх Transform-ийн дэд объектод тусгаж, анхны bind матриц болон гажилтыг шалгана. Shear, тольдолт, тэнхлэг бүрт өөр масштабтай bind-ийг зөвшөөрөхгүй. Mesh-ийн эцэг, local basis, parent inverse, world matrix болон харагдацыг хамтад нь шалгана.
+- Шалгалтын шаардлагыг эцсийн материал, хөдөлгөөн, харагдац, геометрээс гаргана. Дутуу нотолгоотой гаралтыг нийтлэхгүй. `scripts/verify_static_previews.py` нь ID, эх HOLD тайлан, орхисон зүйлс, Blender шалгалтууд, файл болон жижиг зургийн SHA-256-г дахин тулгана.
 
-Use Linux x86-64, Python 3.12, uv, bubblewrap, and Blender 5.3.1 (build `6dba84d904e6`). Keep the supplied Unity source and all derived samples private. No source files or Blender assets are included in this follow-up.
+## Бодит эхийн шалгалт
+
+`Source/mognol` · [Source-ийн шалгасан commit](https://github.com/yesunbileg/Source/tree/7434ed26b262e759e3f68fed759dfc77f2ca73c0/mognol) · 74 native файл · 3 resource. Эх репог өөрчлөөгүй. Тоглоомыг ажиллуулаагүй.
+
+| Хэмжилт | Үр дүн |
+| --- | --- |
+| `--static-preview` индекс, 5,011 эх загвар | 4,200 SOURCE_PASS, 811 HOLD, уншилтын алдаа 0 |
+| SOURCE_PASS дотор | 2,227 анхааруулгагүй, 1,973 хянах материал эсвэл өөр хязгаарлалттай. Бүх 4,200 загварыг Blender дээр хөрвүүлээгүй. |
+| Шинээр эрт илрүүлсэн алдаа | Өмнө SOURCE_PASS байсан 20 загварт давхар гурвалжин илэрсэн. 9 нь тусдаа ноорогтой. Үлдсэн 11-д эх нормал байхгүй. |
+| Статик ноорогт тэнцсэн эх | 811 HOLD-оос 535. Өмнөх 366 ID бүгд багтсан. 160 нь скрипттэй сүүдрийн туслах хавтан бүхий загвар. |
+| Материалын орхилт | 41 ноорогт UV2, 49-д оройн өнгө дутав. 16 ноорогт давхар гурвалжны оройг салгасан. Эдгээр тоо давхцана. |
+| Ноороггүй 276 эх | Эхний саадаар 123 нь сэргээх mesh-гүй, 84 нь CanvasRenderer, 14 нь ShadowsOnly, 11 нь нормалгүй давхар гурвалжинтай. Үлдсэн 44 нь бусад шалтгаантай. |
+| Texture2D | 506 INDEXED. 5 RGBA32, 1 Alpha8 бичлэг тус бүр 0×0, 0 байт, stream-гүй. Шалгасан загваруудаас эдгээр зургаанд холбогдсон эх илрээгүй. |
+| Scene | 48 багцад `m_IsStreamedSceneAssetBundle`-ийн нэг утга тодорхойгүй, нөгөө нь true. Эзэмшил батлагдаагүй тул бүгдийг `mixed_unverified` гэж бүртгэж хассан. |
+| Хувилбар хайх | 1,511 FBX-д ижил mesh бүрдэлтэй 1,617 холбоо олдсон. Бүх 9,555 жагсаалтын мөр болон индексийн тайлбар үүсгэх кодыг шалгасан. GUI-г хэрэглэгчтэй туршаагүй. |
+| Corn, Pumpkin, Tomato | 3 зураггүй FBX READY, тус бүр 2 зураг холбосон 3 prefab PREVIEW. Зургаа бүгдийг хадгалж дахин нээгээд цэвэр сценд Append хийсэн. |
+
+## Хурд
+
+Энэ орчинд том багцын шалгалт зэрэг явагдаж байсан тул хугацаа нь тухайн ажиллуулалтын хэмжилт юм.
+
+- 5,011 эх загварын бүрэн индекс эхний удаа 260.01 секунд, кэш ашиглахад 5.32 секунд. Хоёр удаад эх болон нооргийн тоо ижил байв.
+- Зургаан ургамлын эхний багц 83.66 секунд. Эхийг уншихад 72.86, Blender дээр 8.50 секунд зарцуулсан. Ижил ID-уудын дарааллыг сольж 10 удаа давтахад медиан 0.81 секунд. Ижил сан, ижил тайлан буцсан. Дахин задлах, Blender build хийх оролдлогыг алдаа болгох хяналт нэг ч удаа ажиллаагүй.
+- Эх өөрчлөгдөх, нэмэлт файл үүсэх, кэш гэмтэх, хэрэглэгч гаралтаа засах, `--rebuild` сонгох үеийн тестүүд `tests/test_verified_reuse.py`-д бий.
+
+## Шинэ орчин
+
+Linux x86-64, Python 3.12.14, uv, Bubblewrap, UnityPy 1.25.4, Blender 5.3.1 (`6dba84d904e6`). Энэ удаа стандарт тусгаарлагдсан worker ажилласан. AssetStudioMod болон AssetRipper суулгаагүй. Blender 4.3.2, 5.3.0 дээр энэ хувилбарыг давтан шалгаагүй.
+
+Хоёр репо байгаа бол Git-ийн шинэ өөрчлөлтүүдээ хадгалж, GameToBlend дотроос салбараа шалга. `main` салбарт нэгтгээгүй. Тусдаа клон хэрэгтэй бол дараах командыг ашиглана.
 
 ```bash
-git fetch origin
-git switch cloud/creator-library-20261212
-git pull --ff-only
+git clone --branch cloud/creator-library-20261212 https://github.com/yesunbileg/GameToBlend.git
+cd GameToBlend
 ./bin/setup
-export GAMETOBLEND_BLENDER=/absolute/path/to/blender
 ./bin/gametoblend tools
-.venv/bin/python -m pytest -q tests/test_static_preview.py \
-  tests/test_texture_precision.py tests/test_native_payload_integrity.py \
-  tests/test_source_graph_relative_paths.py tests/test_verified_reuse.py
-.venv/bin/ruff check gametoblend tests
-git diff --check
-.venv/bin/python -m pytest -q
 ```
 
-## What is still open
+`Source/mognol`-ийн зөвшөөрөлтэй локал замыг ашигла. Өмнөх VM-ийн түр хавтас болон ZIP шаардлагагүй. Бодит эх, кэш, хувийн тайлан, үүсгэсэн Blender санг Git-д оруулаагүй. Шейдерийн харагдац, гэрэл, салхи, эффект, runtime хөдөлгөөнийг ижил Unity лавлагаатай тулгаагүй тул эдгээрийн нийцэл нээлттэй хэвээр.
 
-1. Validate the 366 static drafts in bounded batches with scripts-off reopen and clean Append. Verify source IDs and packed textures; retain separately reported omissions and original HOLD entries.
-2. Investigate excluded mixed bundles and empty textures. Check mixed renderers, shadow planes, animation, lighting, VFX and vertex colors. Don't invent missing bindings or convert PREVIEW to READY on the strength of a source index.
-3. Check Unity references for runtime shaders, reflections, blinking and wind before claiming parity. Recheck cold/warm speed and source-change cache invalidation separately.
-
-The [previous handoff and historical logs](https://github.com/yesunbileg/GameToBlend/blob/6a991a18aacfb879fe8db728cf59cd864970f47f/HANDOFF.md) remain in Git history.
+[Өмнөх шалгалт](https://github.com/yesunbileg/GameToBlend/blob/69aab186c012f4ad25568ba1252581c0ed8dc4af/HANDOFF.md) · [Анхны шилжүүлгийн түүх, тестийн бүртгэл](https://github.com/yesunbileg/GameToBlend/blob/6a991a18aacfb879fe8db728cf59cd864970f47f/HANDOFF.md)

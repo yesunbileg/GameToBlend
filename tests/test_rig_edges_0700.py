@@ -2,8 +2,11 @@
 import subprocess
 from pathlib import Path
 
+import pytest
 
-def test_native_skin_reopens_appends_and_rejects_disabled_deformation(tmp_path, required_blender):
+
+@pytest.mark.parametrize("scale", [1., .01, 100.])
+def test_native_skin_reopens_appends_and_rejects_disabled_deformation(tmp_path, required_blender, scale):
     script = tmp_path / "native_skin.py"
     script.write_text(r'''
 from pathlib import Path
@@ -11,8 +14,9 @@ import sys
 
 import bpy
 from mathutils import Matrix
-sys.path.insert(0, sys.argv[-1])
-from gametoblend.blender_worker import create_skin, tag, verify_skin
+sys.path.insert(0, sys.argv[-2])
+scale = float(sys.argv[-1])
+from gametoblend.blender_worker import bind_frame, create_skin, tag, verify_skin
 from gametoblend.common import Hold
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -27,6 +31,15 @@ for uid in ("root", "bone_left", "bone_right"):
         node.parent = nodes["bone_left" if uid == "bone_right" else "root"]
     nodes[uid] = node
 nodes["bone_right"].location.x = .75
+nodes["bone_right"].scale = (scale,) * 3
+for invalid in [Matrix.Diagonal((-1., 1., 1., 1.)), Matrix.Diagonal((2., 3., 2., 1.)),
+                Matrix.Diagonal((0., 0., 0., 1.)), Matrix.Shear('XY', 4, (.1, 0.))]:
+    try:
+        bind_frame(invalid)
+    except Hold:
+        pass
+    else:
+        raise AssertionError("Accepted an unsupported bind")
 mesh = bpy.data.meshes.new("Rigid rest triangle")
 mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
 obj = tag(bpy.data.objects.new("Skin surface", mesh), "skin", "Skin surface")
@@ -35,7 +48,7 @@ obj.parent = nodes["root"]
 renderer = {"id": "skin", "skin": {
     "bones": ["bone_left", "bone_right"],
     "bind": [list(map(list, bind)) for bind in
-             (Matrix.Identity(4), Matrix.Translation((-.75, 0., 0.)))],
+             (Matrix.Identity(4), Matrix.Scale(1/scale, 4) @ Matrix.Translation((-.75, 0., 0.)))],
     "weights": [[[0, 1]], [[1, 1]], [[0, .25], [1, .75]]],
 }}
 create_skin(collection, renderer, obj, nodes)
@@ -76,7 +89,7 @@ for append in (False, True):
     else:
         bpy.ops.wm.open_mainfile(filepath=str(file), use_scripts=False)
     collection = bpy.data.collections["Synthetic rig"]
-    nodes = {o["unity_id"]: o for o in collection.objects if o.type == "EMPTY"}
+    nodes = {o["unity_id"]: o for o in collection.objects if o.type == "EMPTY" and "unity_id" in o}
     obj = collection.objects["Skin surface"]
     mod = obj.modifiers["Unity Skin"]
     rig = mod.object
@@ -85,9 +98,21 @@ for append in (False, True):
     verify()
     nodes["bone_right"].location.x += 2
     verify()
-    assert vertices() == [(0., 0., 0.), (3., 0., 0.), (1.5, 1., 0.)], vertices()
+    assert all(abs(a - b) < .00015 for row, target in zip(vertices(), [(0., 0., 0.), (3., 0., 0.), (1.5, 1., 0.)])
+               for a, b in zip(row, target)), vertices()
     nodes["bone_right"].location.x = .75
     verify()
+    if scale != 1.:
+        helper = link.target
+        helper.scale.x *= 2
+        try:
+            verify()
+        except Hold as exc:
+            assert "Bind scale correction changed" in str(exc)
+        else:
+            raise AssertionError("Corrupt scale helper accepted")
+        helper.scale.x /= 2
+        verify()
     rejects_no_effect(lambda: mod, "show_viewport", False, "skin modifier")
     rejects_no_effect(lambda: mod, "show_render", False, "skin modifier")
     rejects_no_effect(lambda: mod, "use_vertex_groups", False, "skin modifier")
@@ -102,7 +127,7 @@ for append in (False, True):
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run(
         [str(required_blender), "-b", "--disable-autoexec", "--factory-startup", "-t", "1",
-         "--python-exit-code", "55", "--python", str(script), "--", str(root)],
+         "--python-exit-code", "55", "--python", str(script), "--", str(root), str(scale)],
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr

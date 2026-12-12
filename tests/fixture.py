@@ -70,6 +70,8 @@ def serialize(objects, externals=()):
         meta.write_int(int(ClassIDType[kind]))
         meta.write_boolean(False)
         meta.write_short(-1)
+        if kind == "MonoBehaviour":
+            meta.write(bytes(16))  # SerializedType script ID, separate from the type hash.
         meta.write(bytes(16))
         tree = version_tree(kind)
         for node in tree.traverse():

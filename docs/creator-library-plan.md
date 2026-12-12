@@ -2,6 +2,8 @@
 
 [Audit and measured failures](creator-library-audit.md) · Proposed work in delivery order
 
+For the current handoff, use the [recheck results](../HANDOFF.md) and the [next agent prompt](next-agent-prompt.md). The figures below describe the original audit.
+
 A creator should be able to select an authorized Unity source, find a model by the name they know, append an editable Collection in a new scene and see the intended material. When a required link is uncertain, keep the model on **HOLD** and say exactly what evidence would resolve it.
 
 ## Start with the supplied library

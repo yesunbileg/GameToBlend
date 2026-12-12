@@ -113,8 +113,27 @@ def native_evidence(spec):
         prefix = paths.get(node["parent"], [])
         paths[node["id"]] = [*prefix, node["name"]]
         owners[node["game_object"]] = "/".join(paths[node["id"]])
-    return {"renderer_slots": list(_renderer_slots(spec, owners)),
-            "texture_slots": list(_texture_slots(spec))}
+    renderers = list(_renderer_slots(spec, owners))
+    textures = list(_texture_slots(spec))
+    result = {"renderer_slots": renderers, "texture_slots": textures}
+    if spec.get("slot_errors"):
+        paths_by_renderer = {e["to"]: owners.get(e["from"]) for e in spec["edges"] if e["link"] == "renderer"}
+        result["renderer_slot_errors"] = [
+            error | {"renderer_path": paths_by_renderer.get(error["renderer_id"])} for error in spec["slot_errors"]
+        ]
+        # A material plan alone cannot prove that a particular mesh supplies
+        # its UV layer. Preserve valid uses of the same material on other meshes.
+        for slot in textures:
+            if slot["result"] != "mapped":
+                continue
+            uses = [r for r in renderers if r["material_id"] == slot["material_id"] and r["mesh_id"] in spec["meshes"]]
+            missing = [r["renderer_id"] for r in uses if slot["uv_map"] not in spec["meshes"][r["mesh_id"]]["uvs"]]
+            if missing:
+                slot["missing_uv_renderers"] = sorted(set(missing))
+                slot["error"] = f"Missing source {slot['uv_map']} on {len(missing)} of {len(uses)} renderer slots"
+                if len(missing) == len(uses):
+                    slot["result"] = "unresolved"
+    return result
 
 
 def variant(entry):

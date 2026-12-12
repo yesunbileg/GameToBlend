@@ -34,12 +34,13 @@ from .materials import (
     URP_UNLIT,
     UnsupportedAOShadow,
     material_approximations,
+    material_checks,
     plan_material,
     reviewed_forward_pass,
 )
 from .reference_evidence import ReferenceTrace
 from .shader_culling import urp_override_conflicts, urp_shader_cull_default
-from .static_preview import StaticDraft, draft_id
+from .static_preview import StaticDraft, draft_id, shadow_leaf
 from .texture_precision import PRECISION_LAYOUTS
 from .textures import validate_texture, write_rgba_half, write_rgba_precision
 from .unityfs_intake import (
@@ -565,6 +566,7 @@ class Package:
         self.meshes = {}
         self.materials = {}
         self.held_materials = {}
+        self.slot_errors = []
         self.images = {}
         self.actions = []
         self.held_actions = []
@@ -644,13 +646,17 @@ class Package:
             for submesh, count in zip(item.m_SubMeshes, index_counts, strict=True):
                 submesh.indexCount = count
         size = len(decoder.m_Vertices)
-        faces, slots = [], []
+        faces, slots, repeated, seen = [], [], [], set()
         for index, (submesh, group) in enumerate(zip(item.m_SubMeshes, triangles, strict=True)):
             base = getattr(submesh, "baseVertex", None) or 0
             for face in group:
                 face = [vertex + base for vertex in face]
                 if len(face) != 3 or len(set(face)) != 3 or min(face) < 0 or max(face) >= size:
                     raise Hold(f"Invalid triangle indices {face} in Unity Mesh PathID {reader.path_id} submesh {index}")
+                key = tuple(sorted(face))
+                if key in seen:
+                    repeated.append(len(faces))
+                seen.add(key)
                 faces.append(face)
                 slots.append(index)
         if not faces:
@@ -666,6 +672,7 @@ class Package:
             "colors": decoder.m_Colors, "tangents": decoder.m_Tangents,
             "blend_shapes": shape_channels(item.m_Shapes, size),
             "uvs": uvs,
+            **({"repeated_triangles": repeated} if repeated else {}),
         }
         # Keep skin data available to each renderer sharing the source mesh.
         bind = []
@@ -868,8 +875,8 @@ class Package:
                 try:
                     shadow_candidate = (
                         self.cache.material_preview and node["active"] and parent is not None
-                        and obj.m_Name == "ShadowPlane" and not item.m_Children and (self.draft or not runtime_controlled)
-                        and len(components) == 3 and kinds == {"Transform", "MeshFilter", "MeshRenderer"}
+                        and not item.m_Children and (self.draft or not runtime_controlled)
+                        and shadow_leaf(obj.m_Name, components, static=bool(self.draft))
                     )
                     self.renderer(comp, node, game_object, components, renderer_id, shadow_candidate=shadow_candidate)
                 except Exception as exc:
@@ -938,6 +945,21 @@ class Package:
                        f"in {wanted['file']}")
         return obj
 
+    def check_material_inputs(self, converted, mesh):
+        emission = converted["emission"]
+        has_texture = (converted["base"] or converted["normal"] or converted["metallic_map"]
+                       or (emission and emission["texture"]))
+        uv_map = converted.get("uv_map", "UV0")
+        if has_texture and uv_map not in mesh["uvs"]:
+            raise Hold(f"A textured material has no source {uv_map} layer")
+        if self.draft:
+            self.draft.check_inputs(converted, mesh)
+            return
+        if converted.get("vertex_color") and not mesh["colors"]:
+            raise Hold(f"Source material {converted['name']!r} requires authored vertex colors")
+        if (layer := converted.get("layer")) and layer["uv_map"] not in mesh["uvs"]:
+            raise Hold(f"Source material {converted['name']!r} needs {layer['uv_map']} for {layer['texture_slot']}")
+
     def renderer(self, reader, node, game_object, components, renderer_id, *, shadow_candidate=False):
         obj = self.require_owner(reader, game_object)
         self.lod_renderers.add(renderer_id)
@@ -967,37 +989,41 @@ class Package:
         source_mesh, mesh_id = self.target(owner, "mesh", mesh_owner.m_Mesh, "Mesh")
         self.cache.used_meshes.add(mesh_id)
         mesh = self.mesh(source_mesh)
-        materials, shadow_errors = [], []
+        materials, shadow_errors, errors = [], [], []
         if len(obj.m_Materials) != mesh["submeshes"]:
             raise Hold("Material slot count differs from Unity submesh count")
         for index, pointer in enumerate(obj.m_Materials):
-            material, mid = self.target(reader, f"material[{index}]", pointer, "Material")
+            mid = None
             try:
+                material, mid = self.target(reader, f"material[{index}]", pointer, "Material")
                 self.material(material)
-            except UnsupportedAOShadow as exc:
-                if (not shadow_candidate or not obj.m_Enabled or mesh["blend_shapes"]
-                        or any(mesh["skin_data"].values())):
-                    raise
-                shadow_errors.append(exc)
+                self.check_material_inputs(self.materials[mid], mesh)
+            except DISCOVERY_READ_ERRORS as exc:
+                if (isinstance(exc, UnsupportedAOShadow) and shadow_candidate and obj.m_Enabled
+                        and not mesh["blend_shapes"] and not any(mesh["skin_data"].values())):
+                    shadow_errors.append(exc)
+                    continue
+                # Keep inspecting the other submeshes for repair and owner lookup.
+                # No part of an incomplete renderer may enter a Blender build.
+                self.slot_errors.append({"renderer_id": renderer_id, "slot_index": index, "material_id": mid,
+                                         "error": error_text(exc)})
+                errors.append(exc)
                 continue
-            converted = self.materials[mid]
-            emission = converted["emission"]
-            has_texture = (converted["base"] or converted["normal"] or converted["metallic_map"]
-                           or (emission and emission["texture"]))
-            uv_map = converted.get("uv_map", "UV0")
-            if has_texture and uv_map not in mesh["uvs"]:
-                raise Hold(f"A textured material has no source {uv_map} layer")
-            if self.draft:
-                self.draft.check_inputs(converted, mesh)
-            else:
-                if converted.get("vertex_color") and not mesh["colors"]:
-                    raise Hold(f"Source material {converted['name']!r} requires authored vertex colors")
-                if (layer := converted.get("layer")) and layer["uv_map"] not in mesh["uvs"]:
-                    raise Hold(f"Source material {converted['name']!r} needs {layer['uv_map']} for {layer['texture_slot']}")
             materials.append(mid)
+        if errors:
+            for exc in errors[1:] + shadow_errors:
+                self.issues.append(f"{node['name']} {reader.type.name}: {error_text(exc)}")
+            raise errors[0]
         if shadow_errors:
             if materials:
                 raise shadow_errors[0]
+            if self.draft:
+                # Record the GameObject's listed behaviours by ClassID only. Do not
+                # deserialize script fields or infer how they control the surface.
+                for component in components:
+                    if component.type.name == "MonoBehaviour":
+                        self.link(game_object, "omitted_component", component)
+                        self.draft.omit_component(self.graph.reference(component), node["name"])
             self.shadow_candidates.append((node["id"], renderer_id, str(shadow_errors[0])))
             return
         skin = None
@@ -1557,6 +1583,12 @@ class Package:
                                        "Unity runtime activation beyond visual geometry is not verified")
         for mesh_id in dict.fromkeys(renderer["mesh"] for renderer in rendered):
             mesh = self.meshes[mesh_id]
+            if repeated := mesh.get("repeated_triangles"):
+                if self.draft:
+                    self.meshes[mesh_id] = self.draft.separate_faces(mesh, rendered)
+                else:
+                    self.issues.append(f"Mesh {mesh['name']!r} has {len(repeated)} repeated triangle(s) that "
+                                       "Blender removes. Use --static-preview for a separate mesh draft")
             shading = sorted({kind for channel in mesh.get("blend_shapes", []) for frame in channel["frames"]
                               for kind in ("normal", "tangent") if frame[kind]})
             if shading:
@@ -1565,6 +1597,7 @@ class Package:
                     f"{source['file']} Mesh PathID {source['path_id']}: Blender evaluates blend shape positions "
                     f"and stores source {' and '.join(shading)} deltas as mesh attributes"
                 )
+        bindings = [b for clip in self.actions for b in clip["curves"]]
         features = {
             "versions": sorted({ref["version"] for ref in self.refs.values()}),
             "shaders": sorted({material["shader"] for material in self.materials.values()}),
@@ -1574,11 +1607,24 @@ class Package:
             "packed_animation": any(clip.get("encoding") == "packed" for clip in self.actions),
             "blend_shapes": any(mesh["blend_shapes"] for mesh in self.meshes.values()),
             "line_renderer": any(render.get("line") for render in rendered),
+            "cast_shadows_off": any(r.get("cast_shadows_mode") == SHADOW_CAST_OFF for r in rendered),
+            "morph_only": any(r.get("morph_only") for r in rendered),
+            "normal_w": any(mesh["normals"] and len(mesh["normals"][0]) == 4
+                            for mesh in (self.meshes[r["mesh"]] for r in rendered)),
+            "activation": any(b["path"] == "activation" for b in bindings),
+            "shape_animation": any("renderer" in b for b in bindings),
+            "legacy_quaternion": any(b["path"] == "rotation_quaternion" for clip in self.actions
+                                     if clip.get("encoding") != "packed" for b in clip["curves"]),
+            "streamed_jumps": any(key[5] for b in bindings for channel in b.get("channels", []) for key in channel),
+            "loop": any(c["wrap"] == 2 and c["duration"] > 0 for c in self.actions),
+            "clamp_forever": any(c["wrap"] == 8 for c in self.actions),
         }
         extended_uvs = {mesh_id: {name: len(rows[0]) for name, rows in self.meshes[mesh_id]["uvs"].items()
                                    if len(rows[0]) > 2} for mesh_id in sorted({item["mesh"] for item in rendered})}
         if extended_uvs := {mesh_id: channels for mesh_id, channels in extended_uvs.items() if channels}:
             features["uv_extra_components"] = extended_uvs
+        if any(mesh.get("source_vertices") for mesh in self.meshes.values()):
+            features["separated_triangles"] = True
         data = {
             "asset": self.entry, "nodes": list(self.nodes.values()), "meshes": self.meshes,
             "materials": self.materials, "images": self.images, "actions": self.actions,
@@ -1596,8 +1642,13 @@ class Package:
             features["static_preview"] = True
             preview_reasons.insert(0, "Static draft of a blocked source. Only the initial mesh appearance is included")
             preview_reasons.extend(dict.fromkeys(item["reason"] for item in self.draft.omissions))
+        # Draft finalization may replace a live layer with a retained texture.
+        # Require evidence for the graph that will actually be sent to Blender.
+        features["material_checks"] = material_checks(self.materials)
         if self.held_materials:
             data["held_materials"] = self.held_materials
+        if self.slot_errors:
+            data["slot_errors"] = self.slot_errors
         if self.held_actions:
             data["held_actions"] = self.held_actions
         if self.omitted_source_actions:
@@ -2005,6 +2056,7 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
     clip_ids = set()
     traversed = set()
     term = only.casefold() if only else ""
+    targets = {asset_id} if isinstance(asset_id, str) else set(asset_id or ())
 
     def selected(entry):
         return not term or term in " ".join([entry["name"], *entry["container"]]).casefold()
@@ -2035,7 +2087,7 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
             trace = graph.reference_trace = ReferenceTrace(graph.sources)
             obj_reader = graph.resolve(trans.m_GameObject, "GameObject", origin=reader, relation="game_object")
             uid = graph.identity(obj_reader)
-            if asset_id and uid != asset_id and not (static_preview and draft_id(uid) == asset_id):
+            if targets and uid not in targets and not (static_preview and draft_id(uid) in targets):
                 continue
             entry = graph.object_record(obj_reader)
             matched = selected(entry)
@@ -2081,7 +2133,7 @@ def extract(root, stage, detected, only=None, selected_file=None, *, index_only=
                 entry = entry | {"omitted_source_actions": spec["omitted_source_actions"]}
             clip_ids.update(package.used_clips)
             original = _native_asset_output(entry, spec, package.issues, stage, index_only)
-            if asset_id and asset_id != uid and not package.issues:
+            if targets and uid not in targets and not package.issues:
                 continue
             entries.append(original)
             if static_preview and package.issues:

@@ -31,3 +31,29 @@ def test_unknown_root_is_never_a_broad_build(tmp_path):
     path, manifest = run(*args, asset_id="0" * 24)
     assert manifest["summary"]["HOLD"] == 1 and not list(path.rglob("*.blend"))
     assert not manifest["summary"]["FILE"]
+
+
+def test_exact_batch_keeps_missing_ids_visible_and_reuses_duplicate_selections(tmp_path, required_blender):
+    from gametoblend.cli import parser
+
+    src = make_fixture(tmp_path / "input")
+    roots = {e["name"]: e["id"] for e in source_index(src)["entries"]}
+    a, b = roots["Survey Beacon"], roots["Calibration Beacon"]
+    missing = "f" * 24
+    args = parser().parse_args(["run", str(src), "--permission-note", "fixture",
+                                "--asset-id", a, "--asset-id", b, "--asset-id", a, "--asset-id", missing])
+    task = (src, tmp_path / "out", tmp_path / "db", "fixture")
+    lib, data = run(*task, asset_id=args.asset_id)
+    assert data["profile"]["asset_id"] == sorted([a, b, missing])
+    assert {e["id"] for e in data["entries"] if e["status"] == "READY"} == {a, b}
+    assert data["summary"] == {"READY": 2, "FILE": 0, "PREVIEW": 0, "HOLD": 1}
+    held, = [e for e in data["entries"] if e["status"] == "HOLD"]
+    assert missing in str(held["reasons"]) and (lib / held["report"]).is_file()
+    assert run(*task, asset_id=[missing, b, a])[0] == lib
+
+
+@pytest.mark.parametrize("values", [[], ["f" * 24, ""], ["a" * 24, None], ["A" * 24], 12])
+def test_empty_or_invalid_batch_never_selects_the_full_library(tmp_path, values):
+    with pytest.raises(ValueError, match="asset-id"):
+        run(tmp_path / "input", tmp_path / "out", tmp_path / "db", "fixture", asset_id=values)
+    assert not (tmp_path / "out").exists()

@@ -19,6 +19,10 @@ def convert(tmp_path, monkeypatch, *, preview=True, control="standalone"):
             objects[parent][1]["m_Children"].append(fixture.ptr(61))
             renderer = deepcopy(objects[4][1])
             renderer.update(m_GameObject=fixture.ptr(60), m_Materials=[fixture.ptr(65)] * 2)
+            if control.startswith("scripted"):
+                for uid in (70, 71):
+                    objects[uid] = ("MonoBehaviour", {"m_GameObject": fixture.ptr(60), "m_Enabled": True})
+                    components.append(uid)
             shader = deepcopy(objects[40][1])
             shader["m_Name"] = shader["m_ParsedForm"]["m_Name"] = "Custom/AO shadow"
             mat = fixture.material("Procedural shadow", (1, 1, 1, 1))
@@ -27,7 +31,11 @@ def convert(tmp_path, monkeypatch, *, preview=True, control="standalone"):
                 name = "Actual surface"
             else:
                 name = "ShadowPlane"
-            if control == "mixed-materials":
+            if control == "scripted-clone":
+                name = "ShadowPlane (1)"
+            if control == "scripted-other":
+                name = "Actual surface"
+            if control in {"mixed-materials", "scripted-mixed"}:
                 renderer["m_Materials"][0] = fixture.ptr(41)
             if control == "shadow-only":
                 objects[1] = ("GameObject", fixture.game_object("Survey Beacon", 2))
@@ -59,6 +67,25 @@ def convert(tmp_path, monkeypatch, *, preview=True, control="standalone"):
     query = "Calibration Beacon" if control == "animated" else "Survey Beacon"
     asset, = extract(source, stage, analyze(source)[2]["files"], only=query, material_preview=preview)["entries"]
     return stage, asset
+
+
+@pytest.mark.parametrize("control", ["scripted", "scripted-clone", "scripted-mixed", "scripted-other"])
+def test_scripted_ao_leaf_only_omitted_in_explicit_static_draft(tmp_path, monkeypatch, control):
+    _, original = convert(tmp_path, monkeypatch, control=control)
+    assert original["status"] == "HOLD"
+    source, stage = tmp_path / "source", tmp_path / "retry"
+    stage.mkdir()
+    rows = extract(source, stage, analyze(source)[2]["files"], only="Survey Beacon", static_preview=True)["entries"]
+    assert rows[0]["status"] == "HOLD" and rows[0]["reasons"] == original["reasons"]
+    if control in {"scripted-other", "scripted-mixed"}:
+        assert len(rows) == 1 and "Custom/AO shadow" in rows[0]["static_preview_error"]
+        return
+    held, draft = rows
+    assert draft["status"] == "BUILD" and draft["static_preview"]["source_id"] == held["id"]
+    spec = read(stage / draft["spec"])
+    assert not spec["nodes"][1]["renderers"] and len(spec["nodes"][0]["renderers"]) == 1
+    assert {str(draft["dependencies"][item["component"]]["path_id"]) for item in
+            draft["static_preview"]["omissions"]} == {"63", "70", "71"}
 
 
 def test_isolated_decorative_ao_leaf_becomes_explicit_partial_preview(tmp_path, monkeypatch):

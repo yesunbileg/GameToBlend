@@ -7,6 +7,22 @@ from pathlib import Path
 from tests import test_extended_uv
 
 
+def test_tiny_offset_parent_preserves_renderer_pivot_after_append(tmp_path, required_blender):
+    from gametoblend.pipeline import run
+    from tests import fixture
+    from tests.test_native_payload_integrity import scene
+
+    objects = scene()
+    objects[2][1].update(m_LocalScale=fixture.vec(.0006, .0006, .0006),
+                         m_LocalPosition=fixture.vec(-8.217, -6.059, 2.31757))
+    source = tmp_path / "tiny.assets"
+    source.write_bytes(fixture.serialize(objects))
+    _, report = run(source, tmp_path / "out", tmp_path / "history", "fixture", only="Painted panel")
+    entry, = report["entries"]
+    assert entry["status"] == "READY", entry.get("reasons")
+    assert {"unity_transforms", "collection_append"} <= set(entry["qa"])
+
+
 def test_loose_vertex_uv_survives_blend_reopen_and_asset_append(tmp_path, required_blender, monkeypatch):
     model = test_extended_uv.model
 

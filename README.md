@@ -2,6 +2,8 @@
 
 Unity-ийн зөвшөөрөлтэй asset-уудыг Blender дээр засварлах сан болгон гаргах локал хэрэгсэл. UnityPy нь эх өгөгдөл болон serialized file + PathID холбоосыг уншина. Blender нь asset бүрийг нэг `.blend` файл болгож, хадгалсан файлаа дахин нээж баталгаажуулна.
 
+[Дараагийн агентын бэлэн промпт ба ажлын дараалал](docs/next-agent-prompt.md) · [Сүүлийн шалгалтын дүн](HANDOFF.md)
+
 ## Linux дээр эхлэх
 
 `/workspace/3d` нь checkout-ийн жишээ зам. Repo-оо өөр хавтсанд татсан бол тэр замаа ашиглана. Тоглоомын эх файлыг repo-оос авахгүй; зөвшөөрөлтэй эхийнхээ замыг локал дээр заана.
@@ -118,15 +120,20 @@ Emission-ийн пиксел, өндөр нарийвчлалтай texture, FPS
 
 ### Select the source variant
 
-The same mesh can appear in an FBX with a plain material and in a prefab with textures. Use **Хувилбар хайх** in the desktop app to see both, then select one row and use **Сонгосныг хөрвүүлэх**. The index shows the renderer, submesh, material ID and texture slot for each known binding. A shared mesh suggests related models. The chosen renderer determines which material is exported.
+Нэг mesh-ийн FBX хувилбар нэг өнгөтэй, prefab нь зурагтай байж болно. **Хувилбар хайх** дээр дарж, холбогдсон зургийн тоо болон ID-г харьцуул. Нэр нь давхцсан ч материалын оноолтыг сонгосон загварын renderer-ээс авна.
+
+- **Материалын ноорог** нь батлагдаагүй шейдерийн ялгааг тэмдэглэж, засварлах боломжтой хувилбар гаргана. **Статик ноорог** нь үүнийг идэвхжүүлж, боломжтой HOLD загварт тусдаа ID бүхий PREVIEW нэмнэ. Эхийн тайлан хэвээр үлдэнэ.
+- Ctrl эсвэл Shift дарж олон мөр сонгоод **Сонгосныг хөрвүүлэх** эсвэл Ctrl+Enter дар. **Төлөв** баганын гарчиг дээр дарж үр дүнг бүлэглэнэ.
+- Хайлтын мөрөн дээр Enter дарвал зураг, UV, материалын байрлал болон алдааг харуулна. Ctrl+C нь тайлбарыг хуулна. Хөрвүүлсний дараа **Дэлгэрэнгүй** цонхонд жижиг зураг харагдана. Гарсан `.blend` мөр дээр Enter дарвал Blender нээгдэнэ.
 
 ```bash
 ./bin/gametoblend index /path/to/Game_Data --material-preview --cache-db ./learning/experience.db
 ./bin/gametoblend index /path/to/Game_Data --material-preview --owners "material or texture name" --cache-db ./learning/experience.db
 ./bin/gametoblend run /path/to/Game_Data --asset-id FULL_NATIVE_ROOT_ID --material-preview --permission-note "Authorized for conversion"
+./bin/gametoblend run /path/to/Game_Data --asset-id FIRST_ID --asset-id SECOND_ID --static-preview --permission-note "Authorized for conversion"
 ```
 
-Use the full 24-character root ID from the index. Keep the cache database outside the Unity data folder. `--rebuild` creates a fresh run. An unchanged repeat can reuse a prior run after checking the source and published file hashes. The original run remains available if an edited output or a source change triggers a new build.
+Use each full 24-character ID from the index. Repeat `--asset-id` for a batch. Repeated IDs build once, and a missing selection gets its own HOLD. Keep the cache database outside the Unity data folder. `--rebuild` creates a fresh run. An unchanged repeat can reuse a prior run after checking the source and published file hashes. The original run remains available if an edited output or a source change triggers a new build.
 
 Эх PPtr-ийн алдааны бүтэцтэй мэдээлэл ба UnityFS толгой шалгах хязгаарыг [REA-тай харьцуулсан тэмдэглэл](docs/rea-evidence-integration.md)-ээс харна уу.
 

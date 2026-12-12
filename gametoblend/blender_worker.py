@@ -32,7 +32,7 @@ from gametoblend.common import (
     read,
     safe_name,
 )
-from gametoblend.materials import SHADERS, material_approximations
+from gametoblend.materials import SHADERS, material_approximations, material_checks
 
 UNITY_TO_BLEND = Matrix(((1, 0, 0, 0), (0, 0, 1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
 AXES = (0, 2, 1)
@@ -70,13 +70,34 @@ def transform(spec):
     return Matrix.LocRotScale(axes(spec["position"]), q.normalized(), axes(spec["scale"]))
 
 
-def translated_bind(values):
-    converted = UNITY_TO_BLEND @ Matrix(values).inverted() @ UNITY_TO_BLEND
+def bind_frame(values):
+    """Factor a positive uniform scale out of the bone's rest frame."""
+    source = UNITY_TO_BLEND @ Matrix(values) @ UNITY_TO_BLEND
+    check(all(math.isfinite(x) for row in source for x in row) and tuple(source[3]) == (0., 0., 0., 1.),
+          "Source bind pose is not a finite affine matrix")
+    try:
+        converted = source.inverted()
+    except ValueError as exc:
+        raise Hold("Singular source bind pose") from exc
     rotation = converted.to_3x3()
+    if (abs(rotation.determinant() - 1) <= TOL
+            and close_flat(rotation.transposed() @ rotation, Matrix.Identity(3))):
+        return converted, 1.
+    # A Blender rest bone has no scale. For a rest frame R S, the
+    # deformation is pose S^-1 R^-1. Keep R in the rig and S^-1 on a
+    # local child of the source Transform. Never discard shear or reflection.
+    factor = source.col[0].to_3d().length
+    rest = converted @ Matrix.Scale(factor, 4)
+    rotation = rest.to_3x3()
     if (abs(rotation.determinant() - 1) > TOL
-            or not close_flat(rotation.transposed() @ rotation, Matrix.Identity(3))):
+            or not close_flat(rotation.transposed() @ rotation, Matrix.Identity(3))
+            or not close_flat(Matrix.Scale(factor, 4) @ rest.inverted(), source)):
         raise Hold("Scaled, sheared, or mirrored bind matrices require a verified rig adapter")
-    return converted
+    return rest, factor
+
+
+def translated_bind(values):
+    return bind_frame(values)[0]
 
 
 def source_normals(mesh, values):
@@ -84,7 +105,8 @@ def source_normals(mesh, values):
         raise Hold("Source vertex normal count differs from vertex count")
     normals = []
     for value in values:
-        if len(value) != 3 or not all(math.isfinite(v) for v in value):
+        if (len(value) != len(values[0]) or len(value) not in {3, 4}
+                or len(value) == 4 and value[3] != 0 or not all(math.isfinite(v) for v in value)):
             raise Hold("Source vertex normal has invalid components")
         normal = Vector(axes(value)).normalized()
         if not all(math.isfinite(v) for v in normal) or normal.length_squared == 0:
@@ -113,6 +135,11 @@ def verify_source_normals(mesh, values):
     normals = source_normals(mesh, values)
     if reason := normal_mismatch(mesh, normals):
         raise Hold(reason)
+    if len(values[0]) == 4:
+        w = mesh.attributes.get("UnityNormalW")
+        check(w and w.domain == "POINT" and w.data_type == "FLOAT"
+              and [v.value for v in w.data] == [v[3] for v in values],
+              "Source normal fourth components changed")
     if has_loose_vertices(mesh):
         attr = mesh.attributes.get("UnityNormal")
         check(attr is not None and attr.domain == "POINT" and attr.data_type == "FLOAT_VECTOR"
@@ -229,11 +256,17 @@ def create_mesh(spec):
     mesh = tag(bpy.data.meshes.new(named(spec["name"], spec["id"])), spec["id"], spec["name"])
     mesh.from_pydata([axes(co) for co in spec["vertices"]], [], [face[::-1] for face in spec["faces"]])
     if mesh.validate():
-        raise Hold("Blender rejected source mesh topology")
+        raise Hold(f"Blender rejected source mesh topology for {spec['name']!r} ({spec['id']})")
     mesh.update()
+    if spec.get("source_vertices"):
+        indices = mesh.attributes.new(name="UnitySourceVertex", type="INT", domain="POINT")
+        indices.data.foreach_set("value", spec["source_vertices"])
     write_source_uvs(mesh, spec)
     if spec["normals"]:
         set_source_normals(mesh, spec["normals"])
+        if len(spec["normals"][0]) == 4:
+            w = mesh.attributes.new(name="UnityNormalW", type="FLOAT", domain="POINT")
+            w.data.foreach_set("value", [value[3] for value in spec["normals"]])
     if spec["colors"]:
         attr = mesh.color_attributes.new(name="UnityColor", type="FLOAT_COLOR", domain="POINT")
         attr.data.foreach_set("color", [v for color in spec["colors"] for v in color])
@@ -495,14 +528,16 @@ def create_skin(collection, renderer, mesh_obj, nodes):
     rig.show_in_front = True
     activate(rig)
     names = [named(nodes[bone]["unity_name"], bone) for bone in spec["bones"]]
-    matrices = [translated_bind(bind) for bind in spec["bind"]]
+    frames = [bind_frame(bind) for bind in spec["bind"]]
     bpy.ops.object.mode_set(mode="EDIT")
     bones = []
     uid_to_index = {bone: index for index, bone in enumerate(spec["bones"])}
     try:
-        for name, matrix in zip(names, matrices, strict=True):
+        for name, (matrix, _) in zip(names, frames, strict=True):
             bone = data.edit_bones.new(name)
-            length = 0.12
+            # A very short tail far from the origin loses direction precision
+            # when Blender subtracts head from tail to derive the rest rotation.
+            length = max(0.12, matrix.translation.length * .05)
             bone.length = length
             bone.matrix = matrix
             if not close_flat(bone.matrix, matrix):
@@ -524,12 +559,22 @@ def create_skin(collection, renderer, mesh_obj, nodes):
                 parent = parent.parent
     finally:
         bpy.ops.object.mode_set(mode="OBJECT")
-    for name, bone_id in zip(names, spec["bones"], strict=True):
+    for name, bone_id, bind, (_, factor) in zip(names, spec["bones"], spec["bind"], frames, strict=True):
         bone = rig.pose.bones[name]
         bone.bone["unity_transform"] = bone_id
+        target = nodes[bone_id]
+        if factor != 1.:
+            correction = bpy.data.objects.new(f"Bind scale · {name}", None)
+            collection.objects.link(correction)
+            correction.parent = target
+            correction.scale = (factor,) * 3
+            correction.empty_display_size = .001
+            correction["unity_role"] = "bind_scale"
+            correction["unity_source_bind"] = encode(bind)
+            target = correction
         constraint = bone.constraints.new("COPY_TRANSFORMS")
         constraint.name = "Unity Transform"
-        constraint.target = nodes[bone_id]
+        constraint.target = target
         constraint.target_space = constraint.owner_space = "WORLD"
     groups = [mesh_obj.vertex_groups.new(name=name) for name in names]
     for vertex, weights in enumerate(spec["weights"]):
@@ -1664,15 +1709,6 @@ def verify_surface_inputs(nodes, shader, spec, images, uv_map):
               "Roughness must use 1 minus the scaled source alpha")
 
 
-def material_checks(materials):
-    labels = {"emission": "emission_mapping", "normal": "normal_mapping",
-              "diffuse_clamp": "diffuse_clamp_mapping",
-              "layer": "surface_layer_mapping", "vertex_color": "vertex_color_mapping",
-              "metallic_map": "metallic_red_channel", "smoothness_map": "smoothness_alpha_channel",
-              "opacity": "opacity_mapping", "retained_textures": "unmapped_source_textures"}
-    return [check for key, check in labels.items() if any(mat.get(key) for mat in materials.values())]
-
-
 def verify_material(material, spec, images):
     check(material.get("unity_id") == spec["id"] and material.get("unity_shader") == spec["shader"]
           and material.get("unity_shader_id") == spec["shader_id"]
@@ -1855,16 +1891,27 @@ def verify_skin(obj, source, nodes, depsgraph):
     for uid, bind in zip(spec["bones"], spec["bind"], strict=True):
         bone = bones[uid]
         check(bone.use_deform, "Original bone deformation is disabled")
-        check(close_flat(bone.matrix_local, translated_bind(bind)), "Original bind pose matrix changed")
+        rest, factor = bind_frame(bind)
+        check(close_flat(bone.matrix_local, rest), "Original bind pose matrix changed")
         parent = nodes[uid].parent
         while parent and parent["unity_id"] not in bones:
             parent = parent.parent
         check(bone.parent == (bones[parent["unity_id"]] if parent else None), "Original bone parent changed")
         pose = rig.pose.bones[bone.name]
         link = pose.constraints.get("Unity Transform")
+        target = nodes[uid]
+        if factor != 1.:
+            helper = link.target if link else None
+            check(helper and helper.type == "EMPTY" and helper.get("unity_role") == "bind_scale"
+                  and helper.parent == target and helper.parent_type == "OBJECT"
+                  and not helper.constraints and not helper.animation_data
+                  and helper.get("unity_source_bind") == encode(bind)
+                  and close_flat(helper.matrix_parent_inverse, Matrix.Identity(4))
+                  and close_flat(helper.matrix_basis, Matrix.Scale(factor, 4)), "Bind scale correction changed")
+            target = helper
         check(len(pose.constraints) == 1 and link and link.type == "COPY_TRANSFORMS" and
               not link.mute and link.influence == 1.0 and link.mix_mode == "REPLACE" and
-              link.target == nodes[uid] and not link.subtarget and
+              link.target == target and not link.subtarget and
               link.target_space == link.owner_space == "WORLD",
               "Skin does not follow the source Transform")
         bone_world = nodes[uid].evaluated_get(depsgraph).matrix_world
@@ -2232,10 +2279,12 @@ def validate(spec, destination, catalog, *, appended=None):
             obj = renders[renderer["id"]]
             data = obj.data
             mesh = spec["meshes"][renderer["mesh"]]
-            # matrix_local reconstructs a relative matrix from evaluated world
-            # matrices, which loses precision under distant or scaled parents.
-            check(obj.parent == carrier and close_flat(obj.matrix_basis, Matrix.Identity(4))
+            # matrix_local uses an inverse world matrix. Tiny or far-away
+            # parents amplify rounding even with a perfectly aligned child.
+            check(obj.parent == carrier and obj.parent_type == "OBJECT"
                   and close_flat(obj.matrix_parent_inverse, Matrix.Identity(4))
+                  and close_flat(obj.matrix_basis, Matrix.Identity(4))
+                  and close_flat(obj.matrix_world, carrier.matrix_world)
                   and obj.hide_render != renderer["enabled"], "Mesh pivot or preview visibility differs from source policy")
             lod_visible = renderer.get("lod_visible")
             check(obj.get("unity_lod_preview_visible") == lod_visible, "Renderer LOD preview visibility changed")
@@ -2244,6 +2293,14 @@ def validate(spec, destination, catalog, *, appended=None):
                   "Renderer component or inherited visibility differs from Unity")
             check(data["unity_id"] == mesh["id"] and close_flat([v.co for v in data.vertices], [axes(v) for v in mesh["vertices"]])
                   and [list(poly.vertices)[::-1] for poly in data.polygons] == mesh["faces"], "Source mesh topology changed")
+            if mesh.get("source_vertices"):
+                attr = data.attributes.get("UnitySourceVertex")
+                check(spec.get("static_preview") and attr and attr.domain == "POINT" and attr.data_type == "INT"
+                      and [v.value for v in attr.data] == mesh["source_vertices"],
+                      "Repeated triangle source vertex IDs changed")
+                restored = [[attr.data[i].value for i in reversed(data.polygons[index].vertices)]
+                            for index in mesh["repeated_triangles"]]
+                check(restored == mesh["repeated_source_faces"], "Repeated triangle source winding changed")
             check([poly.material_index for poly in data.polygons] == mesh["slots"] and
                   [slot.material["unity_id"] for slot in obj.material_slots] == renderer["materials"],
                   "Source mesh material slots changed")
@@ -2294,6 +2351,10 @@ def validate(spec, destination, catalog, *, appended=None):
         checks.append("static_preview_omissions")
     if extended_uvs:
         checks.append("source_uv_extra_components")
+    if any(r.get("source_vertices") for r in spec["meshes"].values()):
+        checks.append("repeated_triangle_indices")
+    if any(obj.data.attributes.get("UnityNormalW") for obj in renders.values()):
+        checks.append("source_normal_w")
     if any(obj.get("unity_cast_shadows_mode") == 0 for obj in renders.values()):
         checks.append("source_shadow_cast_off")
     if any(obj.get("unity_static_viewport_visibility") for obj in renders.values()):

@@ -61,7 +61,7 @@ def parser():
     convert.add_argument("--permission-note", required=True, help="Short note documenting permission to use the input")
     convert.add_argument("--name", help="Library name")
     _filter(convert)
-    convert.add_argument("--asset-id", help="Build one native GameObject by its full source ID")
+    convert.add_argument("--asset-id", action="append", help="Build a native GameObject by full ID. Repeat for a batch.")
     convert.add_argument("--rebuild", action="store_true", help="Read all inputs and build fresh artifacts")
     _source_files(convert)
     convert.add_argument("--category-overrides", type=Path, help="JSON mapping exact asset IDs to 3D categories")

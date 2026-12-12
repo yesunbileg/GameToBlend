@@ -87,6 +87,9 @@ def test_uv2_omission_keeps_packed_texture_and_does_not_copy_uv0(tmp_path, monke
     result = unity.extract(tmp_path, stage, analyze(src)[2]["files"], only="Painted panel", static_preview=True)
     original, draft = result["entries"]
     assert "needs UV2" in str(original["reasons"])
+    second = next(s for s in original["texture_slots"] if s["slot"] == "_SecondTex")
+    assert second["result"] == "unresolved" and "UV2" in second["error"]
+    assert second["missing_uv_renderers"] == [original["renderer_slots"][0]["renderer_id"]]
     assert draft["status"] == "BUILD"
     spec = read(stage / draft["spec"])
     surface, = spec["materials"].values()
@@ -94,10 +97,46 @@ def test_uv2_omission_keeps_packed_texture_and_does_not_copy_uv0(tmp_path, monke
     assert surface["retained_textures"]["_SecondTex"]["scale"] == [2., 3.]
     assert surface["approximation"]["omitted_inputs"]["layer"]["uv_map"] == "UV2"
     assert "UV2" not in spec["features"]["uv_layers"]
+    assert "unmapped_source_textures" in draft["features"]["material_checks"]
+    assert "surface_layer_mapping" not in draft["features"]["material_checks"]
     assert len(spec["images"]) == 2
     assert {row["slot"]: row["result"] for row in draft["texture_slots"]} == {
         "_MainTex": "mapped", "_SecondTex": "retained_only",
     }
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_repeated_triangles_preserve_both_draws_on_append(tmp_path, required_blender, reverse):
+    import struct
+
+    data = scene()
+    mesh = data[5][1]
+    raw = mesh["m_IndexBuffer"]
+    triangle = struct.unpack_from("<3H", raw)
+    mesh["m_IndexBuffer"] = raw[:6] + struct.pack("<3H", *(triangle[::-1] if reverse else triangle)) + raw[12:]
+    src = tmp_path / "panel.assets"
+    src.write_bytes(f.serialize(data))
+    _, report = run(src, tmp_path / "out", tmp_path / "db", "fixture", only="Painted panel", static_preview=True)
+    held, draft = report["entries"]
+    assert held["status"] == "HOLD" and "repeated triangle" in str(held["reasons"])
+    assert draft["status"] == "PREVIEW", draft.get("reasons")
+    assert draft["static_preview"]["omissions"][0]["separated_triangles"] == [1]
+    assert {"repeated_triangle_indices", "collection_append", "material_slot_order", "uv_layers"} <= set(draft["qa"])
+
+
+def test_separation_preserves_skin_shape_and_corner_attributes_without_mutating_cache():
+    frame = {"deltas": [[0, [1, 2, 3], [0, 1, 0], [1, 0, 0]]]}
+    mesh = {"id": "m", "name": "test", "faces": [[0, 1, 2], [2, 1, 0]], "repeated_triangles": [1],
+            "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 0]], "uvs": {"UV2": [[0, 0], [0, 1], [1, 1]]},
+            "blend_shapes": [{"frames": [frame]}], "normals": [[0, 0, 1]] * 3, "colors": [[1, 0, 0, 1]] * 3,
+            "tangents": [[1, 0, 0, 1]] * 3}
+    renderer = {"mesh": "m", "skin": {"weights": [[[i, 1.]] for i in range(3)]}}
+    result = StaticDraft("a").separate_faces(mesh, [renderer])
+    assert result["source_vertices"] == [0, 1, 2, 2, 1, 0]
+    assert renderer["skin"]["weights"][3:] == [[[2, 1.]], [[1, 1.]], [[0, 1.]]]
+    assert result["uvs"]["UV2"][3:] == mesh["uvs"]["UV2"][::-1]
+    assert result["blend_shapes"][0]["frames"][0]["deltas"][1] == [5, *frame["deltas"][0][1:]]
+    assert len(frame["deltas"]) == 1 and mesh["faces"][1] == [2, 1, 0]
 
 
 def test_scaled_distant_parent_keeps_identity_mesh_and_original_hold(tmp_path, required_blender):

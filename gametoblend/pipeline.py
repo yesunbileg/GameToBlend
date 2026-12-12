@@ -43,6 +43,7 @@ from .common import (
 from .isolation import PROJECT, TOOL_DIR, blender_executable, check_isolation, worker
 from .learning import METHODS, Experience, fingerprint, now
 from .library import annotate_variants
+from .static_preview import draft_id
 from .unityfs_intake import REJECTED as UNITYFS_HEADER_REJECTED
 from .unityfs_intake import UNVERIFIED as UNITYFS_INTAKE_UNVERIFIED
 
@@ -249,6 +250,14 @@ _MAPPING_CHECKS = {
 }
 _FBX_PROVENANCE = {"material_approximations", "material_bindings", "fbx_import", "fbx_timing",
                    "fbx_action_bindings", "dependencies", "edges"}
+_NATIVE_CHECKS = {
+    "cast_shadows_off": "source_shadow_cast_off", "morph_only": "morph_only_renderer",
+    "blend_shapes": "blend_shape_deltas", "shape_animation": "blend_shape_playback",
+    "legacy_quaternion": "legacy_quaternion_playback", "streamed_jumps": "streamed_polynomial_endpoints",
+    "loop": "action_loop", "clamp_forever": "action_clamp_forever",
+    "normal_w": "source_normal_w", "separated_triangles": "repeated_triangle_indices",
+    "uv_extra_components": "source_uv_extra_components",
+}
 
 
 def required_checks(entry, provenance):
@@ -266,8 +275,12 @@ def required_checks(entry, provenance):
             result.update(("action_binding", "action_keyframes", "curve_interpolation", "action_playback"))
         if features.get("packed_animation"):
             result.add("packed_clip_binding")
-        if features.get("uv_extra_components"):
-            result.add("source_uv_extra_components")
+        result.update(features.get("material_checks", ()))
+        result.update(label for field, label in _NATIVE_CHECKS.items() if features.get(field))
+        if features.get("activation"):
+            result.update(("activation_playback", "activation_viewport_geometry"))
+        elif "activation" in features:
+            result.add("static_viewport_visibility")
         if features.get("static_preview") or entry.get("static_preview"):
             result.add("static_preview_omissions")
         if entry.get("lod_groups"):
@@ -620,6 +633,14 @@ def _record_extraction(index, extraction, source, probe, progress):
     entries.extend(issue_entry("unreadable", item["source"], item["reason"]) for item in extraction["errors"])
     entries.extend(issue_entry("unreadable", file, HOLD_MESSAGES["unity-unreadable"])
                    for file in config.get("unity-unreadable", []))
+    selection = index.get("profile", {}).get("asset_id")
+    if selection and not extraction["errors"] and not scene_only:
+        targets = {selection} if isinstance(selection, str) else set(selection)
+        found = {entry["id"] for entry in entries}
+        # A blocked draft is already explained by its original HOLD report.
+        found.update(draft_id(entry["id"]) for entry in entries if entry.get("static_preview_error"))
+        for uid in sorted(targets - found):
+            entries.append(issue_entry("missing_asset_id", uid, f"No matching native GameObject or enabled draft for {uid}"))
     if not entries and not scene_only:
         entries.append(issue_entry("empty", source.name, "No supported assets matched this input or filter"))
     return entries, scene_only
@@ -667,6 +688,19 @@ def validate_destinations(source, root, files, external, output, db, game_folder
                 raise ValueError(message)
 
 
+def _asset_selection(asset_id, only, recovery):
+    """Canonicalize exact selections for reuse, keeping single-ID manifests compatible."""
+    if asset_id is None:
+        return None
+    values = asset_id if isinstance(asset_id, (list, tuple)) else [asset_id]
+    if not values or only is not None or recovery or not all(
+        isinstance(uid, str) and re.fullmatch(r"[a-f0-9]{24}", uid) for uid in values
+    ):
+        raise ValueError("--asset-id requires complete 24-digit lowercase hexadecimal IDs without --only or --recovery")
+    unique = sorted(set(values))
+    return unique[0] if len(unique) == 1 else unique
+
+
 def run(
     source, output, db, permission, *, name=None, only=None, recovery=False, timeout=900,
     progress=print, recipe=None, material_preview=False, source_files=None, category_overrides=None,
@@ -677,8 +711,7 @@ def run(
         raise ValueError("A permission note is required for the input files")
     if timeout < 1:
         raise ValueError("--timeout must be at least one second")
-    if asset_id is not None and (not re.fullmatch(r"[a-f0-9]{24}", asset_id) or only is not None or recovery):
-        raise ValueError("--asset-id requires one complete 24-digit lowercase hexadecimal ID without --only or --recovery")
+    asset_id = _asset_selection(asset_id, only, recovery)
     if recipe and recipe not in METHODS:
         raise ValueError("Unknown Blender recipe")
     override_path = Path(category_overrides).expanduser().resolve() if category_overrides is not None else None

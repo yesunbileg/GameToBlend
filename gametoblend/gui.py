@@ -8,6 +8,7 @@ from itertools import islice
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from .common import artifact, file_hash
 from .indexing import source_index
 from .isolation import blender_executable
 from .library import find_models
@@ -21,6 +22,8 @@ _ROW_BATCH = 100
 
 def _summary(library, index):
     counts = [f"{key} {count}" for key, count in index["summary"].items()]
+    if library:
+        counts.insert(0, f"Бэлэн загвар {index['summary'].get('READY', 0)}")
     if diagnostics := index.get("input_diagnostics"):
         counts.append(f"INPUT {len(diagnostics)}")
     if recovery := index.get("recovery"):
@@ -53,6 +56,9 @@ def result_rows(index):
             reasons.extend(mapping.get("reasons", []))
         variant = entry.get("variant", {})
         identity = f"{variant['kind']} · {variant['image_count']} зураг · {entry['id'][:12]}" if variant else None
+        if variant and variant.get("mapped_image_count") is not None:
+            identity = (f"{variant['kind']} · {variant['mapped_image_count']}/{variant['image_count']} зураг холбосон"
+                        f" · {entry['id'][:12]}")
         alternatives = entry.get("related_variants", []) + entry.get("held_variants", [])
         related = f"{len(alternatives)} холбоотой хувилбар" if alternatives else None
         for material in entry.get("material_approximations", []):
@@ -69,6 +75,52 @@ def result_rows(index):
             details = f"{details} · {error}"
             report = "asset_index.json"
         yield ("AssetStudioMod", "RECOVERY", details), {"report": report}
+
+
+_SLOT_LABELS = {
+    "mapped": "Холбосон", "retained_only": "Хадгалсан, холбоогүй",
+    "unresolved": "Холбоос дутуу", "unsupported": "Дэмжихгүй", "ignored_obsolete": "Хуучин суваг",
+}
+
+
+def diagnostic_text(entry):
+    lines = [entry.get("name", ""), entry.get("status", ""), entry.get("id", ""),
+             entry.get("source", {}).get("file", ""), *entry.get("container", []),
+             *entry.get("reasons", []), *entry.get("preview_reasons", [])]
+    if origin := entry.get("static_preview"):
+        lines.append(f"Эх загварын ID · {origin['source_id']}")
+    if uid := entry.get("static_preview_id"):
+        lines.append(f"Статик ноорог · {uid}")
+    if error := entry.get("static_preview_error"):
+        lines.append(f"Статик ноорог үүсээгүй · {error}")
+    for issue in entry.get("renderer_slot_errors", []):
+        lines.append(f"{issue.get('renderer_path') or issue['renderer_id']} · материалын байрлал "
+                     f"{issue['slot_index']} · {issue['error']}")
+    for issue in entry.get("reference_issues", []):
+        pointer = issue["pointer"]
+        lines.append(f"{issue['code']} · {issue.get('relation', '')} · FileID {pointer['file_id']} "
+                     f"PathID {pointer['path_id']} · {issue.get('authored_external', '')}")
+    for material in entry.get("material_approximations", []):
+        lines.append(f"{material['material']} · {material['shader']}")
+        lines.extend(material.get("reasons", []))
+    for match in entry.get("owner_matches", []):
+        lines.append(f"{match.get('renderer_path')} · {match['slot_index']} · "
+                     f"{match['name']} · {match.get('texture_slot', '')}")
+    for slot in entry.get("texture_slots", []):
+        route = " → ".join(v for v in (slot.get("uv_map"), slot.get("texture"), slot["slot"],
+                                       ", ".join(slot.get("targets", []))) if v)
+        state = _SLOT_LABELS.get(slot["result"], slot["result"])
+        lines.append(" · ".join(filter(None, (slot["material"], route, state, slot.get("texture_id")
+                                                or str(slot["pointer"]), slot.get("error") or slot.get("material_error")))))
+    if entry.get("static_preview_id"):
+        lines.append("Статик нооргийг сонгож, орхисон хэсгүүдийг шалгана уу.")
+    if entry.get("reference_issues"):
+        lines.append("Холбогдох эх файлтай хавтсыг сонгоод дахин хайна уу.")
+    for action in dict.fromkeys(row["next_check"] for row in entry.get("diagnostics", [])):
+        lines.append(f"Дараагийн шалгалт · {action}")
+    for match in entry.get("related_variants", []) + entry.get("held_variants", []):
+        lines.append(f"{match['kind']} · {match['status']} · {match['name']} · {match['id']} · " + " ".join(match["container"]))
+    return "\n".join(dict.fromkeys(filter(None, lines)))
 
 
 class Window(ttk.Frame):
@@ -129,16 +181,19 @@ class Window(ttk.Frame):
         panel.grid(row=7, column=0, columnspan=4, sticky="nsew")
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(0, weight=1)
-        self.tree = ttk.Treeview(panel, columns=("name", "status", "info"), show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(panel, columns=("name", "status", "info"), show="headings", selectmode="extended")
         for key, title, width in (("name", "Asset", 185), ("status", "Төлөв", 75), ("info", "Файл эсвэл тайлбар", 420)):
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width, stretch=(key == "info"))
+        self.tree.heading("status", command=self.group_status)
         self.tree.grid(row=0, column=0, sticky="nsew")
         scrollbar = ttk.Scrollbar(panel, orient="vertical", command=self.tree.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.bind("<Double-1>", self.open_selection)
         self.tree.bind("<Return>", self.open_selection)
+        self.tree.bind("<Control-c>", self.copy_details)
+        self.tree.bind("<Control-Return>", lambda _: self.convert_selection())
         ttk.Label(self, textvariable=self.status, wraplength=780).grid(
             row=8, column=0, columnspan=4, pady=(12, 0), sticky="w")
         self.root.after(_POLL_MS, self.poll)
@@ -168,11 +223,12 @@ class Window(ttk.Frame):
 
         source_files = self.source_files.get().strip() or None
         static_preview = self.static_preview.get()
+        material_preview = self.material_preview.get()
 
         def lookup(progress):
             progress("Source index · UnityPy")
             index = source_index(
-                source, owners=query if owners else None, material_preview=True,
+                source, owners=query if owners else None, material_preview=material_preview,
                 source_files=source_files, cache_db=self.database, static_preview=static_preview,
             )
             if not owners:
@@ -187,16 +243,28 @@ class Window(ttk.Frame):
         selected = self.tree.selection()
         return self.entries.get(selected[0]) if selected else None
 
+    def group_status(self):
+        if self.running:
+            return
+        order = ("READY", "PREVIEW", "SOURCE_PASS", "HOLD", "FILE", "INDEXED", "INPUT", "RECOVERY")
+        ranks = {value: i for i, value in enumerate(order)}
+        rows = sorted(self.tree.get_children(), key=lambda row: ranks.get(self.tree.set(row, "status"), len(order)))
+        self.tree.set_children("", *rows)
+
     def convert_selection(self):
-        entry = self.selected_entry()
-        if not entry or entry.get("source", {}).get("class") != "GameObject":
+        if self.running:
+            return
+        entries = [self.entries[row] for row in self.tree.selection()]
+        if not entries or any(e.get("source", {}).get("class") != "GameObject" for e in entries):
+            self.status.set("Хөрвүүлэх Unity загвараа жагсаалтаас сонгоно уу.")
             return
         if self.source.get().strip() != self.lookup_source:
             messagebox.showinfo(_TITLE, "Эх файл солигдсон. Хувилбараа дахин хайна уу.", parent=self.root)
             return
-        if entry.get("static_preview"):
-            self.static_preview.set(True)
-        self.start(asset_id=entry["id"])
+        if any(e.get("static_preview") for e in entries) and not self.static_preview.get():
+            self.status.set("Сонгосон нооргийг хөрвүүлэхийн тулд Статик ноорог сонголтыг идэвхжүүлнэ үү.")
+            return
+        self.start(asset_id=[e["id"] for e in entries])
 
     def show_details(self):
         entry = self.selected_entry()
@@ -204,29 +272,31 @@ class Window(ttk.Frame):
             return
         details = tk.Toplevel(self.root)
         details.title(entry.get("name", _TITLE))
+        if self.library and entry.get("preview"):
+            try:
+                path = artifact(self.library, entry["preview"])
+                if file_hash(path) == entry.get("preview_sha256"):
+                    details.thumbnail = tk.PhotoImage(file=path)
+                    ttk.Label(details, image=details.thumbnail).pack()
+            except (OSError, ValueError, tk.TclError):
+                pass
         view = tk.Text(details, width=100, height=20, wrap="word")
         view.pack(expand=True, fill="both")
-        lines = [entry.get("name", ""), entry.get("id", ""), *entry.get("container", []),
-                 *entry.get("reasons", []), *entry.get("preview_reasons", [])]
-        if origin := entry.get("static_preview"):
-            lines.append(f"Эх загварын ID · {origin['source_id']}")
-        if uid := entry.get("static_preview_id"):
-            lines.append(f"Статик ноорог · {uid}")
-        if error := entry.get("static_preview_error"):
-            lines.append(f"Статик ноорог үүсээгүй · {error}")
-        for material in entry.get("material_approximations", []):
-            lines.append(f"{material['material']} · {material['shader']}")
-            lines.extend(material.get("reasons", []))
-        for match in entry.get("owner_matches", []):
-            lines.append(f"{match.get('renderer_path')} · {match['slot_index']} · "
-                         f"{match['name']} · {match.get('texture_slot', '')}")
-        for slot in entry.get("texture_slots", []):
-            lines.append(f"{slot['material']} · {slot['slot']} · {slot['result']} · "
-                         f"{slot.get('texture_id') or slot['pointer']} · {slot.get('error', '')}")
-        for match in entry.get("related_variants", []) + entry.get("held_variants", []):
-            lines.append(f"{match['kind']} · {match['status']} · {match['name']} · {match['id']} · " + " ".join(match["container"]))
-        view.insert("1.0", "\n".join(lines))
+        text = diagnostic_text(entry)
+        view.insert("1.0", text)
         view.configure(state="disabled")
+        ttk.Button(details, text="Тайлбар хуулах", command=lambda: self.copy_details(text=text)).pack(pady=6)
+        details.bind("<Escape>", lambda _: details.destroy())
+        view.focus_set()
+
+    def copy_details(self, event=None, *, text=None):
+        if text is None and (entry := self.selected_entry()):
+            text = diagnostic_text(entry)
+        if text:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.status.set("Сонгосон загварын тайлбарыг хууллаа.")
+        return "break"
 
     def start(self, *, asset_id=None):
         if self.running:
@@ -298,7 +368,10 @@ class Window(ttk.Frame):
 
     def open_selection(self, event):
         selected = self.tree.selection()
-        if not self.library or not selected:
+        if not selected:
+            return
+        if not self.library:
+            self.show_details()
             return
         entry = self.entries.get(selected[0])
         if entry is None:

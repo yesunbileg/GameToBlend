@@ -27,3 +27,14 @@ def test_feature_specific_checks_include_layer_mappings_and_fbx_owners():
     checks = pipeline.required_checks(entry, provenance)
     assert {"surface_layer_mapping", "fbx_action_owner_bindings", "emission_mapping",
             "fbx_import_preservation", "live_material_graph", "collection_append"} <= checks
+
+
+def test_native_material_geometry_and_playback_checks_are_mandatory():
+    features = {"normal_w": True, "cast_shadows_off": True, "activation": True, "morph_only": True,
+                "blend_shapes": True, "shape_animation": True, "loop": True, "legacy_quaternion": True,
+                "streamed_jumps": True, "material_checks": ["normal_mapping"], "separated_triangles": True}
+    checks = pipeline.required_checks({"features": features}, {})
+    assert {"source_normal_w", "source_shadow_cast_off", "activation_viewport_geometry", "activation_playback",
+            "morph_only_renderer", "blend_shape_deltas", "blend_shape_playback", "action_loop", "normal_mapping",
+            "legacy_quaternion_playback", "streamed_polynomial_endpoints", "repeated_triangle_indices"} <= checks
+    assert "static_viewport_visibility" in pipeline.required_checks({"features": {"activation": False}}, {})

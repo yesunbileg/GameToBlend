@@ -42,7 +42,8 @@ def assert_result(mesh, source, encoding):
         assert close_flat(normal.vector, expected, tol=0.0012)
 
 standard = spec("Standard", [(0,0,0), (1,0,0), (0,1,0)], [(0,0,1), (.6,0,.8), (0,.6,.8)])
-cases = [(standard, "INT16_2D")]
+padded = standard | {"name": "Padded", "normals": [(*n, 0.) for n in standard["normals"]]}
+cases = [(standard, "INT16_2D"), (padded, "INT16_2D")]
 if bpy.app.version >= (5, 1, 2):
     cases.append((slender, "FLOAT_VECTOR"))
 else:
@@ -56,7 +57,8 @@ else:
     else:
         raise AssertionError("Accepted legacy normal encoding outside tolerance")
 
-for malformed in ([slender["normals"][0]], [(0, 0, 0)] * 3,
+for malformed in ([slender["normals"][0]], [(0, 0, 0)] * 3, [(1, 0, 0, 1)] * 3,
+                  [(1, 0, 0), (1, 0, 0, 0), (1, 0, 0)],
                   [(float("nan"), 1, 0)] * 3, [(1, 0)] * 3):
     try:
         create_mesh(slender | {"normals": malformed})

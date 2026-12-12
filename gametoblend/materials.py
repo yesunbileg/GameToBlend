@@ -468,6 +468,16 @@ def plan_material(
     }
 
 
+def material_checks(materials):
+    """Required proof for actual planned bindings, including exact materials."""
+    labels = {"emission": "emission_mapping", "normal": "normal_mapping",
+              "diffuse_clamp": "diffuse_clamp_mapping",
+              "layer": "surface_layer_mapping", "vertex_color": "vertex_color_mapping",
+              "metallic_map": "metallic_red_channel", "smoothness_map": "smoothness_alpha_channel",
+              "opacity": "opacity_mapping", "retained_textures": "unmapped_source_textures"}
+    return [check for key, check in labels.items() if any(mat.get(key) for mat in materials.values())]
+
+
 def material_approximations(materials):
     return [
         {"material": item["name"], "shader": item["shader"], **item["approximation"]}
