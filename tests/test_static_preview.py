@@ -98,3 +98,24 @@ def test_uv2_omission_keeps_packed_texture_and_does_not_copy_uv0(tmp_path, monke
     assert {row["slot"]: row["result"] for row in draft["texture_slots"]} == {
         "_MainTex": "mapped", "_SecondTex": "retained_only",
     }
+
+
+def test_scaled_distant_parent_keeps_identity_mesh_and_original_hold(tmp_path, required_blender):
+    # Evaluated matrix_local reconstructs the identity as inverse(world) @ world,
+    # losing absolute precision on a distant and nonuniformly scaled carrier.
+    data = scene()
+    data[1] = ("GameObject", f.game_object("Distant panel and lamp", 2, 3, 4, 6))
+    data[2][1]["m_LocalPosition"] = f.vec(12345.75, 23456.125, -34678.375)
+    data[2][1]["m_LocalRotation"] = f.vec(.2, .3, .4, .8426149773)
+    data[2][1]["m_LocalScale"] = f.vec(.125, 2.75, 7.)
+    data[6] = ("Light", f.filled(f.version_tree("Light"), {
+        "m_GameObject": f.ptr(1), "m_Enabled": 1, "m_Type": 2, "m_Intensity": 2., "m_Range": 3.5,
+    }))
+    source = tmp_path / "distant.assets"
+    source.write_bytes(f.serialize(data))
+    _, index = run(source, tmp_path / "out", tmp_path / "db", "synthetic",
+                   only="Distant panel and lamp", static_preview=True)
+    held, preview = index["entries"]
+    assert (held["status"], preview["status"]) == ("HOLD", "PREVIEW"), preview.get("reasons")
+    assert preview["static_preview"]["source_id"] == held["id"]
+    assert {"unity_transforms", "collection_append"} <= set(preview["qa"])

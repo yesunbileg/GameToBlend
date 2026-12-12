@@ -2232,7 +2232,10 @@ def validate(spec, destination, catalog, *, appended=None):
             obj = renders[renderer["id"]]
             data = obj.data
             mesh = spec["meshes"][renderer["mesh"]]
-            check(obj.parent == carrier and close_flat(obj.matrix_local, Matrix.Identity(4))
+            # matrix_local reconstructs a relative matrix from evaluated world
+            # matrices, which loses precision under distant or scaled parents.
+            check(obj.parent == carrier and close_flat(obj.matrix_basis, Matrix.Identity(4))
+                  and close_flat(obj.matrix_parent_inverse, Matrix.Identity(4))
                   and obj.hide_render != renderer["enabled"], "Mesh pivot or preview visibility differs from source policy")
             lod_visible = renderer.get("lod_visible")
             check(obj.get("unity_lod_preview_visible") == lod_visible, "Renderer LOD preview visibility changed")
