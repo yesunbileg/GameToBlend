@@ -19,7 +19,9 @@ from tests.fixture import filled, game_object, material, model, ptr, serialize, 
         ("../missing/dep.assets", None),
         ("../../dep.assets", None),
         ("dep.assets", "a/dep.assets"),
-        ("archive:/logical/dep.assets", "a/dep.assets"),
+        # An archive alias names a bundle member; a loose namesake is not that member.
+        ("archive:/logical/dep.assets", None),
+        ("archive:/dep.assets/dep.assets", None),
     ],
 )
 def test_loose_external_mesh_identity(tmp_path, external, target):

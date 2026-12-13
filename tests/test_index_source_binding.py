@@ -151,3 +151,22 @@ def test_receipt_distinguishes_source_bound_and_legacy_indices(sample, tmp_path,
     assert result["source_index_revision"] == index.get("revision")
     assert result["source_index_toolchain"] == index.get("toolchain")
     assert result["draft_holds"] == result["original_holds"] == 1
+    assert result["publication"] == "fresh"
+
+
+def test_receipt_marks_a_reused_publication(sample, tmp_path, monkeypatch, capsys):
+    index = indexing.source_index(sample, static_preview=True)
+    library = tmp_path / "out" / "source" / "20261213T000000Z-0123abcd"
+    library.mkdir(parents=True)
+
+    def run(*args, **kwargs):
+        held, draft = [dict(row) for row in index["entries"] if row["source"]["class"] == "GameObject"]
+        held.update(report="original.json")
+        draft.update(status="HOLD", report="draft.json", reasons=["synthetic geometry"])
+        for row in (held, draft):
+            dump(library / row["report"], row)
+        return library, {"entries": [held, draft], "revision": indexing.revision(), "toolchain": "fixture"}
+
+    monkeypatch.setattr(audit, "run", run)
+    assert audit.main(audit_args(sample, tmp_path, index)) == 2
+    assert json.loads(capsys.readouterr().out)["publication"] == "reused"

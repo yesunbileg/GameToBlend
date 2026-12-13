@@ -7,7 +7,8 @@ cache="$root/work"
 mkdir -p "$cache"
 export UV_CACHE_DIR="$cache/uv"
 [[ -x "$root/.venv/bin/python" ]] || uv venv --python "$(command -v python3)" "$root/.venv"
-uv pip install --python "$root/.venv/bin/python" --requirements "$root/pyproject.toml" --extra test
+# Install the exact, hash-checked dependency set verified with this revision.
+uv pip install --python "$root/.venv/bin/python" --require-hashes --requirements "$root/requirements.lock"
 if [[ "${1:-}" != "--unity-tools" ]]; then
     exit 0
 fi

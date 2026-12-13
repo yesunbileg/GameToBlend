@@ -61,9 +61,16 @@ def test_ambiguity_reports_sorted_qualified_candidates_and_caps_list():
     graph, source = graph_for("archive:/CAB/duplicate.assets")
     names = [f"group-{i:02}/b.bundle" for i in range(MAX_CANDIDATES + 3)]
     for name in reversed(names):
-        serial = Serial(object())
+        # Each bundle mounts an archive named CAB that also holds duplicate.assets.
+        parent = object()
+        serial, mount = Serial(parent), Serial(parent)
         graph.sources[serial] = (name, "duplicate.assets")
+        graph.sources[mount] = (name, "CAB")
         graph.serialized["duplicate.assets"].append(serial)
+        graph.serialized["cab"].append(mount)
+    decoy = Serial(object())
+    graph.sources[decoy] = ("unmounted.bundle", "duplicate.assets")
+    graph.serialized["duplicate.assets"].append(decoy)
     token = pointer(source, 1, -9007199254740997)
     with pytest.raises(Hold, match="Missing or ambiguous"):
         graph.resolve(token, "Mesh")
@@ -116,13 +123,17 @@ def test_reference_audit_keeps_unique_records_only_and_bounds_per_asset():
 
 
 def test_candidate_identity_with_overlarge_chain_is_bounded_and_json_safe():
-    graph, source = graph_for("absent.assets")
-    serial = Serial(object())
+    graph, _ = graph_for("absent.assets")
+    parent = object()
+    origin, serial = Serial(parent, external="absent.assets"), Serial(parent)
     source_name = "a" * 800 + "\udcff"
-    graph.sources[serial] = (source_name, *("\udcff" * 260 for _ in range(11)))
+    chain = tuple("\udcff" * 260 for _ in range(10))
+    # The candidate is a sibling in the same nested container as the referencing member.
+    graph.sources[origin] = (source_name, *chain, "origin.assets")
+    graph.sources[serial] = (source_name, *chain, "absent.assets")
     graph.serialized["absent.assets"] = [serial]
     with pytest.raises(Hold):
-        graph.resolve(pointer(source, 1, 6), "Mesh")
+        graph.resolve(pointer(origin, 1, 6), "Mesh")
     issue, = graph.reference_trace.records.values()
     candidate, = issue["candidates"]
     assert candidate["identity_truncated"]

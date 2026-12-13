@@ -129,6 +129,9 @@ def main(argv=None):
         del index  # Release large frozen inventories before launching any workers.
         if args.expected_source_sha256 is not None and args.expected_source_sha256 != source_digest:
             raise ValueError("Live source content SHA-256 does not match the trusted digest.")
+        # A run folder that already existed means run() reused a verified earlier publication.
+        output = args.output.expanduser().resolve()
+        existing = {path for path in output.glob("*/*") if path.is_dir()} if output.is_dir() else set()
         library, manifest = run(
             args.source, args.output, args.db, args.permission_note,
             asset_id=list(pairs), static_preview=True, rebuild=args.rebuild, timeout=args.timeout,
@@ -141,6 +144,7 @@ def main(argv=None):
             raise ValueError("Source content changed during the draft audit; no shard receipt emitted.")
         result.update(binding, library=str(library), revision=manifest["revision"], toolchain=manifest["toolchain"],
                       shard=args.shard, source_index_sha256=index_digest, source_content_sha256=source_digest,
+                      publication="reused" if Path(library).resolve() in existing else "fresh",
                       inputs=dict(Counter(d["code"] for d in manifest.get("input_diagnostics", []))))
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 2 if result["draft_holds"] else 0

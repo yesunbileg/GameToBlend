@@ -194,3 +194,52 @@ def test_merger_rejects_cross_source_shards_and_marks_legacy():
         merge_receipts(index, digest, receipts)
     receipts[1]["source_content_sha256"] = digest
     assert merge_receipts(index, digest, receipts, expected_source_sha256=digest)["source_content_sha256"] == digest
+
+
+def merge_fixture():
+    digest = "f" * 64
+    rows = []
+    for original in ("a" * 24, "b" * 24):
+        uid = draft_id(original)
+        rows.extend([
+            {"id": original, "status": "HOLD", "static_preview_id": uid},
+            {"id": uid, "status": "SOURCE_PASS", "static_preview": {"source_id": original, "omissions": ["lamp"]}},
+        ])
+    index = {"entries": rows}
+    receipts = []
+    for shard in ("1/2", "2/2"):
+        uid, owner = next(iter(selection(index, shard).items()))
+        receipts.append(dict(shard=shard, revision="r1", toolchain="Blender 5.3 synthetic", source_index_sha256=digest,
+                             audited_drafts={uid: dict(status="PREVIEW", source_id=owner, original_report_sha256=digest,
+                                                       sha256=digest, preview_sha256=digest)},
+                             original_holds=1, selected=1, draft_holds=0, verified_previews=1, failed_drafts=[]))
+    return index, digest, receipts
+
+
+def test_merger_reports_publication_modes_and_can_require_fresh_shards():
+    from scripts.merge_static_preview_receipts import merge_receipts
+
+    index, digest, receipts = merge_fixture()
+    assert merge_receipts(index, digest, receipts)["publication_modes"] == {"unrecorded": 2}
+    receipts[0]["publication"], receipts[1]["publication"] = "fresh", "reused"
+    assert merge_receipts(index, digest, receipts)["publication_modes"] == {"fresh": 1, "reused": 1}
+    with pytest.raises(ValueError, match="fresh rebuild"):
+        merge_receipts(index, digest, receipts, require_fresh=True)
+    receipts[1]["publication"] = "fresh"
+    assert merge_receipts(index, digest, receipts, require_fresh=True)["publication_modes"] == {"fresh": 2}
+    receipts[1]["publication"] = "cached"
+    with pytest.raises(ValueError, match="publication mode"):
+        merge_receipts(index, digest, receipts)
+
+
+def test_merger_pins_the_converter_revision():
+    from scripts.merge_static_preview_receipts import merge_receipts
+
+    index, digest, receipts = merge_fixture()
+    assert merge_receipts(index, digest, receipts, expected_revision="r1")["revision"] == "r1"
+    with pytest.raises(ValueError, match="trusted revision"):
+        merge_receipts(index, digest, receipts, expected_revision="r0")
+    bound = index | {"index_schema": "gametoblend-source-index-v1", "revision": "r0"}
+    with pytest.raises(ValueError, match="source index revision"):
+        merge_receipts(bound, digest, receipts)
+    assert merge_receipts(bound | {"revision": "r1"}, digest, receipts)["revision"] == "r1"

@@ -72,6 +72,83 @@ def test_declared_size_exceeds_available_bytes(tmp_path, beacons):
         probe(path)
 
 
+def header_fields(path):
+    from gametoblend.unityfs_intake import probe
+
+    receipt = probe(path)
+    return receipt["compressed_metadata_bytes"], receipt["declared_expanded_metadata_bytes"], receipt["flags"]
+
+
+@pytest.mark.parametrize("size", [-1, -(2 ** 63), 0, 40])
+def test_declared_size_must_hold_header_and_metadata(tmp_path, beacons, size):
+    from gametoblend.unityfs_intake import probe
+
+    path = tmp_path / "small.bundle"
+    path.write_bytes(mutate(beacons, "size", size))
+    with pytest.raises(Hold, match="declared size .* cannot hold"):
+        probe(path)
+
+
+@pytest.mark.parametrize("expanded", [0, 23, 2 ** 32 - 1])
+def test_expanded_metadata_size_has_format_floor_and_budget(tmp_path, beacons, expanded):
+    from gametoblend.unityfs_intake import probe
+
+    path = tmp_path / "expanded.bundle"
+    path.write_bytes(mutate(beacons, "expanded", expanded))
+    with pytest.raises(Hold, match="expanded metadata size"):
+        probe(path)
+
+
+@pytest.mark.parametrize("compression", [2, 3])
+def test_lz4_metadata_expansion_is_bounded_by_the_block_format(tmp_path, beacons, compression):
+    from gametoblend.unityfs_intake import probe
+
+    path = tmp_path / "lz4.bundle"
+    path.write_bytes(beacons)
+    compressed, _, flags = header_fields(path)
+    flags = flags & ~0x3F | compression
+    path.write_bytes(mutate(mutate(beacons, "flags", flags), "expanded", 255 * compressed))
+    assert probe(path)["declared_expanded_metadata_bytes"] == 255 * compressed
+    path.write_bytes(mutate(mutate(beacons, "flags", flags), "expanded", 255 * compressed + 1))
+    with pytest.raises(Hold, match="LZ4 UnityFS metadata cannot expand"):
+        probe(path)
+
+
+def test_uncompressed_metadata_sizes_must_match(tmp_path):
+    from gametoblend.unityfs_intake import probe
+
+    path = tmp_path / "front.bundle"
+    payload = bundle({"fixture.resS": (b"source bytes", 0)}, packer="none")
+    path.write_bytes(payload)
+    compressed, expanded, _ = header_fields(path)
+    assert compressed == expanded
+    path.write_bytes(mutate(payload, "expanded", expanded + 1))
+    with pytest.raises(Hold, match="Uncompressed UnityFS metadata"):
+        probe(path)
+
+
+@pytest.mark.parametrize("compression", [4, 5, 0x3F])
+def test_unsupported_metadata_compression_rejected(tmp_path, beacons, compression):
+    from gametoblend.unityfs_intake import probe
+
+    path = tmp_path / "compression.bundle"
+    path.write_bytes(beacons)
+    flags = header_fields(path)[2] & ~0x3F | compression
+    path.write_bytes(mutate(beacons, "flags", flags))
+    with pytest.raises(Hold, match="compression type"):
+        probe(path)
+
+
+@pytest.mark.parametrize("version", [0, 5])
+def test_pre_unityfs_format_versions_rejected(tmp_path, beacons, version):
+    from gametoblend.unityfs_intake import probe
+
+    path = tmp_path / "old.bundle"
+    path.write_bytes(beacons[:8] + struct.pack(">I", version) + beacons[12:])
+    with pytest.raises(Hold, match="predates"):
+        probe(path)
+
+
 def test_other_bundle_signatures_delegated(tmp_path):
     from gametoblend.unityfs_intake import probe
 

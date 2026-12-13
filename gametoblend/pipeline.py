@@ -20,10 +20,11 @@ from . import __version__
 from .analyzer import analyze
 from .cache import SCENE_CODE as STREAMED_SCENE_CODE
 from .cache import (
+    companion_fingerprint,
     remember_scenes,
     reusable_publication,
     scene_options,
-    source_fingerprint,
+    source_fingerprints,
     unchanged_source,
 )
 from .category_overrides import load_category_overrides
@@ -766,19 +767,25 @@ def run(
         store = None
     cache_context = [tools, str(game_folder), project_name, only, asset_id, recipe, material_preview, static_preview, overrides,
                      permission.strip()]
-    cache_key = None
+    cache_key = source_key = source_digest = companion = None
+    if engine in ADAPTERS:
+        # Bind the run to the input bytes it starts from; publication re-checks them.
+        source_key, source_digest = source_fingerprints(source, root, probe, [rev, _toolchain_description("index")])
+        companion = companion_fingerprint(external) if external else None
     if not recovery and external is None and engine in ADAPTERS and store and not blender_error:
         try:
-            source_key = source_fingerprint(source, root, probe, [rev, _toolchain_description("index")])
             cache_key = data_hash([source_key, cache_context])
-            cached = None if rebuild else reusable_publication(game_folder, store.cached("publication", cache_key))
+            cached = None if rebuild else reusable_publication(
+                game_folder, store.cached("publication", cache_key), required_checks,
+            )
             if not rebuild and not cached:
                 options.update(scene_options(store, source_key))
         except (OSError, ValueError, sqlite3.Error, CompressionError) as exc:
             progress(f"Could not reuse prior conversion: {error_text(exc)}")
         else:
             if cached:
-                progress(f"Reused verified library in {perf_counter() - started:.2f}s")
+                progress(f"Reused verified library in {perf_counter() - started:.2f}s "
+                         "(earlier Blender QA, hashes rechecked; not rebuilt)")
                 return cached
     with tempfile.TemporaryDirectory(prefix=".building-", dir=game_folder) as pending:
         staging, library, category_ids = _initialize_workspace(pending)
@@ -834,11 +841,21 @@ def run(
             index["summary"]["INDEXED"] = counts["INDEXED"]
         if history_warnings:
             index["experience_warnings"] = history_warnings
+        if source_digest is not None:
+            index["source_content_sha256"] = source_digest
         dump(library / "asset_index.json", index)
+        # Fail closed before the final path exists: outputs must match one unchanged source.
+        if source_key is not None and not (
+            unchanged_source(source_key, source, root, probe, [revision(), _toolchain_description("index")])
+            and (companion_fingerprint(external) if external else None) == companion
+        ):
+            raise RuntimeError("Source files, SourceFiles or the converter changed during conversion. "
+                               "Nothing was published; convert again.")
         library.rename(library_final)
     if store is not None:
         try:
             store.record(run_id, index, library_final, attempts)
+            # The source may still change after the publication gate; such runs are not reused.
             if cache_key and not extraction["errors"] and unchanged_source(
                 source_key, source, root, probe, [revision(), _toolchain_description("index")],
             ):

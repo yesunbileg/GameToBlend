@@ -102,12 +102,14 @@ def test_explicit_stream_never_falls_back_or_reads_past_end(tmp_path, reference,
     assert not list((tmp_path / "stage" / "images").iterdir())
 
 
-def test_nonlocal_bare_stream_is_ambiguous(tmp_path):
+@pytest.mark.parametrize("resources", [{"b/paint.resS": RED}, {"b/paint.resS": RED, "c/paint.resS": GREEN}])
+def test_nonlocal_bare_stream_is_rejected(tmp_path, resources):
+    # A bare loose stream path names a sibling of its serialized file, even with one namesake elsewhere.
     data = scene()
     stream_texture(data, "paint.resS")
-    rows = run_scene(tmp_path, data, {"b/paint.resS": RED, "c/paint.resS": GREEN})
+    rows = run_scene(tmp_path, data, resources)
     assert rows["GameObject"]["status"] == "HOLD"
-    assert "ambiguous" in rows["GameObject"]["reasons"][0]
+    assert "Missing or ambiguous streamed payload paint.resS" in rows["GameObject"]["reasons"][0]
 
 
 @pytest.mark.parametrize(("alias", "sibling"), [(f.CAB, True), (f.CAB, False), ("wrong-CAB", True)])

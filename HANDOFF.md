@@ -4,6 +4,19 @@
 
 2026-12-12 UTC · `cloud/creator-library-20261212` · хөрвүүлэгчийн `revision()` утга `49e5ed7dbe88747f21e3`
 
+## 2026-12-13 · Бүрэн аудит ба шууд засвар (`claude/happy-shannon-9e4sln`)
+
+Дэлгэрэнгүй: [docs/audits/2026-12-13-remediation.md](docs/audits/2026-12-13-remediation.md). Суурь `5e19a1e`. Source `7434ed2`-ийг өөрчлөөгүй, тоглоомыг ажиллуулаагүй.
+
+- **A01:** external лавлагаа authored identity-гаараа шийдэгдэнэ. `archive:/<archive>/<member>`-ийн хоёр нэр нэг container-т таарна. `Library/unity default resources` болон `Resources/unity_builtin_extra` нь Unity player-ийн Data хавтасны `Resources/`-д очно. Өөр хавтас эсвэл өөр bundle-ийн ижил нэртэй файлыг (stream орно) сонгохгүй.
+- **A03:** UnityFS header-ийн хувилбар, declared size, шахалтын төрөл, expanded metadata-ийн хил. Бодит 65 bundle бүгд хүлээн авагдсан.
+- **A04:** кэшээс дахин ашиглах manifest-ийн төлөв бүрийн schema, summary, QA шалгалт, HOLD тайланг тулгана.
+- **A05:** эх, SourceFiles эсвэл converter өөрчлөгдвөл эцсийн хавтас үүсэхээс өмнө зогсоож юу ч нийтлэхгүй. `asset_index.json`-д `source_content_sha256`.
+- **A07:** receipt-д `publication: fresh|reused`; merge-д `--require-fresh`, `--expected-revision`.
+- **A08:** ачаалал ихтэй задалсан объектыг graph-д хадгалахгүй.
+- **A15/A16:** CI `claude/**` салбарт ажиллана; `requirements.lock` (SHA-256) болон `Pillow==13.0.0`.
+- **Нээлттэй:** A09 гурван rig, A10 48 scene, бүх SOURCE_PASS-ийн Blender хөрвүүлэлт, fidelity. Production READY сан NO-GO хэвээр.
+
 ## Юу өөрчлөгдсөн бэ
 
 - Хүссэн загвар бүрийн бүтэн ID-г давтан өгч нэг удаагийн уншилтаар багц хөрвүүлнэ. Давхардсан ID-г нэгтгэнэ. Нэг ID алга бол бусдын үр дүнг хадгалж, дутуу сонголтын тайлан гаргана.

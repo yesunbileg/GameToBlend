@@ -2,6 +2,15 @@
 
 Чи GameToBlend төслийн дараагийн инженер. Эхлээд `HANDOFF.md`-ийн сүүлийн шалгалт, `README.md` болон ажиллах модны өөрчлөлтийг унш. Доорх ажлыг эхний батлагдсан алдаанаас нь эхлэн код, тесттэй нь хэрэгжүүл. Дүнгээ Монгол хэлээр өг.
 
+## 2026-12-13 · Шууд засварын дараах эхлэл
+
+`claude/happy-shannon-9e4sln` салбарт A01, A03, A04, A05, A07, A08, A15, A16 засагдсан ([тайлан](audits/2026-12-13-remediation.md)). Эдгээрийг дахин бүү нээ; regression тестийг нь эвдэхгүйгээр үргэлжлүүл. Анхаарах өөрчлөлтүүд:
+
+- External лавлагаа ижил нэрээр нөхөгдөхгүй. Шинэ HOLD нь authored зам болон `missing_external`, `ambiguous_external`, `unsupported_external` кодтой.
+- Эх эсвэл SourceFiles хөрвүүлэлтийн явцад өөрчлөгдвөл `run()` нийтлэхгүйгээр `RuntimeError` өгнө. Эхийг тогтвортой байлгаад дахин ажиллуул.
+- Хамаарлыг `./bin/setup` нь `requirements.lock`-оос SHA-256 шалгаж суулгана. Хувилбар ахиулахдаа бүх тестийг дахин ажиллуулж, түгжээгээ шинэчил.
+- Дараагийн тэргүүлэх ажил: доорх A09 rig, дараа нь шинэ revision дээр 535 нооргийн `--rebuild` receipt (`merge_static_preview_receipts --require-fresh --expected-revision`).
+
 ## Сүүлийн батлагдсан алхам
 
 - Goat болон ChickenCollectionItem тусдаа proxy сорилоор эх Float64, scripts-off reopen, цэвэр Append, амьд ясны засвар давсан. Production validator proxy бүтцийг зөвшөөрдөггүй тул төлөвийг өөрчлөхгүй. CS_Waitress ижил аргаар rest дээр унасан. Нарийвчлалын contract өөрчлөхөөс өмнө `HANDOFF.md`-ийн хэмжилтийг ашигла.

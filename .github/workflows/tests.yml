@@ -2,7 +2,8 @@ name: GameToBlend tests
 
 on:
   push:
-    branches: [main]
+    # Candidate commits on agent branches get the same production-isolation run as main.
+    branches: [main, 'claude/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -66,7 +67,10 @@ jobs:
       - name: Install Python test dependencies
         run: |
           python3 -m venv .venv
-          .venv/bin/python -m pip install '.[test]'
+          # Install only the exact, hash-checked dependency set, then the project itself.
+          .venv/bin/python -m pip install --require-hashes -r requirements.lock
+          .venv/bin/python -m pip install --no-deps .
+          .venv/bin/python -m pip check
 
       - name: Check Python code
         run: .venv/bin/ruff check gametoblend tests scripts

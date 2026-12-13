@@ -122,8 +122,8 @@ def test_shared_stream_byte_change_and_new_namesake_invalidate_publication(tmp_p
         203: ("MeshFilter", {"m_GameObject": fixture.ptr(201), "m_Mesh": fixture.ptr(5)}),
         204: ("MeshRenderer", {**data[4][1], "m_GameObject": fixture.ptr(201)}),
     })
-    stream = src / "b/paint.resS"
-    write_files(src, {"a/paint.assets": fixture.serialize(data), "b/paint.resS": GREEN})
+    stream = src / "a/paint.resS"
+    write_files(src, {"a/paint.assets": fixture.serialize(data), "a/paint.resS": GREEN})
     args = src, tmp_path / "out", tmp_path / "history.sqlite", "synthetic test inputs"
 
     def owners(report):
@@ -150,9 +150,16 @@ def test_shared_stream_byte_change_and_new_namesake_invalidate_publication(tmp_p
     assert changed != cold
     assert_owners(report, RED)
 
+    # A namesake elsewhere changes the source snapshot, not the authored sibling payload.
     write_files(src, {"c/paint.resS": GREEN})
+    namesake, report = pipeline.run(*args, only="Painted panel")
+    assert namesake not in (cold, changed)
+    assert_owners(report, RED)
+
+    stream.unlink()
     rejected, report = pipeline.run(*args, only="Painted panel")
-    assert rejected not in (cold, changed)
+    assert rejected not in (cold, changed, namesake)
     rows = owners(report)
     assert len(rows) == 2
-    assert all(row["status"] == "HOLD" and "ambiguous" in str(row["reasons"]) for row in rows)
+    assert all(row["status"] == "HOLD" and "Missing or ambiguous streamed payload" in str(row["reasons"])
+               for row in rows)

@@ -67,6 +67,18 @@ UNSUPPORTED_TYPES = {"Texture2DArray": "Textures", "Cubemap": "Textures", "Terra
 # Best-effort name/dependency discovery skips known input-decoding failures,
 # not arbitrary programming errors; conversion diagnoses the selected roots.
 DISCOVERY_READ_ERRORS = (ValueError, EOFError, StructError, TypeTreeError)
+# A Unity player opens these authored externals from its own Data/Resources folder:
+# the editor path of the default resources is remapped, the extra file is Data-relative.
+UNITY_BUILTIN_EXTERNALS = {
+    "library/unity default resources": "unity default resources",
+    "resources/unity_builtin_extra": "unity_builtin_extra",
+}
+# Classes whose parsed objects carry vertex, pixel, curve or sample payloads. They are
+# parsed again on demand; their decoded results live in the bounded caches below.
+UNRETAINED_CLASSES = frozenset({
+    "Mesh", "Texture2D", "Texture2DArray", "Texture3D", "Cubemap", "AnimationClip",
+    "AudioClip", "Font", "TerrainData", "VideoClip",
+})
 STREAMED_SCENE_MARKER = "m_IsStreamedSceneAssetBundle"
 SHADOW_CAST_OFF = 0
 SHADOWS_ONLY = 3  # UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly
@@ -405,9 +417,73 @@ class UnityGraph:
 
     def get(self, reader):
         key = id(reader)
-        if key not in self.objects:
-            self.objects[key] = reader.parse_as_object()
-        return self.objects[key]
+        parsed = self.objects.get(key)
+        if parsed is None:
+            parsed = reader.parse_as_object()
+            # Payload classes are decoded once into their own caches; retaining every parsed
+            # mesh, image and clip made a full index hold all of them until the worker exits.
+            if reader.type.name not in UNRETAINED_CLASSES:
+                self.objects[key] = parsed
+        return parsed
+
+    def _container(self, serial):
+        """Source identity of the bundle holding a serialized member; None for a loose file."""
+        identity = self.sources[serial]
+        return identity[:-1] if len(identity) > 1 else None
+
+    def _member(self, serial):
+        return self.sources[serial][-1].replace("\\", "/").casefold()
+
+    def _builtin_data_folder(self, serial):
+        """Player Data folder of a loose `<Data>/Resources/<built-in>` file, else None."""
+        identity = self.sources[serial]
+        path = PurePosixPath(identity[0])
+        return path.parent.parent if len(identity) == 1 and path.parent.name.casefold() == "resources" else None
+
+    def _external_options(self, serial, authored):
+        """Serialized files named exactly by one authored external path.
+
+        Returns ``(code, options)``; ``code`` is set when the path form itself is
+        rejected. No branch falls back to a same-named file in another location.
+        """
+        external = authored.replace("\\", "/")
+        folded = external.casefold()
+        origin = self.sources[serial]
+        container = self._container(serial)
+        if folded.startswith("archive:/"):
+            # archive:/<archive>/<member>: Unity mounts a bundle under the name of one of its
+            # own serialized members, so the archive and member names must share one container.
+            parts = folded[len("archive:/"):].split("/")
+            if len(parts) != 2 or not all(parts):
+                return "unsupported_external", []
+            archive, member = parts
+            mounts = {self._container(item) for item in self.serialized[archive]
+                      if self._member(item) == archive} - {None}
+            options = [item for item in self.serialized[member]
+                       if self._container(item) in mounts and self._member(item) == member]
+            if container in mounts:
+                options = [item for item in options if self._container(item) == container]
+            return None, options
+        if builtin := UNITY_BUILTIN_EXTERNALS.get(folded):
+            # A loose player file sits in its Data folder; a bundle can only use the
+            # built-in resources of a Data folder that contains the bundle file.
+            location = PurePosixPath(origin[0])
+            folders = {location.parent} if container is None else set(location.parents)
+            return None, [item for item in self.serialized[builtin] if self._builtin_data_folder(item) in folders]
+        if "/" in external or ":" in external:
+            if container is not None:
+                return "unsupported_external", []
+            # An explicit filesystem path is relative to the loose referencing file.
+            target = posixpath.normpath(posixpath.join(PurePosixPath(origin[0]).parent, external))
+            if external.startswith("/") or ":" in external or target == ".." or target.startswith("../"):
+                return "external_outside_source", []
+            basename = external.rsplit("/", 1)[-1].casefold()
+            return None, [item for item in self.serialized[basename] if self.sources[item] == (target,)]
+        if container is None:
+            parent = PurePosixPath(origin[0]).parent
+            return None, [item for item in self.serialized[folded] if len(self.sources[item]) == 1
+                          and PurePosixPath(self.sources[item][0]).parent == parent]
+        return None, [item for item in self.serialized[folded] if self._container(item) == container]
 
     def resolve(self, pointer, expected=None, *, origin=None, relation=None):
         def unresolved(code, reason, **details):
@@ -425,34 +501,16 @@ class UnityGraph:
             if file_id <= 0 or file_id > len(serial.externals):
                 raise unresolved("invalid_external_index", f"Invalid external file index {file_id} for PathID {path_id}")
             authored = serial.externals[file_id - 1].path
-            external = authored.replace("\\", "/")
-            basename = external.rsplit("/", 1)[-1]
-            options = self.serialized[basename.casefold()]
-            if (serial.parent is self.env and not external.casefold().startswith("archive:/")
-                    and ("/" in external or ":" in external)):
-                # These are explicit filesystem paths, not Unity archive aliases.
-                # Match only indexed loose files and never fall back to a namesake.
-                label = authored
-                parent = PurePosixPath(self.sources[serial][0]).parent
-                target = posixpath.normpath(posixpath.join(parent, external))
-                if external.startswith("/") or ":" in external or target == ".." or target.startswith("../"):
-                    raise unresolved("external_outside_source",
-                                     f"External Unity file {authored} leaves the source root for PathID {path_id}",
-                                     authored=authored)
-                options = [item for item in options if item.parent is self.env and self.sources[item] == (target,)]
-            else:
-                label = basename
-                if serial.parent is self.env:
-                    parent = PurePosixPath(self.sources[serial][0]).parent
-                    siblings = [item for item in options if item.parent is self.env
-                                and PurePosixPath(self.sources[item][0]).parent == parent]
-                else:
-                    siblings = [item for item in options if item.parent is serial.parent]
-                if siblings:
-                    options = siblings
+            code, options = self._external_options(serial, authored)
+            if code == "external_outside_source":
+                raise unresolved(code, f"External Unity file {authored} leaves the source root for PathID {path_id}",
+                                 authored=authored)
+            if code == "unsupported_external":
+                raise unresolved(code, f"Unsupported external Unity path {authored} for PathID {path_id}",
+                                 authored=authored)
             if len(options) != 1:
                 raise unresolved("ambiguous_external" if options else "missing_external",
-                                 f"Missing or ambiguous external Unity file {label} for PathID {path_id}",
+                                 f"Missing or ambiguous external Unity file {authored} for PathID {path_id}",
                                  authored=authored, candidates=options)
             serial = options[0]
         reader = serial.objects.get(path_id)
@@ -489,8 +547,8 @@ class UnityGraph:
             if target == ".." or target.startswith("../"):
                 raise Hold(f"Streamed payload {name} leaves the source root")
             return [entry for entry in loose if entry[0] == target]
-        siblings = [entry for entry in loose if PurePosixPath(entry[0]).parent == parent]
-        return siblings or loose
+        # A bare loose stream path is relative to its serialized file: never use a namesake elsewhere.
+        return [entry for entry in loose if PurePosixPath(entry[0]).parent == parent]
 
     def stream(self, reader, name, offset, size, *, index_only=False):
         options = self._stream_options(reader, name)
