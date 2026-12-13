@@ -72,6 +72,13 @@ def parser():
     history = cmd.add_parser("history", help="Inspect stored passes, failures and qualified recipes")
     history.add_argument("--db", type=Path, default=DEFAULT_DB)
 
+    review = cmd.add_parser("creator-review", help="Record feedback on exact published Blender bytes; never promote a draft")
+    review.add_argument("run_id", help="run_id in asset_index.json")
+    review.add_argument("asset_id", help="id of the reviewed entry")
+    review.add_argument("artifact_sha256", help="sha256 of the reviewed Blender file")
+    review.add_argument("decision", choices=("accept", "reject"))
+    review.add_argument("--db", type=Path, default=DEFAULT_DB)
+
     cmd.add_parser("tools", help="Show the installed Unity and Blender tools")
     cmd.add_parser("gui", help="Open the desktop folder picker")
     return cli
@@ -135,6 +142,12 @@ def main(argv=None):
             except (OSError, sqlite3.Error) as exc:
                 raise RuntimeError(f"Cannot read experience database {args.db}. Use --db to select a readable SQLite file. {exc}") from exc
             print_json(report)
+        elif args.command == "creator-review":
+            try:
+                print_json(Experience(args.db).record_creator_review(
+                    args.run_id, args.asset_id, args.artifact_sha256, args.decision))
+            except (OSError, sqlite3.Error) as exc:
+                raise RuntimeError(f"Cannot update experience database {args.db}: {exc}") from exc
         elif args.command == "tools":
             show_tools()
         elif args.command == "gui":

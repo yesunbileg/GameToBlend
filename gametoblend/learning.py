@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
@@ -52,6 +53,15 @@ class Experience:
                     disposition TEXT NOT NULL,
                     evidence TEXT NOT NULL,
                     PRIMARY KEY (run_id, asset_id)
+                );
+                CREATE TABLE IF NOT EXISTS creator_reviews (
+                    sequence INTEGER PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    asset_id TEXT NOT NULL,
+                    artifact_sha256 TEXT NOT NULL,
+                    decision TEXT NOT NULL CHECK (decision IN ('accept', 'reject')),
+                    publication TEXT NOT NULL CHECK (publication IN ('READY', 'PREVIEW')),
+                    reviewed_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS reuse (
                     scope TEXT NOT NULL,
@@ -118,11 +128,35 @@ class Experience:
             db.executemany("INSERT INTO publication VALUES (?, ?, ?, ?)", [
                 (run_id, entry["id"], entry["status"], encode({
                     "checks": entry.get("qa", []), "timings": entry.get("timings", {}),
+                    "artifact_sha256": entry.get("sha256") if entry["status"] in {"READY", "PREVIEW"} else None,
                     "reasons": entry.get("reasons", []),
                     "shader_approximations": entry.get("material_approximations", []),
                 }))
                 for entry in index.get("entries", []) if entry.get("variant")
             ])
+
+    def record_creator_review(self, run_id, asset_id, artifact_sha256, decision):
+        """Add an explicit review; never change publication status or recipe rankings."""
+        if not isinstance(artifact_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", artifact_sha256):
+            raise ValueError("Provide the exact lowercase Blender artifact SHA-256")
+        if decision not in ("accept", "reject"):
+            raise ValueError("Creator review decision must be accept or reject")
+        with closing(self.connect()) as db, db:
+            row = db.execute(
+                "SELECT disposition, evidence FROM publication WHERE run_id = ? AND asset_id = ?",
+                (run_id, asset_id),
+            ).fetchone()
+            recorded = json.loads(row[1]) if row and row[0] in {"READY", "PREVIEW"} else None
+            if not isinstance(recorded, dict) or recorded.get("artifact_sha256") != artifact_sha256:
+                raise ValueError("No matching recorded verified Blender publication; use the run's artifact SHA-256")
+            result = {"run_id": run_id, "asset_id": asset_id, "artifact_sha256": artifact_sha256,
+                      "decision": decision, "publication": row[0], "reviewed_at": now()}
+            db.execute(
+                """INSERT INTO creator_reviews
+                   (run_id, asset_id, artifact_sha256, decision, publication, reviewed_at)
+                   VALUES (:run_id, :asset_id, :artifact_sha256, :decision, :publication, :reviewed_at)""", result,
+            )
+        return result
 
     def inspect(self):
         with closing(self.connect()) as db, db:
@@ -137,6 +171,14 @@ class Experience:
                 "publication_outcomes": dict(db.execute(
                     "SELECT disposition, COUNT(*) FROM publication GROUP BY disposition ORDER BY disposition"
                 )),
+                "creator_reviews": [
+                    {"run_id": run_id, "asset_id": asset_id, "artifact_sha256": digest,
+                     "decision": decision, "publication": publication, "reviewed_at": timestamp}
+                    for run_id, asset_id, digest, decision, publication, timestamp in db.execute(
+                        """SELECT run_id, asset_id, artifact_sha256, decision, publication, reviewed_at
+                           FROM creator_reviews ORDER BY sequence"""
+                    )
+                ],
                 "outcomes": [
                     {"method": method, "outcome": outcome, "count": count} for method, outcome, count in db.execute(
                         "SELECT method, outcome, COUNT(*) FROM attempts GROUP BY method, outcome ORDER BY method, outcome"

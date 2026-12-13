@@ -1,4 +1,5 @@
 import queue
+import re
 import subprocess
 import threading
 import tkinter as tk
@@ -18,6 +19,7 @@ _TITLE = "Unity → Blender"
 _POLL_MS = 120
 _EVENT_BATCH = 40
 _ROW_BATCH = 100
+_STABLE_ID = re.compile(r"[0-9a-f]{24}")
 
 
 def _summary(library, index):
@@ -81,6 +83,59 @@ _SLOT_LABELS = {
     "mapped": "Холбосон", "retained_only": "Хадгалсан, холбоогүй",
     "unresolved": "Холбоос дутуу", "unsupported": "Дэмжихгүй", "ignored_obsolete": "Хуучин суваг",
 }
+
+
+def _stable_id(value):
+    return isinstance(value, str) and _STABLE_ID.fullmatch(value) is not None
+
+
+def _native_asset(entry):
+    return (entry is not None and entry.get("source", {}).get("class") == "GameObject"
+            and _stable_id(entry.get("id")))
+
+
+def diagnostic_rows(entry):
+    """Actionable issues only: match evidence, never display names or shared geometry."""
+    if not _native_asset(entry):
+        return
+    for issue in entry.get("renderer_slot_errors", []):
+        renderer, material = issue.get("renderer_id"), issue.get("material_id")
+        index, error = issue.get("slot_index"), issue.get("error")
+        if (not _stable_id(renderer) or (material is not None and not _stable_id(material))
+                or type(index) is not int or index < 0 or not error):
+            continue
+        path = issue.get("renderer_path")
+        label = f"{path} · {renderer}" if path else renderer
+        yield ("renderer", renderer, index, material, error), (
+            f"{label} · материалын байрлал {index} ({material or 'ID байхгүй'}) · {error}"
+        )
+    for slot in entry.get("texture_slots", []):
+        material, channel, texture = slot.get("material_id"), slot.get("slot"), slot.get("texture_id")
+        if not _stable_id(material) or not channel or (texture is not None and not _stable_id(texture)):
+            continue
+        label = f"{slot.get('material') or 'Материал'} · {material} · {channel}"
+        if missing := slot.get("missing_uv_renderers"):
+            uv = slot.get("uv_map")
+            for renderer in missing:
+                if _stable_id(renderer) and uv and texture:
+                    yield ("uv", renderer, material, channel, texture, uv), (
+                        f"{label} · {renderer} · {uv} дутуу · {texture}"
+                    )
+            continue
+        state = slot.get("result")
+        if state not in {"unresolved", "unsupported", "retained_only"}:
+            continue
+        pointer = slot.get("pointer") or {}
+        file_id, path_id = pointer.get("file_id"), pointer.get("path_id")
+        if texture is None and (type(file_id) is not int or type(path_id) is not int):
+            continue
+        binding = texture or (file_id, path_id)
+        error = slot.get("error") or slot.get("material_error")
+        state_label = _SLOT_LABELS[state]
+        binding_label = texture or f"FileID {file_id}, PathID {path_id}"
+        yield ("texture", material, channel, binding, state, error), (
+            f"{label} · {binding_label} · {state_label}" + (f" · {error}" if error else "")
+        )
 
 
 def diagnostic_text(entry):
@@ -175,7 +230,9 @@ class Window(ttk.Frame):
         ttk.Button(discovery, text="Материал, зураг ашигласан моделууд",
                    command=lambda: self.discover(owners=True)).pack(side="left", padx=6)
         ttk.Button(discovery, text="Сонгосныг хөрвүүлэх", command=self.convert_selection).pack(side="left")
-        ttk.Button(discovery, text="Дэлгэрэнгүй", command=self.show_details).pack(side="left", padx=6)
+        ttk.Button(discovery, text="Сонгосныг дахин шалгах",
+                   command=lambda: self.convert_selection(rebuild=True)).pack(side="left", padx=6)
+        ttk.Button(discovery, text="Дэлгэрэнгүй", command=self.show_details).pack(side="left")
 
         panel = ttk.Frame(self)
         panel.grid(row=7, column=0, columnspan=4, sticky="nsew")
@@ -251,11 +308,26 @@ class Window(ttk.Frame):
         rows = sorted(self.tree.get_children(), key=lambda row: ranks.get(self.tree.set(row, "status"), len(order)))
         self.tree.set_children("", *rows)
 
-    def convert_selection(self):
+    def select_diagnostic_assets(self, entry, key):
+        if (self.running or self.source.get().strip() != self.lookup_source
+                or not any(item is entry for item in self.entries.values())
+                or not any(issue == key for issue, _ in diagnostic_rows(entry))):
+            self.status.set("Одоогийн жагсаалтаас тайлбарыг дахин нээнэ үү.")
+            return False
+        rows = [row for row, item in self.entries.items()
+                if any(issue == key for issue, _ in diagnostic_rows(item))]
+        self.tree.selection_set(*rows)
+        self.tree.focus(rows[0])
+        self.tree.see(rows[0])
+        count = len({self.entries[row]["id"] for row in rows})
+        self.status.set(f"Одоогийн жагсаалтаас {count} загвар сонголоо. Сонгосныг дахин шалгах товчийг дарна уу.")
+        return True
+
+    def convert_selection(self, *, rebuild=False):
         if self.running:
             return
-        entries = [self.entries[row] for row in self.tree.selection()]
-        if not entries or any(e.get("source", {}).get("class") != "GameObject" for e in entries):
+        entries = [self.entries.get(row) for row in self.tree.selection()]
+        if not entries or not all(_native_asset(entry) for entry in entries):
             self.status.set("Хөрвүүлэх Unity загвараа жагсаалтаас сонгоно уу.")
             return
         if self.source.get().strip() != self.lookup_source:
@@ -264,7 +336,7 @@ class Window(ttk.Frame):
         if any(e.get("static_preview") for e in entries) and not self.static_preview.get():
             self.status.set("Сонгосон нооргийг хөрвүүлэхийн тулд Статик ноорог сонголтыг идэвхжүүлнэ үү.")
             return
-        self.start(asset_id=[e["id"] for e in entries])
+        self.start(asset_id=list(dict.fromkeys(e["id"] for e in entries)), rebuild=rebuild)
 
     def show_details(self):
         entry = self.selected_entry()
@@ -285,6 +357,22 @@ class Window(ttk.Frame):
         text = diagnostic_text(entry)
         view.insert("1.0", text)
         view.configure(state="disabled")
+        if rows := dict(diagnostic_rows(entry)):
+            actions = ttk.Frame(details)
+            actions.pack(fill="x", padx=6, pady=(6, 0))
+            ttk.Label(actions, text="Renderer / материалын асуудал").pack(anchor="w")
+            issues = ttk.Combobox(actions, values=list(rows.values()), state="readonly")
+            issues.current(0)
+            issues.pack(side="left", fill="x", expand=True)
+            keys = tuple(rows)
+
+            def select_issue():
+                selected = issues.current()
+                if selected >= 0 and self.select_diagnostic_assets(entry, keys[selected]):
+                    details.destroy()
+                    self.tree.focus_set()
+
+            ttk.Button(actions, text="Хамаарах загваруудыг сонгох", command=select_issue).pack(side="right", padx=(6, 0))
         ttk.Button(details, text="Тайлбар хуулах", command=lambda: self.copy_details(text=text)).pack(pady=6)
         details.bind("<Escape>", lambda _: details.destroy())
         view.focus_set()
@@ -298,8 +386,11 @@ class Window(ttk.Frame):
             self.status.set("Сонгосон загварын тайлбарыг хууллаа.")
         return "break"
 
-    def start(self, *, asset_id=None):
+    def start(self, *, asset_id=None, rebuild=False):
         if self.running:
+            return
+        if rebuild and not asset_id:
+            self.status.set("Дахин шалгах Unity загвараа жагсаалтаас сонгоно уу.")
             return
         source, output, note = (item.get().strip() for item in (self.source, self.output, self.note))
         if not source or not output or not note:
@@ -308,7 +399,7 @@ class Window(ttk.Frame):
         convert = partial(
             run, source, output, self.database, note,
             only=(self.only.get().strip() or None) if asset_id is None else None,
-            asset_id=asset_id,
+            asset_id=asset_id, rebuild=rebuild,
             recovery=self.recovery.get() if asset_id is None else False,
             material_preview=self.material_preview.get(),
             static_preview=self.static_preview.get(),

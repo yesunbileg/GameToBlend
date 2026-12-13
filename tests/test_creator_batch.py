@@ -51,8 +51,9 @@ def test_source_lookup_honors_user_material_setting(monkeypatch):
 
 
 def test_multiple_selected_models_never_start_a_broad_build():
-    rows = {"a": {"id": "a", "source": {"class": "GameObject"}},
-            "b": {"id": "b", "source": {"class": "GameObject"}, "static_preview": {"source_id": "x"}}}
+    first, second = "a" * 24, "b" * 24
+    rows = {"a": {"id": first, "source": {"class": "GameObject"}},
+            "b": {"id": second, "source": {"class": "GameObject"}, "static_preview": {"source_id": "c" * 24}}}
     window = SimpleNamespace(running=False, entries=rows, source=control("origin"), lookup_source="origin",
                              tree=SimpleNamespace(selection=lambda: tuple(rows)), static_preview=control(False),
                              status=Mock(), start=Mock())
@@ -60,7 +61,7 @@ def test_multiple_selected_models_never_start_a_broad_build():
     window.start.assert_not_called()
     window.static_preview = control(True)
     gui.Window.convert_selection(window)
-    window.start.assert_called_once_with(asset_id=["a", "b"])
+    window.start.assert_called_once_with(asset_id=[first, second], rebuild=False)
     rows["file"] = {"source": {"class": "Texture2D"}}
     gui.Window.convert_selection(window)
     assert window.start.call_count == 1

@@ -124,6 +124,19 @@ def _property_value(value):
     return repr(value)
 
 
+def source_texture_sampler(texture):
+    """Serialized texture fields only; these do not establish shader sampler behavior."""
+    settings = texture.m_TextureSettings
+    fields = {
+        "filter_mode": settings.m_FilterMode, "aniso": settings.m_Aniso, "mip_bias": settings.m_MipBias,
+        "wrap_mode": settings.m_WrapMode, "wrap_u": settings.m_WrapU, "wrap_v": settings.m_WrapV,
+        "wrap_w": settings.m_WrapW, "mip_count": texture.m_MipCount, "legacy_mipmap": texture.m_MipMap,
+        "mips_stripped": texture.m_MipsStripped,
+    }
+    return {key: value for key, value in fields.items()
+            if value is not None and (not isinstance(value, float) or math.isfinite(value))}
+
+
 def property_map(pairs, owner="Material", table="saved properties"):
     result = {}
     for key, value in pairs or ():
@@ -742,7 +755,7 @@ class Package:
             if slot in cube_slots:
                 cube, cube_id = self.target(reader, slot, texenvs[slot].m_Texture, "Cubemap")
                 texture = self.graph.get(cube)
-                self.refs[cube_id]["name"] = texture.m_Name
+                self.refs[cube_id].update(name=texture.m_Name, source_sampler=source_texture_sampler(texture))
                 if texture.m_Width <= 0 or texture.m_Height != texture.m_Width or texture.m_ImageCount != 6:
                     raise Hold(f"Cubemap PathID {cube.path_id} lacks six square source faces")
                 stream = texture.m_StreamData
@@ -763,7 +776,7 @@ class Package:
                 raise Hold(f"Cubemap {slot} requires verified face orientation and Unity reflection sampling")
             texture, image_id = self.target(reader, slot, texenvs[slot].m_Texture, "Texture2D")
             tex = self.graph.get(texture)
-            self.refs[image_id]["name"] = tex.m_Name
+            self.refs[image_id].update(name=tex.m_Name, source_sampler=source_texture_sampler(tex))
             mode = tex.m_TextureSettings.m_FilterMode
             label = f"Texture2D PathID {texture.path_id} bound to {slot} uses m_FilterMode={mode}"
             if mode not in {0, 1, 2}:
@@ -790,7 +803,10 @@ class Package:
             if usage == "packed":
                 image_id += "-packed"
                 image = image | {"id": image_id, "alpha_mode": "CHANNEL_PACKED"}
-            self.images[image_id] = image
+            self.images[image_id] = image | {
+                "planned_sampler": {"filter_mode": min(mode, 1), "wrap_mode": image["wrap"],
+                                    "base_mip_only": base_mip_preview},
+            }
             return {"image": image_id, "scale": textures[slot]["scale"], "offset": textures[slot]["offset"]}
 
         shader_cull_default = None
@@ -821,7 +837,8 @@ class Package:
                         kind = "Cubemap" if slot in cube_slots else "Texture2D"
                         image = self.graph.resolve(item.m_Texture, kind, origin=reader, relation=slot)
                         image_id = self.link(reader, slot, image)
-                        self.refs[image_id]["name"] = self.graph.get(image).m_Name
+                        texture = self.graph.get(image)
+                        self.refs[image_id].update(name=texture.m_Name, source_sampler=source_texture_sampler(texture))
                     except DISCOVERY_READ_ERRORS:
                         # The original material HOLD remains authoritative.
                         continue

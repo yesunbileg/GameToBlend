@@ -1,7 +1,7 @@
 """Source evidence for selecting a model. A shared mesh never transfers a binding."""
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
 from .materials import SHADERS
@@ -75,6 +75,8 @@ def _texture_slots(spec):
                 "pointer": {"file_id": pointer[0], "path_id": pointer[1]},
                 "texture_id": texture_id, "texture": refs.get(texture_id, {}).get("name"),
             }
+            if sampler := refs.get(texture_id, {}).get("source_sampler"):
+                record["source_sampler"] = sampler
             for key in ("scale", "offset"):
                 # Even a rejected material must leave a JSON-safe diagnostic.
                 if all(math.isfinite(v) for v in source[key]):
@@ -114,6 +116,16 @@ def native_evidence(spec):
         paths[node["id"]] = [*prefix, node["name"]]
         owners[node["game_object"]] = "/".join(paths[node["id"]])
     renderers = list(_renderer_slots(spec, owners))
+    triangle_counts = {}
+    for renderer in renderers:
+        mesh_id, index = renderer.get("mesh_id"), renderer["slot_index"]
+        mesh = spec["meshes"].get(mesh_id)
+        if not mesh or index >= mesh["submeshes"]:
+            continue
+        if mesh_id not in triangle_counts:
+            triangle_counts[mesh_id] = Counter(mesh["slots"])
+        renderer.update(submesh_index=index, triangle_count=triangle_counts[mesh_id][index],
+                        source_uv_layers=sorted(mesh["uvs"]), source_vertex_colors=mesh["colors"] is not None)
     textures = list(_texture_slots(spec))
     result = {"renderer_slots": renderers, "texture_slots": textures}
     if spec.get("slot_errors"):
@@ -133,6 +145,11 @@ def native_evidence(spec):
                 slot["error"] = f"Missing source {slot['uv_map']} on {len(missing)} of {len(uses)} renderer slots"
                 if len(missing) == len(uses):
                     slot["result"] = "unresolved"
+    for slot in textures:
+        # Do not present a retained-only image or a missing-UV plan as sampled.
+        if slot["result"] == "mapped":
+            if sampler := spec["images"][slot["image_id"]].get("planned_sampler"):
+                slot["planned_sampler"] = sampler
     return result
 
 

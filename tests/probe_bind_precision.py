@@ -30,12 +30,13 @@ arm = Matrix((
     (.9631872177124023, .001415351522155106, .2688278555870056, .5254728198051453),
     (0.0, 0.0, 0.0, 1.0),
 ))
-finger = Matrix((
-    (.6074758172035217, -.0012606317177414894, -.7943371534347534, -.613474428653717),
-    (.0005927590536884964, -.9999977350234985, .002040337072685361, .9809085130691528),
-    (-.7943379282951355, -.001710306154564023, -.6074736714363098, .7353082895278931),
-    (0.0, 0.0, 0.0, 1.0),
-))
+# Source frame whose direction is almost opposite Blender's +Y bone axis.
+direction = Vector((.00012, -1., .000115)).normalized()
+forward = direction.cross(Vector((1., 0., 0.))).normalized()
+across = direction.cross(forward).normalized()
+finger = Matrix((across, direction, forward)).transposed().to_4x4()
+finger.translation = (-.613474428653717, .9809085130691528, .7353082895278931)
+
 
 uids = ("root", "arm", "finger")
 rest = (Matrix.Identity(4), arm, finger)
@@ -68,12 +69,18 @@ expected_bind = {
 }
 create_skin(collection, renderer, obj, nodes)
 
-try:
-    translated_bind(Matrix.Diagonal((2., 1., 1., 1.)))
-except Hold as exc:
-    assert "Scaled, sheared, or mirrored" in str(exc)
-else:
-    raise AssertionError("Non-rigid source bind must still HOLD")
+for unsupported in (
+    Matrix.Diagonal((2., 1., 1., 1.)),
+    Matrix.Diagonal((-1., 1., 1., 1.)),
+    Matrix(((1., .15, 0., 0.), (0., 1., 0., 0.), (0., 0., 1., 0.), (0., 0., 0., 1.))),
+):
+    try:
+        translated_bind(unsupported)
+    except Hold as exc:
+        assert "Scaled, sheared, or mirrored" in str(exc)
+    else:
+        raise AssertionError("Non-rigid source bind must still HOLD")
+
 
 def verify(stage):
     nodes = {node["unity_id"]: node for node in bpy.data.collections[collection_name].objects
@@ -91,7 +98,7 @@ def verify(stage):
         depsgraph = bpy.context.evaluated_depsgraph_get()
         bones = {b["unity_transform"]: b for b in obj.modifiers["Unity Skin"].object.data.bones}
         for uid in ("arm", "finger"):
-            error = max(abs(a - b) for row, expected in zip(bones[uid].matrix_local, expected_bind[uid])
+            error = max(abs(a - b) for row, expected in zip(obj.modifiers["Unity Skin"].object.matrix_basis @ bones[uid].matrix_local, expected_bind[uid])
                         for a, b in zip(row, expected))
             print(f"{stage}: pose {step}, {uid} bind maximum error {error:.9g}", flush=True)
         verify_skin(obj, renderer, nodes, depsgraph)
@@ -101,6 +108,32 @@ def verify(stage):
             assert (vertex.co - (Vector(point) + step * shift)).length < 0.00015, (
                 stage, step, vertex.index, tuple(vertex.co)
             )
+    # The rotated storage frame is only a representation; a modified frame,
+    # a miswired source target or a changed weight must still be rejected.
+    rig = obj.modifiers["Unity Skin"].object
+    assert abs(rig.matrix_basis[1][1]) < 1e-6
+
+    def rejects(reason):
+        bpy.context.view_layer.update()
+        try:
+            verify_skin(obj, renderer, nodes, bpy.context.evaluated_depsgraph_get())
+        except Hold as error:
+            assert reason in str(error), str(error)
+        else:
+            raise AssertionError(f"{stage}: failed to reject {reason}")
+
+    basis = rig.matrix_basis.copy()
+    rig.matrix_basis = Matrix.Scale(1.1, 4) @ basis
+    rejects("Skin bind coordinate frame changed")
+    rig.matrix_basis = basis
+    constraint = rig.pose.bones[bones["finger"].name].constraints["Unity Transform"]
+    constraint.target = nodes["arm"]
+    rejects("Skin does not follow the source Transform")
+    constraint.target = nodes["finger"]
+    group = obj.vertex_groups[bones["finger"].name]
+    group.add([2], .4, "REPLACE")
+    rejects("Source skin weights changed")
+    group.add([2], .5, "REPLACE")
     nodes["arm"].location -= arm_delta
     nodes["finger"].location -= finger_local_delta
     bpy.context.view_layer.update()

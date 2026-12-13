@@ -518,6 +518,28 @@ def assign_material(spec, images, source_images):
     return material
 
 
+# Signed permutations keep the rig and source frame related without
+# introducing arbitrary angles or a scale. Try identity for existing rigs.
+RIG_BIND_AXES = (
+    Matrix.Identity(4),
+    Matrix(((1., 0., 0., 0.), (0., 0., -1., 0.), (0., 1., 0., 0.), (0., 0., 0., 1.))),
+    Matrix(((0., -1., 0., 0.), (1., 0., 0., 0.), (0., 0., 1., 0.), (0., 0., 0., 1.))),
+)
+
+
+def set_edit_bind(bone, matrix):
+    # Use a longer tail when translation would otherwise swallow direction
+    # precision. Give Blender the exact head, direction and roll as fallback.
+    length = max(0.12, matrix.translation.length * .05)
+    bone.length = length
+    bone.matrix = matrix
+    if not close_flat(bone.matrix, matrix):
+        bone.head = matrix.translation
+        bone.tail = bone.head + matrix.col[1].to_3d().normalized() * length
+        bone.align_roll(matrix.col[2].to_3d())
+    return close_flat(bone.matrix, matrix)
+
+
 def create_skin(collection, renderer, mesh_obj, nodes):
     uid, spec = renderer["id"], renderer["skin"]
     data = bpy.data.armatures.new("Unity Bind Pose")
@@ -533,22 +555,14 @@ def create_skin(collection, renderer, mesh_obj, nodes):
     bones = []
     uid_to_index = {bone: index for index, bone in enumerate(spec["bones"])}
     try:
-        for name, (matrix, _) in zip(names, frames, strict=True):
-            bone = data.edit_bones.new(name)
-            # A very short tail far from the origin loses direction precision
-            # when Blender subtracts head from tail to derive the rest rotation.
-            length = max(0.12, matrix.translation.length * .05)
-            bone.length = length
-            bone.matrix = matrix
-            if not close_flat(bone.matrix, matrix):
-                # Matrix-to-roll conversion can lose precision near the
-                # opposite Y direction. Preserve the source head, direction
-                # and Z-axis roll without changing the rigid bind or its tolerance.
-                bone.head = matrix.translation
-                bone.tail = bone.head + matrix.col[1].to_3d().normalized() * length
-                bone.align_roll(matrix.col[2].to_3d())
-                check(close_flat(bone.matrix, matrix), "Original bind pose matrix changed")
-            bones.append(bone)
+        bones = [data.edit_bones.new(name) for name in names]
+        for basis in RIG_BIND_AXES:
+            inverse = basis.transposed()
+            if all(set_edit_bind(bone, inverse @ matrix)
+                   for bone, (matrix, _) in zip(bones, frames, strict=True)):
+                break
+        else:
+            raise Hold("Original bind pose matrix changed")
         for index, uid in enumerate(spec["bones"]):
             parent = nodes[uid].parent
             while parent:
@@ -559,6 +573,7 @@ def create_skin(collection, renderer, mesh_obj, nodes):
                 parent = parent.parent
     finally:
         bpy.ops.object.mode_set(mode="OBJECT")
+    rig.matrix_basis = basis
     for name, bone_id, bind, (_, factor) in zip(names, spec["bones"], spec["bind"], frames, strict=True):
         bone = rig.pose.bones[name]
         bone.bone["unity_transform"] = bone_id
@@ -1882,6 +1897,12 @@ def verify_skin(obj, source, nodes, depsgraph):
     rig = modifier.object
     check(rig.parent == obj.parent and rig["unity_id"] == source["id"], "Skin is bound to a different renderer")
     check(rig.data.pose_position == "POSE", "Original rig pose deformation is disabled")
+    basis = rig.matrix_basis
+    check(not rig.constraints and not rig.animation_data
+          and rig.parent_type == "OBJECT"
+          and close_flat(rig.matrix_parent_inverse, Matrix.Identity(4))
+          and any(close_flat(basis, candidate) for candidate in RIG_BIND_AXES),
+          "Skin bind coordinate frame changed")
     bones = {bone["unity_transform"]: bone for bone in rig.data.bones}
     check(len(rig.data.bones) == len(spec["bones"]) and set(bones) == set(spec["bones"]),
           "Unity bone count or bindings changed")
@@ -1892,7 +1913,7 @@ def verify_skin(obj, source, nodes, depsgraph):
         bone = bones[uid]
         check(bone.use_deform, "Original bone deformation is disabled")
         rest, factor = bind_frame(bind)
-        check(close_flat(bone.matrix_local, rest), "Original bind pose matrix changed")
+        check(close_flat(basis @ bone.matrix_local, rest), "Original bind pose matrix changed")
         parent = nodes[uid].parent
         while parent and parent["unity_id"] not in bones:
             parent = parent.parent

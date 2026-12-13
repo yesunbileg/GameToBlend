@@ -103,3 +103,56 @@ def test_corrupt_cache_exclusions_are_not_used(tmp_path):
     receipt["flags"]["other.bundle"] = record["evidence"]
     store.remember("scene-exclusions", "source", receipt)
     assert not scene_options(store, "source")
+
+
+def test_shared_stream_byte_change_and_new_namesake_invalidate_publication(tmp_path):
+    from hashlib import sha256
+    from os import utime
+
+    from tests import fixture
+    from tests.test_native_payload_integrity import GREEN, RED, scene, stream_texture, write_files
+
+    src = tmp_path / "source"
+    data = scene()
+    stream_texture(data, "paint.resS")
+    # Two GameObjects share one material and its non-local streamed texture.
+    data.update({
+        201: ("GameObject", fixture.game_object("Painted panel sibling", 202, 203, 204)),
+        202: ("Transform", fixture.transform(201)),
+        203: ("MeshFilter", {"m_GameObject": fixture.ptr(201), "m_Mesh": fixture.ptr(5)}),
+        204: ("MeshRenderer", {**data[4][1], "m_GameObject": fixture.ptr(201)}),
+    })
+    stream = src / "b/paint.resS"
+    write_files(src, {"a/paint.assets": fixture.serialize(data), "b/paint.resS": GREEN})
+    args = src, tmp_path / "out", tmp_path / "history.sqlite", "synthetic test inputs"
+
+    def owners(report):
+        return [row for row in report["entries"] if row["source"]["class"] == "GameObject"]
+
+    def assert_owners(report, pixels):
+        rows = owners(report)
+        assert len(rows) == 2
+        for row in rows:
+            assert row["status"] == "READY", row
+            ref, = (dep for dep in row["dependencies"].values() if dep["class"] == "Texture2D")
+            assert ref["stream_info"]["sha256"] == sha256(pixels).hexdigest()
+
+    cold, report = pipeline.run(*args, only="Painted panel")
+    assert_owners(report, GREEN)
+    assert pipeline.run(*args, only="Painted panel") == (cold, report)
+
+    before = stream.stat()
+    stream.write_bytes(RED)
+    utime(stream, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = stream.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    changed, report = pipeline.run(*args, only="Painted panel")
+    assert changed != cold
+    assert_owners(report, RED)
+
+    write_files(src, {"c/paint.resS": GREEN})
+    rejected, report = pipeline.run(*args, only="Painted panel")
+    assert rejected not in (cold, changed)
+    rows = owners(report)
+    assert len(rows) == 2
+    assert all(row["status"] == "HOLD" and "ambiguous" in str(row["reasons"]) for row in rows)

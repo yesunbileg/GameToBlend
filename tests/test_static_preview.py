@@ -89,6 +89,8 @@ def test_uv2_omission_keeps_packed_texture_and_does_not_copy_uv0(tmp_path, monke
     assert "needs UV2" in str(original["reasons"])
     second = next(s for s in original["texture_slots"] if s["slot"] == "_SecondTex")
     assert second["result"] == "unresolved" and "UV2" in second["error"]
+    assert second["source_scale"] == [2., 3.] and second["source_offset"] == [.5, 0.]
+    assert second["source_sampler"]["mip_count"] == 1 and "planned_sampler" not in second
     assert second["missing_uv_renderers"] == [original["renderer_slots"][0]["renderer_id"]]
     assert draft["status"] == "BUILD"
     spec = read(stage / draft["spec"])
@@ -103,6 +105,11 @@ def test_uv2_omission_keeps_packed_texture_and_does_not_copy_uv0(tmp_path, monke
     assert {row["slot"]: row["result"] for row in draft["texture_slots"]} == {
         "_MainTex": "mapped", "_SecondTex": "retained_only",
     }
+    draft_second = next(s for s in draft["texture_slots"] if s["slot"] == "_SecondTex")
+    assert draft_second["texture_id"] == second["texture_id"]
+    assert draft_second["scale"] == [2., 3.] and draft_second["offset"] == [.5, 0.]
+    assert draft_second["source_sampler"] == second["source_sampler"]
+    assert "planned_sampler" not in draft_second
 
 
 @pytest.mark.parametrize("reverse", [True, False])

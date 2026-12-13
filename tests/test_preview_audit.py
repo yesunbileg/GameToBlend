@@ -67,3 +67,113 @@ def test_draft_build_failure_reports_the_blocker(tmp_path):
     result = verify(tmp_path, {"entries": [held, draft]}, {uid: source})
     assert result["verified_previews"] == 0 and result["draft_holds"] == 1
     assert result["failed_drafts"] == [{"id": uid, "reasons": ["bad geometry"]}]
+    held["file"] = "READY/not-a-hold.blend"
+    dump(tmp_path / held["report"], held)
+    with pytest.raises(ValueError, match="original HOLD"):
+        verify(tmp_path, {"entries": [held, draft]}, {uid: source})
+
+
+def test_merge_receipts_checks_disk_hash_evidence_and_original_links():
+    from copy import deepcopy
+
+    from scripts.merge_static_preview_receipts import merge_receipts
+
+    digest = "f" * 64
+    rows, pairs = [], {}
+    for i in range(4):
+        o = f"{i:024x}"
+        d = draft_id(o)
+        pairs[d] = o
+        rows.extend([
+            {"id": o, "status": "HOLD", "static_preview_id": d},
+            {"id": d, "status": "SOURCE_PASS", "static_preview": {"source_id": o, "omissions": ["light"]}},
+        ])
+    index = {"entries": rows}
+    receipts = []
+    known_hold = sorted(pairs)[0]
+    for part in (1, 2):
+        subset = selection(index, f"{part}/2")
+        audited = {}
+        holds = []
+        for d, o in subset.items():
+            values = {"source_id": o, "original_report_sha256": digest}
+            if d == known_hold:
+                values.update(status="HOLD", draft_report_sha256=digest)
+                holds.append({"id": d, "reasons": ["precision"]})
+            else:
+                values.update(status="PREVIEW", sha256=digest, preview_sha256=digest)
+            audited[d] = values
+        receipts.append(dict(shard=f"{part}/2", revision="r1", toolchain="Blender 5.3 synthetic", source_index_sha256=digest,
+                             audited_drafts=audited, original_holds=len(subset), selected=len(subset),
+                             draft_holds=len(holds), verified_previews=len(subset)-len(holds), failed_drafts=holds))
+    result = merge_receipts(index, digest, receipts[::-1], [known_hold])
+    assert result["selected"] == result["original_holds"] == 4
+    assert result["verified_previews"] == 3
+    assert result["regressions"] == result["held_ids"] == [known_hold]
+    for change in (
+        lambda r: r.pop(),
+        lambda r: r.__setitem__(1, r[0]),
+        lambda r: r[1].update(source_index_sha256="a" * 64),
+        lambda r: r[1].update(revision="r2"),
+        lambda r: r[1].update(toolchain="other"),
+        lambda r: r[0].update(toolchain=None),
+        lambda r: [item.update(revision=None) for item in r],
+        lambda r: r[0]["audited_drafts"][known_hold].update(source_id="a" * 24),
+        lambda r: r[0]["audited_drafts"][known_hold].pop("draft_report_sha256"),
+        lambda r: r[0]["audited_drafts"].pop(known_hold),
+        lambda r: r[0].update(draft_holds=0),
+    ):
+        bad = deepcopy(receipts)
+        change(bad)
+        with pytest.raises(ValueError):
+            merge_receipts(index, digest, bad)
+
+
+def test_portable_source_audit_hash_rejects_same_id_changed_input(tmp_path):
+    from scripts.verify_static_previews import audited_source_digest
+
+    root1, root2 = tmp_path / "a", tmp_path / "b"
+    root1.mkdir()
+    root2.mkdir()
+    for root in (root1, root2):
+        (root / "paint.resS").write_bytes(b"green")
+    original = audited_source_digest(root1)
+    assert audited_source_digest(root2) == original
+    (root2 / "paint.resS").write_bytes(b"other")
+    assert audited_source_digest(root2) != original
+    (root2 / "paint.resS").write_bytes(b"green")
+    (root2 / "nested").mkdir()
+    (root2 / "nested" / "paint.resS").write_bytes(b"green")
+    assert audited_source_digest(root2) != original
+
+
+def test_merger_rejects_cross_source_shards_and_marks_legacy():
+    from scripts.merge_static_preview_receipts import merge_receipts
+
+    digest = "f" * 64
+    rows = []
+    for original in ("a" * 24, "b" * 24):
+        uid = draft_id(original)
+        rows.extend([
+            {"id": original, "status": "HOLD", "static_preview_id": uid},
+            {"id": uid, "status": "SOURCE_PASS", "static_preview": {"source_id": original, "omissions": ["lamp"]}},
+        ])
+    index = {"entries": rows}
+    receipts = []
+    for shard in ("1/2", "2/2"):
+        uid, owner = next(iter(selection(index, shard).items()))
+        receipts.append(dict(shard=shard, revision="same", toolchain="Blender 5.3 synthetic", source_index_sha256=digest,
+                             audited_drafts={uid: dict(status="PREVIEW", source_id=owner, original_report_sha256=digest,
+                                                       sha256=digest, preview_sha256=digest)},
+                             original_holds=1, selected=1, draft_holds=0, verified_previews=1, failed_drafts=[]))
+    assert merge_receipts(index, digest, receipts)["source_content_sha256"] is None
+    with pytest.raises(ValueError, match="source content"):
+        merge_receipts(index, digest, receipts, expected_source_sha256=digest)
+    receipts[0]["source_content_sha256"] = digest
+    with pytest.raises(ValueError, match="source content"):
+        merge_receipts(index, digest, receipts)
+    receipts[1]["source_content_sha256"] = "9" * 64
+    with pytest.raises(ValueError, match="source content"):
+        merge_receipts(index, digest, receipts)
+    receipts[1]["source_content_sha256"] = digest
+    assert merge_receipts(index, digest, receipts, expected_source_sha256=digest)["source_content_sha256"] == digest

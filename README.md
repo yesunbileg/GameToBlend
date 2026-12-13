@@ -125,6 +125,7 @@ Emission-ийн пиксел, өндөр нарийвчлалтай texture, FPS
 - **Материалын ноорог** нь батлагдаагүй шейдерийн ялгааг тэмдэглэж, засварлах боломжтой хувилбар гаргана. **Статик ноорог** нь үүнийг идэвхжүүлж, боломжтой HOLD загварт тусдаа ID бүхий PREVIEW нэмнэ. Эхийн тайлан хэвээр үлдэнэ.
 - Ctrl эсвэл Shift дарж олон мөр сонгоод **Сонгосныг хөрвүүлэх** эсвэл Ctrl+Enter дар. **Төлөв** баганын гарчиг дээр дарж үр дүнг бүлэглэнэ.
 - Хайлтын мөрөн дээр Enter дарвал зураг, UV, материалын байрлал болон алдааг харуулна. Ctrl+C нь тайлбарыг хуулна. Хөрвүүлсний дараа **Дэлгэрэнгүй** цонхонд жижиг зураг харагдана. Гарсан `.blend` мөр дээр Enter дарвал Blender нээгдэнэ.
+- **Дэлгэрэнгүй** дотроос Renderer / материалын асуудлыг сонгоод **Хамаарах загваруудыг сонгох** дар. Зөвхөн одоогийн жагсаалт дахь ижил асуудалтай, бүтэн ID нь батлагдсан Unity загварууд сонгогдоно. Бүх загвараар шалгах бол эхлээд нэрийн шүүлтгүйгээр хай. **Сонгосныг дахин шалгах** нь сонгосон ID-уудаар шинэ хөрвүүлэлт эхлүүлнэ (CLI-ийн `--asset-id … --rebuild`); өмнөх гаралтыг солихгүй.
 
 ```bash
 ./bin/gametoblend index /path/to/Game_Data --material-preview --cache-db ./learning/experience.db
@@ -220,3 +221,20 @@ Blender эхлээд FBX-ийг импортлоод material-уудыг хол�
 GameToBlend-ийн код, баримт бичиг [MIT лицензтэй](LICENSE). Тусдаа `Source` репо,
 гуравдагч талын тоглоомын asset болон ажиллуулах нэмэлт tool-д энэ лиценз
 хамаарахгүй. Хөрвүүлэх эх файлаа ашиглах, түгээх эрхийг тусад нь шалгана.
+
+
+### Record a creator review
+
+After opening a verified Blender file, use the `run_id`, entry `id` and
+`sha256` from its run's `asset_index.json`. Check the file you reviewed
+against that SHA-256 first, and use the same experience database as the run.
+
+```bash
+./bin/gametoblend creator-review "$RUN_ID" "$ASSET_ID" "$BLEND_SHA256" accept --db "$DB"
+./bin/gametoblend history --db "$DB"
+```
+
+Use `reject` to add a negative decision; earlier decisions remain in the audit
+trail. Reviews don't recalculate verification, change a PREVIEW to READY,
+or affect recipe qualification. Old databases remain readable; rows without
+an artifact hash cannot receive a review until the asset is verified in a new run.
