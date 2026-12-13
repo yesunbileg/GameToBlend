@@ -32,6 +32,23 @@ def test_shards_cover_each_draft_exactly_once_and_reject_incomplete_index():
         selection(index | {"errors": ["read error"]}, "1/1")
 
 
+@pytest.mark.parametrize("variant", ["identical", "conflicting", "unlinked"])
+def test_selection_rejects_duplicate_index_ids_before_sharding(variant):
+    original = "a" * 24
+    uid = draft_id(original)
+    held = {"id": original, "status": "HOLD", "static_preview_id": uid}
+    draft = {"id": uid, "status": "SOURCE_PASS",
+             "static_preview": {"source_id": original, "omissions": ["lamp"]}}
+    duplicate = held.copy()
+    if variant == "conflicting":
+        duplicate["status"] = "SOURCE_PASS"
+    elif variant == "unlinked":
+        duplicate = {"id": original, "status": "INDEXED"}
+    for rows in ([duplicate, held, draft], [held, draft, duplicate]):
+        with pytest.raises(ValueError, match="Duplicate source index ID"):
+            selection({"entries": rows}, "1/1")
+
+
 def test_audit_produces_verifiable_draft_and_rejects_damaged_thumbnail(tmp_path, required_blender, capsys):
     import json
     from pathlib import Path

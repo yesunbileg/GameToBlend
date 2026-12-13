@@ -2044,16 +2044,95 @@ def action_evidence(clip, dependencies):
     return f"{source['file']} PathID {source['path_id']} clip {clip['name']!r}"
 
 
-def verify_actions(expected, nodes, renders, skins, morph_meshes, dependencies, *, appended=False):
+def native_action_slots():
+    """Every generated slot has exactly one channel bag, claimed by one NLA strip."""
+    slots = {}
+    for action in bpy.data.actions:
+        handles = {slot.handle for slot in action.slots} if hasattr(action, "slots") else {None}
+        check(handles, f"Action {action.name!r} has no slots")
+        for handle, curves in action_channels(action):
+            check(handle in handles, f"Action {action.name!r} has a duplicate or unknown channel bag")
+            handles.remove(handle)
+            slots[action, handle] = curves
+        check(not handles, f"Action {action.name!r} has slots without channels")
+    return slots
+
+
+def claim_action_slot(slots, strip, owner, label):
+    slot = getattr(strip, "action_slot", None)
+    curves = slots.pop((strip.action, slot.handle if slot else None), None)
+    check(curves is not None, f"{label}: missing or reused Action slot on {owner.name}")
+    by_path = {(curve.data_path, curve.array_index): curve for curve in curves}
+    check(len(by_path) == len(curves), f"{label}: duplicate Action channels on {owner.name}")
+    return by_path
+
+
+def source_rest_values(source_nodes, nodes, stable_modes, morph_meshes, animated):
+    """Use serialized controls, never the current pose evaluated from the keys under test."""
+    values = {}
+    for node in source_nodes:
+        owner = nodes[node["id"]]
+        if owner not in animated:
+            continue
+        x, y, z, w = node["rotation"]
+        rotation = Quaternion((w, -x, -z, -y)).normalized()
+        values[owner] = {
+            "location": axes(node["position"]), "scale": axes(node["scale"]),
+            "rotation_quaternion": rotation,
+            "rotation_euler": rotation.to_euler(stable_modes.get(owner, "YXZ")),
+            "rotation_mode": (bpy.types.Object.bl_rna.properties["rotation_mode"].enum_items["QUATERNION"].value,),
+            '["unity_active_self"]': (node["active_self"],),
+        }
+    for obj, renderer, mesh in morph_meshes:
+        values[obj.data.shape_keys] = {
+            f'["{shape_property(channel["hash"])}"]': (weight,)
+            for channel, weight in zip(mesh["blend_shapes"], renderer["blend_weights"], strict=True)
+        }
+    return values
+
+
+def verify_rest_action(owner, defaults, slots, values):
+    animation = owner.animation_data
+    poses = [(track, strip) for track in animation.nla_tracks for strip in track.strips
+             if strip.action and strip.action.get("unity_role") == "rest_action"]
+    check(len(poses) == 1, f"Missing or duplicate rest Action slot for {owner.name}")
+    track, strip = poses[0]
+    check(animation.use_nla and animation.action is None and track == animation.nla_tracks[0]
+          and track.lock and not track.mute and not track.is_solo and len(track.strips) == 1,
+          f"Rest Action track changed on {owner.name}")
+    check(strip.type == "CLIP" and not strip.mute and strip.extrapolation == "HOLD"
+          and strip.blend_type == "REPLACE" and not strip.use_auto_blend and not strip.blend_in and not strip.blend_out
+          and strip.frame_start == strip.action_frame_start == 1. and strip.frame_end == strip.action_frame_end == 2.
+          and strip.repeat == strip.scale == 1. and not strip.use_reverse and not strip.use_animated_time
+          and not strip.use_animated_influence and not strip.fcurves and not strip.modifiers,
+          f"Rest Action mapping changed on {owner.name}")
+    curves = claim_action_slot(slots, strip, owner, "Rest pose")
+    if curves.keys() != defaults:
+        raise Hold(f"Rest Action channels changed on {owner.name}: {sorted(curves.keys() ^ defaults)}")
+    for (path, axis), curve in curves.items():
+        points = curve.keyframe_points
+        check(not curve.mute and not curve.modifiers and curve.extrapolation == "CONSTANT" and len(points) == 2
+              and points[0].interpolation == points[1].interpolation == "CONSTANT"
+              and points[0].co.x == 1. and points[1].co.x == 2.
+              and math.isfinite(points[0].co.y) and points[0].co.y == points[1].co.y,
+              f"Rest Action keys changed on {owner.name}: {path}[{axis}]")
+        check(path in values and close_flat((points[0].co.y,), (values[path][axis],)),
+              f"Rest Action source value changed on {owner.name}: {path}[{axis}]")
+
+
+def verify_actions(expected, nodes, renders, skins, morph_meshes, dependencies, *, appended=False, source_nodes=()):
     rest_active = {uid: bool(node["unity_active_self"]) for uid, node in nodes.items()}
-    matched = set()
-    for clip in expected:
+    clips = [(clip, action_targets(clip, nodes, renders)) for clip in expected]
+    stable_modes = stable_rotation_modes(clips)
+    slots = native_action_slots()
+    rest_channels = {}
+    for clip, targets in clips:
         duration = action_duration(clip)
         looping = clip["wrap"] == 2 and duration > 0
         action_start = 0. if looping else 1.
         label = action_evidence(clip, dependencies)
         strips = []
-        for owner, bindings in action_targets(clip, nodes, renders).items():
+        for owner, bindings in targets.items():
             stashed = [(track, strip) for track in owner.animation_data.nla_tracks for strip in track.strips
                        if strip.action.get("unity_id") == clip["id"] and strip.action["unity_animation_owner"] == clip["owner"]]
             check(len(stashed) == 1, f"{label}: Action is not stashed on {owner.name}")
@@ -2072,14 +2151,22 @@ def verify_actions(expected, nodes, renders, skins, morph_meshes, dependencies, 
                       f"{label}: cyclic NLA strip time was not preserved")
             extrapolation = "HOLD_FORWARD" if clip["wrap"] == 8 else "NOTHING"
             check(strip.extrapolation == extrapolation, f"{label}: NLA wrap extrapolation changed on {owner.name}")
-            slot = getattr(strip, "action_slot", None)
-            curves = dict(action_channels(action)).get(slot.handle if slot else None)
-            check(curves is not None, f"{label}: Action slot is not bound to {owner.name}")
+            curves = claim_action_slot(slots, strip, owner, label)
             strips.append(strip)
-            matched.add(action)
+            defaults = rest_channels.setdefault(owner, set())
             for binding in bindings:
+                if owner not in stable_modes and binding["path"] in {"rotation_euler", "rotation_quaternion"}:
+                    mode = binding["rotation_order"] if binding["path"] == "rotation_euler" else "QUATERNION"
+                    value = bpy.types.Object.bl_rna.properties["rotation_mode"].enum_items[mode].value
+                    helper = curves.pop(("rotation_mode", 0), None)
+                    check(helper and len(helper.keyframe_points) == 1 and not helper.modifiers
+                          and helper.keyframe_points[0].interpolation == "CONSTANT"
+                          and tuple(helper.keyframe_points[0].co) == (action_start, value),
+                          f"{label}: rotation_mode helper channel changed on {owner.name}")
+                    defaults.add(("rotation_mode", 0))
                 for path, axis, keys in action_scalar_curves(binding):
-                    curve = curves.find(path, index=axis)
+                    curve = curves.pop((path, axis), None)
+                    defaults.add((path, axis))
                     check(curve and len(curve.keyframe_points) == len(keys), f"{label}: {path}[{axis}] keyframes changed")
                     check(any(m.type == "CYCLES" for m in curve.modifiers) == (looping and len(keys) > 1),
                           f"{label}: {path}[{axis}] cycle changed")
@@ -2096,6 +2183,9 @@ def verify_actions(expected, nodes, renders, skins, morph_meshes, dependencies, 
                             wanted = channel_sample(keys, seconds)
                             check(close_flat((actual,), (wanted,), tol=0.00015),
                                   f"{label} frame {frame:g}: {path}[{axis}] expected {wanted:g}, got {actual:g}")
+            if curves:
+                path, axis = next(iter(curves))
+                raise Hold(f"{label}: unexpected Action channel {path}[{axis}] on {owner.name}")
         scene = bpy.context.scene
 
         def verify_sample(play_time, source_time):
@@ -2184,8 +2274,13 @@ def verify_actions(expected, nodes, renders, skins, morph_meshes, dependencies, 
             for strip in strips:
                 strip.mute = True
             scene.frame_set(1)
-    check(matched == {action for action in bpy.data.actions if action.get("unity_role") != "rest_action"},
-          "Incorrect number of Unity Actions")
+    # The generated rest strip resets the union of this owner's channels across clips.
+    values = source_rest_values(source_nodes, nodes, stable_modes, morph_meshes, rest_channels)
+    for owner, defaults in rest_channels.items():
+        verify_rest_action(owner, defaults, slots, values.get(owner, {}))
+    if slots:
+        action, handle = next(iter(slots))
+        raise Hold(f"Unclaimed Action slot {handle} on {action.name!r}")
 
 
 
@@ -2363,7 +2458,7 @@ def validate(spec, destination, catalog, *, appended=None):
         for node in spec["nodes"] for r in node["renderers"]
     ))
     verify_actions(spec["actions"], nodes, renders, skins, morph_meshes, spec["dependencies"],
-                   appended=appended is not None)
+                   appended=appended is not None, source_nodes=spec["nodes"])
     checks = ["asset_catalog", "preview", "preview_center", "source_graph", "geometry", "uv_layers",
               "material_mappings", "packed_images", "unity_transforms", "source_activation_state",
               "material_slot_order", "live_material_graph"]

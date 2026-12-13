@@ -29,6 +29,7 @@ from .common import Hold, classify_asset, data_hash, dump, error_text, file_hash
 from .effects import EFFECT_RENDERERS, capture_effect
 from .library import native_evidence
 from .materials import (
+    SHADERS,
     TYPED_PREVIEW_PROPERTIES,
     URP_CULL_SHADERS,
     URP_UNLIT,
@@ -146,6 +147,26 @@ def property_map(pairs, owner="Material", table="saved properties"):
                        f"({_property_value(result[name])} and {_property_value(value)})")
         result[name] = value
     return result
+
+
+def _native_tint_defaults(owner, shader, properties, saved_colors):
+    """Only inherit a missing tint that the supported shader actually uses."""
+    if shader not in SHADERS:
+        return {}
+    slot = SHADERS[shader][1]
+    if slot is None or slot in saved_colors:
+        return {}
+    matches = [prop for prop in properties if prop.m_Name == slot]
+    if not matches:
+        # Legacy shaders can omit declarations. Keep their existing plan,
+        # but never record an inferred color as an authored shader default.
+        return {}
+    if len(matches) != 1 or matches[0].m_Type != 0:  # SerializedPropertyType.Color
+        raise Hold(f"{owner}: no saved {slot}; expected one Color declaration in shader {shader!r}")
+    rgba = [getattr(matches[0], f"m_DefValue_{i}_", None) for i in range(4)]
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in rgba):
+        raise Hold(f"{owner}: shader {shader!r} lacks a finite RGBA default for {slot}")
+    return {slot: rgba}
 
 
 def stream_info(name, offset, size, payload):
@@ -818,13 +839,18 @@ class Package:
                 if urp_override_conflicts(shader.m_ParsedForm, override):
                     raise Hold(f"Material {material.m_Name!r}: _Cull override conflicts with a serialized color pass")
         try:
+            inherited = _native_tint_defaults(owner, name, props, colors)
             planned = plan_material(
-                uid, material.m_Name, name, shader_id, textures=textures, floats=floats, ints=ints, colors=colors,
+                uid, material.m_Name, name, shader_id, textures=textures, floats=floats, ints=ints,
+                colors=colors | inherited,
                 keywords=keywords.split() if isinstance(keywords, str) else keywords,
                 render_queue=material.m_CustomRenderQueue, preview=self.cache.material_preview,
                 resolve_texture=resolve_texture, shader_properties=shader_properties,
                 shader_cull_default=shader_cull_default, shader_recipe=shader_recipe,
             )
+            if inherited:
+                # Do not relabel serialized shader defaults as material overrides.
+                planned["original"].update(colors=colors, shader_color_defaults=inherited)
         except Hold as exc:
             # Planning can stop at a shader keyword before visiting any texture.
             # Preserve authored ownership for repair without sampling unknown data.

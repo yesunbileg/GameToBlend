@@ -7,16 +7,38 @@ from collections import Counter
 from pathlib import Path
 
 from gametoblend.analyzer import analyze
-from gametoblend.cache import source_fingerprint
-from gametoblend.common import Hold, artifact, file_hash, read
+from gametoblend.cache import source_fingerprints
+from gametoblend.common import Hold, artifact, data_hash, file_hash, read
+from gametoblend.indexing import INDEX_SCHEMA, index_context
 from gametoblend.pipeline import required_checks, run
 from gametoblend.static_preview import draft_id
 
 
 def audited_source_digest(source):
     """Hash the classified relative inputs, not the machine's absolute source path."""
-    _, root, probe = analyze(source)
-    return source_fingerprint("portable-source-audit", root, probe, ["static-preview-source-v1"])
+    source, root, probe = analyze(source)
+    return source_fingerprints(source, root, probe, [])[1]
+
+
+def index_binding(index, source_digest):
+    """Legacy selections can still be audited; never label them as source-bound."""
+    bound = bool({"index_schema", "index_options", "source_content_sha256"} & index.keys())
+    if bound:
+        if index.get("source_content_sha256") != source_digest:
+            raise ValueError("Source index SHA-256 does not match the live classified inputs. Reindex.")
+        if index.get("index_schema") != INDEX_SCHEMA or index.get("mode") != "source_index":
+            raise ValueError("Unsupported source index schema. Reindex.")
+        if [index.get("revision"), index.get("toolchain")] != index_context():
+            raise ValueError("Source index revision or decoder toolchain changed. Reindex.")
+        options = index.get("index_options")
+        if (not isinstance(options, dict) or options.get("static_preview") is not True
+                or options.get("only") is not None or options.get("owners") is not None
+                or options.get("external_source_files") is not False
+                or options.get("category_overrides_sha256") != data_hash({})):
+            raise ValueError("Use a full --static-preview index without filters, overrides or external files.")
+    return {"source_index_binding": "matched" if bound else "legacy_unbound",
+            "source_index_schema": index.get("index_schema"), "source_index_revision": index.get("revision"),
+            "source_index_toolchain": index.get("toolchain")}
 
 
 def selection(index, shard):
@@ -25,12 +47,17 @@ def selection(index, shard):
     part, count = map(int, shard.split("/"))
     if not 1 <= part <= count:
         raise ValueError("Use a one-based shard such as 1/2")
-    originals = {row["id"]: row for row in index["entries"] if row.get("static_preview_id")}
-    drafts = {}
+    entries = {}
     for row in index["entries"]:
+        uid = row["id"]
+        if uid in entries:
+            raise ValueError(f"Duplicate source index ID: {uid}")
+        entries[uid] = row
+    originals = {uid: row for uid, row in entries.items() if row.get("static_preview_id")}
+    drafts = {}
+    for uid, row in entries.items():
         if row["status"] != "SOURCE_PASS" or not row.get("static_preview"):
             continue
-        uid = row["id"]
         source = row["static_preview"]["source_id"]
         original = originals.get(source, {})
         if (uid in drafts or draft_id(source) != uid or original.get("status") != "HOLD"
@@ -93,10 +120,13 @@ def main(argv=None):
         if args.db.resolve() == args.index.resolve():
             raise ValueError("Select a database separate from the source index")
         index_digest = file_hash(args.index)
-        pairs = selection(read(args.index), args.shard)
+        index = read(args.index)
+        pairs = selection(index, args.shard)
         if file_hash(args.index) != index_digest:
             raise ValueError("Source index changed while being read.")
         source_digest = audited_source_digest(args.source)
+        binding = index_binding(index, source_digest)
+        del index  # Release large frozen inventories before launching any workers.
         if args.expected_source_sha256 is not None and args.expected_source_sha256 != source_digest:
             raise ValueError("Live source content SHA-256 does not match the trusted digest.")
         library, manifest = run(
@@ -104,10 +134,12 @@ def main(argv=None):
             asset_id=list(pairs), static_preview=True, rebuild=args.rebuild, timeout=args.timeout,
             progress=lambda msg: print(msg, file=sys.stderr, flush=True),
         )
+        if binding["source_index_binding"] == "matched" and manifest["revision"] != binding["source_index_revision"]:
+            raise ValueError("Converter revision no longer matches the source index; no shard receipt emitted.")
         result = verify(library, manifest, pairs)
         if audited_source_digest(args.source) != source_digest:
             raise ValueError("Source content changed during the draft audit; no shard receipt emitted.")
-        result.update(library=str(library), revision=manifest["revision"], toolchain=manifest["toolchain"],
+        result.update(binding, library=str(library), revision=manifest["revision"], toolchain=manifest["toolchain"],
                       shard=args.shard, source_index_sha256=index_digest, source_content_sha256=source_digest,
                       inputs=dict(Counter(d["code"] for d in manifest.get("input_diagnostics", []))))
         print(json.dumps(result, indent=2, ensure_ascii=False))

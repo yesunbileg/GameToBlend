@@ -1,6 +1,10 @@
 import hashlib
 import json
+
 import pytest
+
+from gametoblend.common import SORTABLE_3D_CATEGORIES
+from gametoblend.pipeline import install_outputs
 from gametoblend.visual_frontier_existing import audit_existing
 
 ORIGINAL = "0" * 24
@@ -28,18 +32,71 @@ def index(root, rows):
     return p
 
 
-def test_exact_visible_same_root_find_validated_bytes(tmp_path):
+@pytest.mark.parametrize("category", SORTABLE_3D_CATEGORIES)
+def test_ready_donor_uses_exact_category_published_by_pipeline(tmp_path, category):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "model.blend").write_bytes(b"verified candidate")
+    (stage / "thumb.png").write_bytes(b"thumbnail")
+    library = index(tmp_path, [])
+    (library / "previews").mkdir()
+    row = dict(
+        id=D, name="Beacon", category=category, status="READY",
+        source={"id": D, "class": "GameObject"}, features={"images": True},
+        candidate="model.blend", candidate_preview="thumb.png",
+        candidate_hashes={"blend": sha(b"verified candidate"), "preview": sha(b"thumbnail")},
+        qa=["source_graph", "packed_images"],
+    )
+    install_outputs([row], library, stage)
+    assert row["status"] == "READY" and row["file"].startswith(category + "/")
+    index(tmp_path, [row])
+    raw = json.dumps(q()).encode()
+    result = audit_existing(
+        raw, expected_sha256=sha(raw), catalog_root=tmp_path, allowed_roots={D}
+    )
+    assert result["counts"].get("verified_rows", 0) == 1, result["counts"]
+    hit, = result["roots"][D]
+    assert hit["catalog_member"] == "book/run/" + row["file"]
+    assert hit["native_status"] == "READY" and hit["sha256"] == sha(b"verified candidate")
+    assert hit["material_scope_unverified"]
+
+
+@pytest.mark.parametrize(("status", "folder", "category"), [
+    ("READY", "Objects", "Animals"),
+    ("READY", "Objects", None),
+    ("READY", "Textures", "Textures"),
+    ("PREVIEW", "Objects", "Objects"),
+])
+def test_donor_must_match_its_declared_model_category_or_preview_folder(tmp_path, status, folder, category):
+    row = dict(
+        id=D, status=status, category=category, file=f"{folder}/item.blend",
+        source={"id": D, "class": "GameObject"}, features={"images": True},
+        sha256=sha(b"B"), qa=["source_graph", "packed_images"],
+    )
+    run = index(tmp_path, [row])
+    (run / folder).mkdir()
+    (run / row["file"]).write_bytes(b"B")
+    raw = json.dumps(q()).encode()
+    result = audit_existing(
+        raw, expected_sha256=sha(raw), catalog_root=tmp_path, allowed_roots={D}
+    )
+    assert result["counts"]["ineligible_local_artifact"] == 1
+    assert not result["roots"]
+
+
+@pytest.mark.parametrize("status", ["PREVIEW", "READY"])
+def test_exact_visible_same_root_find_validated_bytes(tmp_path, status):
     row = dict(
         id=D,
         source={"id": D, "class": "GameObject"},
-        status="PREVIEW",
+        status=status,
         features={"images": True},
-        file="PREVIEW/item.blend",
+        file=f"{status}/item.blend",
         sha256=sha(b"B"),
         qa=["source_graph", "packed_images", "unmapped_source_textures"],
     )
     p = index(tmp_path, [row])
-    (p / "PREVIEW").mkdir()
+    (p / status).mkdir()
     (p / row["file"]).write_bytes(b"B")
     raw = json.dumps(q()).encode()
     o = audit_existing(

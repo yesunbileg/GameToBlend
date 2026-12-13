@@ -7,7 +7,7 @@ from pathlib import Path
 from zlib import error as CompressionError
 
 from .analyzer import analyze
-from .cache import remember_scenes, scene_options, source_fingerprint, unchanged_source
+from .cache import remember_scenes, scene_options, source_fingerprints, unchanged_source
 from .category_overrides import load_category_overrides
 from .common import data_hash, dump, read
 from .isolation import PROJECT, check_isolation, worker
@@ -20,6 +20,8 @@ from .pipeline import (
     revision,
     validate_destinations,
 )
+
+INDEX_SCHEMA = "gametoblend-source-index-v1"
 
 MATERIAL_ROUTE = (
     "material_mapping", "AssetRipper",
@@ -113,6 +115,10 @@ def _annotate_entries(entries):
     return dict(routes)
 
 
+def index_context():
+    return [revision(), _toolchain_description("index")]
+
+
 def source_index(source, only=None, timeout=900, *, source_files=None, material_preview=False,
                  category_overrides=None, owners=None, cache_db=None, static_preview=False):
     if owners is not None and only is not None:
@@ -132,6 +138,13 @@ def source_index(source, only=None, timeout=900, *, source_files=None, material_
     # Index the complete inventory when an owner query uses a reusable cache.
     if owners is not None and not owners.strip():
         raise ValueError("--owners requires a material or texture name or ID")
+    context = index_context()
+    source_key, digest = source_fingerprints(source, root, probe, context)
+    index_options = {
+        "only": only, "owners": owners, "selected_file": probe["selected_file"],
+        "material_preview": material_preview, "static_preview": static_preview,
+        "external_source_files": external is not None, "category_overrides_sha256": data_hash(overrides),
+    }
     result = None
     cache = key = None
     if cache_db is not None and external is None:
@@ -144,8 +157,6 @@ def source_index(source, only=None, timeout=900, *, source_files=None, material_
             scratch = Path(tmp).resolve()
             validate_destinations(source, root, probe["files"], external, scratch, db, scratch)
         try:
-            context = [revision(), _toolchain_description("index")]
-            source_key = source_fingerprint(source, root, probe, context)
             key = data_hash([source_key, only, material_preview, static_preview, overrides])
             cache = Experience(db)
             cached = cache.cached("source-index", key)
@@ -158,13 +169,17 @@ def source_index(source, only=None, timeout=900, *, source_files=None, material_
     hit = result is not None
     if result is None:
         result = _extract_index(root, probe, external, only, timeout, material_preview, **options)
-        if cache is not None and not result.get("errors"):
-            try:
-                if unchanged_source(source_key, source, root, probe, [revision(), _toolchain_description("index")]):
-                    remember_scenes(cache, source_key, result)
-                    cache.remember("source-index", key, result)
-            except (OSError, ValueError, sqlite3.Error, CompressionError):
-                pass
+    # A changed input invalidates the returned index too, not only the cache write.
+    if not unchanged_source(source_key, source, root, probe, index_context()):
+        digest, hit = None, False
+        issue = {"source": source.name, "reason": "Source or index toolchain changed during indexing. Reindex."}
+        result = {"entries": [], "errors": [*result.get("errors", []), issue]}
+    elif not hit and cache is not None and not result.get("errors"):
+        try:
+            remember_scenes(cache, source_key, result)
+            cache.remember("source-index", key, result)
+        except (OSError, ValueError, sqlite3.Error, CompressionError):
+            pass
     entries = result["entries"]
     annotate_variants(entries)
     if owners is not None:
@@ -172,4 +187,6 @@ def source_index(source, only=None, timeout=900, *, source_files=None, material_
     routes = _annotate_entries(entries)
     return {"engine": probe["engine"], "source_files": probe["files"], "mode": "source_index",
             "summary": dict(Counter(entry["status"] for entry in entries)),
-            "diagnostic_counts": routes, **({"cache_hit": hit} if cache_db is not None else {}), **result}
+            "diagnostic_counts": routes, **({"cache_hit": hit} if cache_db is not None else {}), **result,
+            "index_schema": INDEX_SCHEMA, "index_options": index_options, "source_content_sha256": digest,
+            "revision": context[0], "toolchain": context[1]}

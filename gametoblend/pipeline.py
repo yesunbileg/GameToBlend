@@ -232,6 +232,10 @@ def install_outputs(entries, final, staging):
                 entry["preview_kind"] = "workbench_geometry_texture"
             except Exception as exc:
                 entry.update(hold_entry(entry, error_text(exc)))
+    # Derive choices from installed statuses, not construction plans. HOLD
+    # reports and the manifest must expose the same final variant metadata.
+    annotate_variants(entries)
+    for entry in entries:
         if entry["status"] == "HOLD":
             # Report evidence must not share a path just because IDs share a display prefix.
             filename = final / "HOLD" / f"{safe_name(entry['name'])} [{entry['id']}].json"
@@ -820,7 +824,6 @@ def run(
             entries = [issue_entry(engine, source.name, HOLD_MESSAGES[engine])]
             index["inventory"] = {}
         publish_started = perf_counter()
-        annotate_variants(entries)
         install_outputs(entries, library, staging)
         phase_seconds["publication"] = perf_counter() - publish_started
         phase_seconds["elapsed"] = perf_counter() - started

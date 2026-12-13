@@ -8,7 +8,12 @@ from .common import artifact, data_hash, file_hash, read
 SCENE_CODE = "unsupported_unity_streamed_scene"
 
 
-def source_fingerprint(source, root, probe, context):
+def source_fingerprints(source, root, probe, context):
+    """Return the local cache key and portable audit digest from one read.
+
+    Only classified relative inputs participate, not unclassified .manifest
+    sidecars or an external editor package's companion SourceFiles directory.
+    """
     files = []
     for kind, names in sorted(probe["files"].items()):
         for name in names:
@@ -21,7 +26,13 @@ def source_fingerprint(source, root, probe, context):
             ):
                 raise ValueError(f"Source changed during hashing: {name}")
             files.append((kind, name, digest))
-    return data_hash([str(source), probe["selected_file"], context, files])
+    local = data_hash([str(source), probe["selected_file"], context, files])
+    portable = data_hash(["portable-source-audit", probe["selected_file"], ["static-preview-source-v1"], files])
+    return local, portable
+
+
+def source_fingerprint(source, root, probe, context):
+    return source_fingerprints(source, root, probe, context)[0]
 
 
 def unchanged_source(key, source, root, probe, context):

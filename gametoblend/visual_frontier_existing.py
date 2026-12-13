@@ -13,6 +13,8 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 
+from .common import SORTABLE_3D_CATEGORIES
+
 _SHA = re.compile("[0-9a-f]{64}\\Z")
 _ID = re.compile("[0-9a-f]{24}\\Z")
 _LIMIT = 64 * 1024 * 1024
@@ -23,18 +25,25 @@ def _syntax(p: Path) -> bool:
     return not p.is_symlink() and p.is_file()
 
 
-def _local_member(run: Path, rel, status):
+def _local_member(run: Path, rel, status, category):
     if not isinstance(rel, str) or "\\" in rel or "\x00" in rel:
         return None
     p = PurePosixPath(rel)
     if (
         p.is_absolute()
         or len(p.parts) != 2
-        or p.parts[0] != status
+        or p.as_posix() != rel
         or p.suffix != ".blend"
     ):
         return None
-    folder, v = run / status, run / p
+    # Current READY files use their model category. Older READY and all
+    # PREVIEW files use the status folder. Never search for alternate paths.
+    directory = p.parts[0]
+    if directory != status and not (
+        status == "READY" and category in SORTABLE_3D_CATEGORIES and directory == category
+    ):
+        return None
+    folder, v = run / directory, run / p
     if folder.is_symlink() or not _syntax(v) or v.stat().st_size > _ARTIFACT_LIMIT:
         return None
     return v
@@ -124,7 +133,7 @@ def audit_existing(
                 continue
             counts["eligible_rows"] += 1
             try:
-                artifact = _local_member(run, x.get("file"), status)
+                artifact = _local_member(run, x.get("file"), status, x.get("category"))
                 if artifact is None:
                     counts["ineligible_local_artifact"] += 1
                     continue

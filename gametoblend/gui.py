@@ -22,12 +22,28 @@ _ROW_BATCH = 100
 _STABLE_ID = re.compile(r"[0-9a-f]{24}")
 
 
+def _input_issues(index):
+    diagnostics = index.get("input_diagnostics", ())
+    errors = index.get("errors", ())
+    if not errors or not diagnostics:
+        return diagnostics or errors
+    # Unity intake can report the same read failure in both lists. Keep its code.
+    reported = {(row["source"], row["reason"]) for row in diagnostics}
+    rows = list(diagnostics)
+    rows.extend(error for error in errors if (error["source"], error["reason"]) not in reported)
+    return rows
+
+
 def _summary(library, index):
     counts = [f"{key} {count}" for key, count in index["summary"].items()]
     if library:
         counts.insert(0, f"Бэлэн загвар {index['summary'].get('READY', 0)}")
-    if diagnostics := index.get("input_diagnostics"):
+    if diagnostics := _input_issues(index):
         counts.append(f"INPUT {len(diagnostics)}")
+    if errors := index.get("errors"):
+        counts.append(f"Эхийг уншихад {len(errors)} алдаа гарлаа.")
+    elif not library and not index["entries"]:
+        counts.append("Тохирох загвар олдсонгүй.")
     if recovery := index.get("recovery"):
         counts.append(f"RECOVERY {recovery['status']}")
     if index.get("cache_hit"):
@@ -67,9 +83,12 @@ def result_rows(index):
             reasons.extend(f"{slot} → {error}" for slot, error in material.get("unretained_texture_slots", {}).items())
         details = " · ".join(dict.fromkeys(filter(None, [identity, related, entry.get("file"), *reasons])))
         yield (entry["name"], entry["status"], details), entry
-    for diagnostic in index.get("input_diagnostics", []):
-        details = f"{diagnostic['reason']} · {diagnostic['code']}"
-        yield (diagnostic["source"], "INPUT", details), {"report": "asset_index.json"}
+    for diagnostic in _input_issues(index):
+        source = diagnostic["source"]
+        details = f"{diagnostic['reason']} · {diagnostic.get('code', 'Унших алдаа')}"
+        yield (source, "INPUT", details), {
+            "name": source, "status": "INPUT", "reasons": [details], "report": "asset_index.json",
+        }
     if recovery := index.get("recovery"):
         details = f"{recovery['status']} · {recovery['reason']} · {recovery['code']}"
         report = "HOLD/assetstudio-recovery.json"
