@@ -1,9 +1,10 @@
 # GameToBlend — 2026-12-13 бүрэн аудит ба шууд засвар
 
-**Огноо:** 2026-12-13  
-**Салбар:** `claude/happy-shannon-9e4sln`, суурь commit `5e19a1e8dba9d67916a6c8d53357bda39ca2833c`  
-**Бодит оролт:** `yesunbileg/Source` `7434ed26b262e759e3f68fed759dfc77f2ca73c0`, `mognol` (74 native, 3 resource файл, 801 MB). Source репог өөрчлөөгүй. Тоглоом болон түүний скриптийг ажиллуулаагүй. Бодит эх, индекс, Blender гаралтыг Git-д оруулаагүй.  
-**Шийдвэр:** Production READY сан **NO-GO хэвээр.** [NO-GO аудитын](2026-12-13-zero-guess-no-go.md) P0 integrity бүлгээс A01, A03, A04, A05, A07, A08, A15, A16-г кодонд засаж, regression тест болон бодит эх дээр шалгав. A09 rig, бүрэн хөрвүүлэлт, fidelity-ийн ажил нээлттэй.
+- **Огноо:** 2026-12-13
+- **Салбар:** `claude/happy-shannon-9e4sln`, суурь commit `5e19a1e8dba9d67916a6c8d53357bda39ca2833c`
+- **Бодит оролт:** `yesunbileg/Source` `7434ed26b262e759e3f68fed759dfc77f2ca73c0`, `mognol` (74 native, 3 resource файл, 801 MB). Source репог өөрчлөөгүй. Тоглоом болон түүний скриптийг ажиллуулаагүй. Бодит эх, индекс, Blender гаралтыг Git-д оруулаагүй.
+- **Commit:** `8149aaa` (засвар), `69d058e` (N1), энэ тайлан. Хэрэглэгчийн зөвшөөрлөөр `main` руу force-гүй fast-forward хийсэн.
+- **Шийдвэр:** Production READY сан **NO-GO хэвээр.** [NO-GO аудитын](2026-12-13-zero-guess-no-go.md) P0 integrity бүлгээс A01, A03, A04, A05, A07, A08, A15, A16, мөн шинэ олдвор N1-ийг кодонд засаж, regression тест болон бодит эх дээр шалгав. A02, A06 суурь commit-д засагдсаныг баталгаажуулав. A09 rig, бүрэн хөрвүүлэлт, fidelity-ийн ажил нээлттэй.
 
 ## 1. Орчин
 
@@ -73,7 +74,7 @@ Adapter-ийн анхны хувилбар `.blend`-ийг UI-гүй нээсэ�
 
 **Засвар:** ачаалал ихтэй payload ангиудыг (`UNRETAINED_CLASSES`) `graph.objects`-д хадгалахгүй. Тэдгээрийг декодлогчийн өөрийн кэш (mesh, зураг) хадгална. Бүрэн задлалт, нэрийн шалгалт хэвээр.
 
-**Дүн:** _бодит эх дээрх хэмжилтийг доорх 4-р хэсэгт._
+**Дүн:** бодит эх дээр ижил машинд дараалан хэмжихэд процессын модны оргил RSS 5,831 → 4,819 MiB (−1,012 MiB, −17%), хугацаа 261.6 → 271.8 секунд (+3.9%). Профайлаар бүх `parse_as_object` нийт 14.9 секунд, давтан задлалт ойролцоогоор 7 секунд (Mesh 4.8, AnimationClip 2.2) зарцуулсан нь хугацааны өсөлтийг тайлбарлана. Индексийн агуулга өөрчлөгдөөгүй (4.2).
 
 **Тест:** `tests/test_graph_memory.py`.
 
@@ -83,6 +84,14 @@ Adapter-ийн анхны хувилбар `.blend`-ийг UI-гүй нээсэ�
 
 - **A02:** `scripts/verify_static_previews.py` `selection()` нь давхардсан index ID, хос бус эсвэл буруу холбоостой ноорог, дутуу хосыг dictionary үүсгэх үед татгалзана (`tests/test_preview_audit.py::test_selection_rejects_duplicate_index_ids_before_sharding`).
 - **A06:** бүрэн индекс `index_schema`, `index_options`, `source_content_sha256`, revision, toolchain-ийг нэг record-д хадгална. Receipt нь тэдгээрийг амьд эхтэй тулгана (`tests/test_index_source_binding.py`). A05-ийн засвар нийтэлсэн `asset_index.json`-д мөн ижил digest-ийг бичнэ.
+
+### N1 — Индексийн байт hash seed-ээс хамаардаг байсан (шинэ олдвор)
+
+**Алдаа:** `indexing._annotate_entries` нь `diagnostic_counts`-ийг set-ээс бөглөдөг тул түлхүүрийн дараалал Python процесс бүрийн string hash seed-ийг дагадаг байв. Суурь кодыг бодит эх дээр хоёр удаа ажиллуулахад агуулга ижил ч файлын байт (`material_mapping` түлхүүрийн байрлал) өөр гарсан. Receipt нь индекс файлын SHA-256-тай холбогддог тул ижил эхээс давтан гаргасан индекс өөр digest авдаг байв.
+
+**Засвар** (`gametoblend/indexing.py`, `69d058e`): `diagnostic_counts`-ийг кодоор эрэмбэлнэ.
+
+**Тест:** `tests/test_index_determinism.py`: 6 өөр `PYTHONHASHSEED`-д ижил байт гарна. Засваргүй код 6 өөр гаралт өгч унасан.
 
 ### A15, A16 — CI болон хамаарлын түгжээ
 
@@ -100,7 +109,22 @@ Adapter-ийн анхны хувилбар `.blend`-ийг UI-гүй нээсэ�
 
 ### 4.2 Бодит эх дээрх дахин индекс
 
-_Засварын дараах бүрэн индекс болон суурьтай харьцуулалт энд нэмэгдэнэ._
+`./bin/gametoblend index <mognol> --static-preview`. Хугацаа, санах ойг ижил машин дээр өөр ачаалалгүй үед дараалан хэмжив.
+
+| | Суурь `5e19a1e` | Засвар `8149aaa` |
+|---|---|---|
+| Exit | 0 | 0 |
+| Мөр | 9,507 | 9,507, ID-ууд ижил |
+| SOURCE_PASS / HOLD / INDEXED | 4,735 / 1,081 / 3,691 | ижил |
+| Уншилтын алдаа / streamed scene оношлогоо | 0 / 48 | 0 / 48 |
+| `reference_issues` | `null_pointer` 19, `missing_external` 1 | `null_pointer` 19 |
+| Хугацаа | 261.6 сек | 271.8 сек |
+| Процессын модны оргил RSS | 5,831 MiB | 4,819 MiB |
+
+- Суурийн эхний хэмжилт 239.6 секунд байсан. Ижил кодыг дахин ажиллуулахад 261.6 секунд гарсан тул хугацааг зөвхөн ижил нөхцөлийн хос хэмжилтээр харьцуулав.
+- Агуулгаараа өөрчлөгдсөн цорын ганц мөр нь `CGameController` (`0735bba31b679d9ea436befd`). Түүний `GraphicPreloadController/GraphicPreloadCamera/Plane` MeshRenderer одоо `Resources/unity default resources` PathID 10209 буюу Unity-ийн built-in Plane mesh (200 гурвалжин), WzUnlitBlack материал болон түүний shader-тай холбогдсон. "Missing or ambiguous external Unity file Library/unity default resources" шалтгаан алга болсон. CanvasRenderer зэрэг бусад шалтгаанаар HOLD хэвээр.
+- Бусад 9,506 мөрийн хамаарал, холбоос, төлөв, шалтгаан ижил. Шинэ хатуу шийдвэрлэлт bundle-ийн built-in болон `archive:/` лавлагааг өмнөхтэй ижил объект руу шийдсэн. Ижил нэрээр нөхөгдөж байсан зөв холбоос алдагдаагүй.
+- Засварын кодыг хоёр удаа ажиллуулахад индексийн файл байтаараа ижил гарсан.
 
 ## 5. Нээлттэй үлдсэн ажил
 

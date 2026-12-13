@@ -13,8 +13,11 @@
 - **A04:** кэшээс дахин ашиглах manifest-ийн төлөв бүрийн schema, summary, QA шалгалт, HOLD тайланг тулгана.
 - **A05:** эх, SourceFiles эсвэл converter өөрчлөгдвөл эцсийн хавтас үүсэхээс өмнө зогсоож юу ч нийтлэхгүй. `asset_index.json`-д `source_content_sha256`.
 - **A07:** receipt-д `publication: fresh|reused`; merge-д `--require-fresh`, `--expected-revision`.
-- **A08:** ачаалал ихтэй задалсан объектыг graph-д хадгалахгүй.
+- **A08:** ачаалал ихтэй задалсан объектыг graph-д хадгалахгүй. Бодит индексийн оргил RSS 5,831 → 4,819 MiB, хугацаа +3.9%, индексийн агуулга ижил.
+- **N1 (шинэ):** `diagnostic_counts`-ийн түлхүүрийн дараалал hash seed-ийг дагаж, ижил индексийн байт өөр гардаг байсныг эрэмбэлж засав.
 - **A15/A16:** CI `claude/**` салбарт ажиллана; `requirements.lock` (SHA-256) болон `Pillow==13.0.0`.
+- **Бодит индекс:** 9,507 мөр, төлөв бүр суурьтай ижил. Өөрчлөгдсөн цорын ганц мөр `CGameController`: built-in Plane mesh-ийн `missing_external` арилсан, бусад шалтгаанаар HOLD хэвээр.
+- **Тест:** локал 1052 тэнцсэн, GitHub CI тэнцсэн. `main` force-гүй fast-forward хийгдсэн.
 - **Нээлттэй:** A09 гурван rig, A10 48 scene, бүх SOURCE_PASS-ийн Blender хөрвүүлэлт, fidelity. Production READY сан NO-GO хэвээр.
 
 ## Юу өөрчлөгдсөн бэ
