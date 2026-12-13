@@ -128,6 +128,14 @@ Adapter-ийн анхны хувилбар `.blend`-ийг UI-гүй нээсэ�
 - N1-ийн дараах эцсийн код (`69d058e`): exit 0, 9,507 мөр, агуулга `8149aaa`-тай ижил. Байтын ялгаа нь зөвхөн эрэмбэлэгдсэн `diagnostic_counts` ба `revision`. Оргил RSS 4,873 MiB. Тестийн суитэй зэрэг ажилласан тул хугацааг харьцуулаагүй.
 - Зөвхөн graph ачаалахад (extract хийхээс өмнө) RSS 3,266 MiB, 265,475 объект, 79 секунд. Serialized объектын нийт хэмжээ 423 MB: Mesh 241, AnimationClip 95, Shader 22, MonoBehaviour 16 MB. Үлдсэн санах ойн дийлэнх нь UnityPy бүх файлыг нэг дор ачаалснаас үүдэлтэй.
 
+### 4.3 Бодит хөрвүүлэлт ба дахин ашиглалт
+
+`./bin/gametoblend run <mognol> --asset-id 981068b323dc3c643d30b0b7` (`Door_A`, Objects), эцсийн код, Blender 5.3.0 adapter:
+
+- 1-р ажиллуулалт: 83 секунд, **READY 1**, 14 QA шалгалт тэнцсэн. Нийтэлсэн `asset_index.json`-ийн `source_content_sha256` (`2bf4122a…aff7`) нь бодит эхийн индексийн digest-тэй ижил (A05).
+- Ижил командыг дахин ажиллуулахад 2 секунд: "Reused verified library … (earlier Blender QA, hashes rechecked; not rebuilt)". A04-ийн хатуу schema шалгалт бодит publication-ийг хүлээн авсан.
+- Гаралтыг Git-д оруулаагүй.
+
 ## 5. Нээлттэй үлдсэн ажил
 
 - **A09:** ChickenCollectionItem `632a81f10c7bb07e44361a64`, Goat `b594b19a096029a64df348a6`, CS_Waitress `4b11cbe619fe80ebc6fef435` ноорогт 1-р кадрын skin шалгалт унасаар. `verify_skin`-ийн хүлээгдэх утгыг `mathutils` (float32)-аар тооцдог. Босгыг сулруулахгүйгээр эх float64 LBS лавлагаа, Blender-ийн бодит evaluated mesh, дахин нээх ба Append-ийг хамт шалгах ёстой. Энэ ээлжинд хөндөөгүй.
