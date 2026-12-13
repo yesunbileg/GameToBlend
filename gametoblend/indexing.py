@@ -112,7 +112,8 @@ def _annotate_entries(entries):
         entry["clip_ids"] = [
             uid for uid, ref in entry.get("dependencies", {}).items() if ref["class"] == "AnimationClip"
         ]
-    return dict(routes)
+    # Set order follows the per-process string hash seed; sorting keeps the index bytes reproducible.
+    return dict(sorted(routes.items()))
 
 
 def index_context():
