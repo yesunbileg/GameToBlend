@@ -36,6 +36,11 @@ pub enum Event {
         key: AssetKey,
         sha256: String,
     },
+    Bind {
+        handle: String,
+        id: String,
+        sha256: String,
+    },
     Release {
         handle: String,
     },
@@ -66,7 +71,7 @@ pub fn identifier(s: &str) -> bool {
 }
 
 impl Event {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         let ids: Vec<&str> = match self {
             Event::Start {
                 session,
@@ -91,6 +96,13 @@ impl Event {
                     "invalid serialized member"
                 );
                 vec![handle, key.game(), key.build()]
+            }
+            Event::Bind { handle, id, sha256 } => {
+                ensure!(
+                    valid_sha(id) && valid_sha(sha256),
+                    "invalid asset ID or digest"
+                );
+                vec![handle]
             }
             Event::Release { handle } => vec![handle],
             Event::Render { action, handle }
