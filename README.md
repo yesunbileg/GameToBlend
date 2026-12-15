@@ -4,6 +4,15 @@ Local-first, evidence-based discovery and extraction for authorized game assets.
 This repository is independent of GameToBlend. It does not modify game inputs,
 inject into running games, or bypass access controls.
 
+## One object in Blender
+
+For an authorized copy of the pinned build, start with the
+[static Blender preview guide](docs/static-and-runtime.md). It selects an
+exact renderer, packs its texture and checks the saved object in a fresh
+Blender process. No live player is needed for this limited path. The guide
+also documents optional provider-log replay, declared state simulation and
+material comparison; these do not establish live gameplay.
+
 ## Direct backend
 
 From this checkout, point the native CLI at the folder containing `mognol/`.
@@ -42,6 +51,11 @@ in selections are decimal strings. The graph describes serialized references.
 Shader and cubemap references have raw bytes and retain their entry in
 `unexpanded_classes`. No shader or cubemap decoding is implied.
 An active object can still be culled, changed by scripts or outside the camera.
+
+### Native skin evidence
+
+`skin-source` reads exact weights and inverse binds for two pinned source meshes.
+See the [native skin slice](docs/native-skin-slice.md) for validation and scope.
 
 ### Optional live input
 

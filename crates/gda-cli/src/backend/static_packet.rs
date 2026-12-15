@@ -1,0 +1,302 @@
+//! Small, source-bound bridge from one unbatched scene renderer to Blender.
+//! Geometry is object-local. This is not shader, hierarchy or gameplay parity.
+use super::{Library, GAME};
+use anyhow::{ensure, Context, Result};
+use gda_core::{sha256_bytes, valid_sha};
+use gda_graph::material_override::authored_slots;
+use gda_unity::{decode, geometry, mesh, mesh_tail, raw::write_new, texture};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+pub(super) fn ensure_absent(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(_) => anyhow::bail!("packet output already exists"),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("check packet output"),
+    }
+}
+
+fn destination(root: &Path, dest: &Path) -> Result<PathBuf> {
+    let parent = dest.parent().context("missing output parent")?;
+    let parent = if parent.as_os_str().is_empty() {
+        std::env::current_dir()?
+    } else {
+        parent.canonicalize()?
+    };
+    let path = parent.join(dest.file_name().context("missing output directory name")?);
+    ensure!(
+        !path.starts_with(root),
+        "packet output must be outside source"
+    );
+    ensure_absent(&path)?;
+    Ok(path)
+}
+
+fn one_node(selection: &Value, class: i64) -> Result<&Value> {
+    let mut found = selection["objects"]
+        .as_array()
+        .context("missing objects")?
+        .iter()
+        .filter(|r| r["class_id"] == class);
+    let item = found
+        .next()
+        .with_context(|| format!("missing class {class}"))?;
+    ensure!(found.next().is_none(), "ambiguous class {class}");
+    Ok(item)
+}
+
+fn edge(selection: &Value, from: &Value, relation: &str, to: &Value) -> Result<()> {
+    ensure!(
+        from.is_string()
+            && to.is_string()
+            && selection["links"]
+                .as_array()
+                .context("missing links")?
+                .iter()
+                .filter(|e| e["from"] == *from && e["relation"] == relation && e["to"] == *to)
+                .count()
+                == 1,
+        "missing or ambiguous {relation} edge"
+    );
+    Ok(())
+}
+
+fn mesh_id(selection: &Value) -> Result<&str> {
+    let filter = &one_node(selection, 33)?["id"];
+    let target = &one_node(selection, 43)?["id"];
+    edge(selection, &selection["root"]["id"], "m_Component", filter)?;
+    edge(selection, filter, "m_Mesh", target)?;
+    target.as_str().context("no mesh ID")
+}
+
+fn main_texture(slot: &Value) -> Result<&str> {
+    let mut bound = slot["textures"]
+        .as_array()
+        .context("missing texture table")?
+        .iter()
+        .filter(|t| t["texture_id"] != "unbound");
+    let t = bound.next().context("no bound texture")?;
+    ensure!(
+        bound.next().is_none() && t["property"] == "_MainTex",
+        "expected one bound _MainTex"
+    );
+    t["texture_id"]
+        .as_str()
+        .filter(|s| valid_sha(s))
+        .context("invalid texture ID")
+}
+
+fn rgb_format(format: i32) -> bool {
+    matches!(format, 3 | 4 | 10 | 12)
+}
+
+fn selection_checks(s: &Value, renderer: &str) -> Result<()> {
+    let owner = &s["root"]["id"];
+    let render = one_node(s, 23)?;
+    let transform = one_node(s, 4)?;
+    ensure!(
+        s["root"]["type"] == "instance" && render["id"] == renderer,
+        "not the requested scene MeshRenderer"
+    );
+    edge(s, owner, "m_Component", &render["id"])?;
+    edge(s, owner, "m_Component", &transform["id"])?;
+    let meta = &render["metadata"];
+    ensure!(
+        transform["initial_hierarchy"]["active_in_hierarchy"] == true
+            && meta["flags"][0] == 1
+            && meta["static_batch_fields"] == json!([0, 0])
+            && meta["static_batch_root"]["path_id"] == "0"
+            && meta["additional_vertex_streams"]["path_id"] == "0",
+        "inactive, batched, or unsupported vertex override"
+    );
+    ensure!(
+        s["objects"]
+            .as_array()
+            .context("no objects")?
+            .iter()
+            .all(|r| matches!(
+                r["class_id"].as_i64(),
+                Some(1 | 4 | 21 | 23 | 28 | 33 | 43 | 48 | 64 | 65)
+            )),
+        "unsupported scene components"
+    );
+    Ok(())
+}
+
+pub(crate) fn export(root: &Path, owner: &str, renderer: &str, dir: &Path) -> Result<Value> {
+    ensure!(
+        valid_sha(owner) && valid_sha(renderer),
+        "expected exact owner and renderer IDs"
+    );
+    let root = root.canonicalize()?;
+    let out = destination(&root, dir)?;
+    let lib = Library::open(&root)?;
+    prepare(&lib, owner, renderer)?.publish(&out)
+}
+
+/// Complete a validated source packet in memory before doing any output I/O.
+/// This is the unchanged single-packet source gate, also used by the resident worker.
+pub(super) fn prepare(lib: &Library, owner: &str, renderer: &str) -> Result<Packet> {
+    ensure!(
+        valid_sha(owner) && valid_sha(renderer),
+        "expected exact owner and renderer IDs"
+    );
+    let placement = lib.instances.get(owner).context("unknown scene instance")?;
+    let selection = lib.selection(placement)?;
+    selection_checks(&selection, renderer)?;
+    let authored =
+        authored_slots(&selection, GAME, &lib.build, renderer).map_err(anyhow::Error::msg)?;
+    let slots = authored["slots"].as_array().context("no slots")?;
+    ensure!(
+        slots.len() == 1 && slots[0]["slot"] == 0,
+        "requires one material slot"
+    );
+    let tid = main_texture(&slots[0])?;
+    let mid = mesh_id(&selection)?;
+    let geo = lib.asset(mid).context("unknown mesh")?;
+    let tex = lib.asset(tid).context("unknown texture")?;
+    ensure!(
+        geo.category == "mesh" && tex.category == "texture",
+        "expected an authored Mesh and Texture2D"
+    );
+    let m = mesh::parse(lib.raw(geo)?)?;
+    let tail = mesh_tail::parse(lib.raw(geo)?, m.tail_offset)?;
+    ensure!(
+        tail.packed_counts.iter().all(|&n| n == 0),
+        "packed geometry is unsupported"
+    );
+    let vertices = lib.payload(geo)?;
+    let geometry = geometry::decode(&m, vertices)?;
+    ensure!(
+        geometry.groups.len() == 1 && geometry.normals.is_some() && geometry.uv.is_some(),
+        "one submesh with normals and UV0 required"
+    );
+    let mut obj = Vec::new();
+    geometry::obj(&geometry, &mut obj)?;
+    let t = texture::parse(lib.raw(tex)?)?;
+    ensure!(
+        t.image_count == 1
+            && t.dimension == 2
+            && rgb_format(t.format)
+            && matches!(t.color_space, 0 | 1),
+        "unsupported base color texture"
+    );
+    let payload = lib.payload(tex)?;
+    let rgba = decode::rgba(t.width, t.height, t.format, payload)?;
+    let png = crate::convert_preview::png_bytes(t.width, t.height, rgba)?;
+    let mut manifest = json!({
+        "schema":"gdatb.static.v1","game":GAME,"build":lib.build,
+        "owner_id":owner,"renderer_id":renderer,"mesh_id":mid,"texture_id":tid,"main_property":"_MainTex",
+        "mesh":{"vertices":geometry.positions.len(),"triangles":geometry.groups[0].len(),"submeshes":1,
+            "uv0":true,"normals":true,"source":lib.files[geo.member].identity.source,"payload_sha256":sha256_bytes(vertices)},
+        "texture":{"width":t.width,"height":t.height,"format":t.format,"color_space":t.color_space,
+            "source":lib.files[tex.member].identity.source,"payload_sha256":sha256_bytes(payload)},
+        "files":{}
+    });
+    let selection = serde_json::to_vec(&selection)?;
+    let authored = serde_json::to_vec(&authored)?;
+    let mut files = vec![
+        ("mesh.obj", obj),
+        ("texture.png", png),
+        ("selection.json", selection),
+        ("authored.json", authored),
+    ];
+    for (filename, bytes) in &files {
+        manifest["files"][*filename] = json!(sha256_bytes(bytes));
+    }
+    let report = serde_json::to_vec_pretty(&manifest)?;
+    let receipt = json!({"status":"STATIC_INPUT","manifest_sha256":sha256_bytes(&report),
+        "owner_id":owner,"renderer_id":renderer,"mesh_id":mid,"texture_id":tid,"runtime_verified":false});
+    // The manifest is always the last write.
+    files.push(("manifest.json", report));
+    Ok(Packet { files, receipt })
+}
+
+pub(super) struct Packet {
+    files: Vec<(&'static str, Vec<u8>)>,
+    receipt: Value,
+}
+
+impl Packet {
+    /// The caller establishes the allowed output root. Creating the final
+    /// directory exclusively prevents replacement even if a path appears after
+    /// preflight. A write error is fatal to the worker, not a source HOLD.
+    pub(super) fn publish(self, out: &Path) -> Result<Value> {
+        fs::create_dir(out).context("create exclusive packet directory")?;
+        let mut made = Vec::with_capacity(self.files.len());
+        for (name, bytes) in self.files {
+            if let Err(e) = write_new(&out.join(name), &bytes) {
+                // Only files created by this attempt, never recursive removal.
+                // If rollback itself fails, no success receipt is emitted.
+                for file in made {
+                    let _ = fs::remove_file(out.join(file));
+                }
+                let _ = fs::remove_dir(out);
+                return Err(e).context("persist static packet");
+            }
+            made.push(name);
+        }
+        Ok(self.receipt)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_texture_guesses_or_default_white() {
+        let id = "b".repeat(64);
+        let slot = json!({"textures":[
+          {"property":"_MainTex","texture_id":id},
+          {"property":"_AO","texture_id":"unbound"}]});
+        assert_eq!(main_texture(&slot).unwrap(), id);
+        for field in [json!(null), json!("unbound"), json!("white"), json!("")] {
+            let mut x = slot.clone();
+            x["textures"][0]["texture_id"] = field;
+            assert!(main_texture(&x).is_err());
+        }
+        let mut extra = slot.clone();
+        extra["textures"][1]["texture_id"] = json!("c".repeat(64));
+        assert!(main_texture(&extra).is_err());
+        let mut other = slot.clone();
+        other["textures"][0]["property"] = json!("_LightMap");
+        assert!(main_texture(&other).is_err());
+    }
+
+    #[test]
+    fn renderer_cannot_borrow_a_mesh_from_another_owner() {
+        let mut s = json!({"root":{"id":"owner","type":"instance"},
+            "objects":[{"class_id":33,"id":"filter"},{"class_id":43,"id":"mesh"}],
+            "links":[{"from":"owner","to":"filter","relation":"m_Component"},
+            {"from":"filter","to":"mesh","relation":"m_Mesh"}]});
+        assert_eq!(mesh_id(&s).unwrap(), "mesh");
+        s["links"][0]["from"] = json!("other");
+        assert!(mesh_id(&s).is_err());
+        s["links"][0]["from"] = json!("owner");
+        s["links"][1]["relation"] = json!("another");
+        assert!(mesh_id(&s).is_err());
+    }
+
+    #[test]
+    fn only_color_bearing_base_textures() {
+        for f in [1, 17, 26, 27, -1] {
+            assert!(!rgb_format(f));
+        }
+        for f in [3, 4, 10, 12] {
+            assert!(rgb_format(f));
+        }
+    }
+
+    #[test]
+    fn an_existing_output_never_gets_overwritten() {
+        let current = std::env::current_dir().unwrap();
+        let not_dir = current.join("Cargo.toml");
+        assert!(destination(&current, &not_dir).is_err());
+        assert!(destination(&current, &current.join("new_output")).is_err());
+        assert!(destination(&current, &current).is_err());
+    }
+}

@@ -1,0 +1,43 @@
+{
+  "character": {
+    "docs/baseline.json": "8560252ea8628fa9f620b8a4dd81214b44a37ee59812219012b8960a5ec27e10",
+    "examples/character_pilot/awake_palette_a.py": "199534b4c1c6f94e97f89774b82e90fa711925ec2be64de47a8548fcfb1afa1e",
+    "examples/character_pilot/clip_gate.py": "ef197bd0154e692bdf8fb79e38308466017c429a51c48ab488d87e8bcf9adcbc",
+    "examples/character_pilot/profiles.py": "0065304c66981aa470a8fa0a28e995c2924b2932e8a0648d7e838dc0e6e62ef9",
+    "examples/character_pilot/qa_generic.py": "5d30ebe110b9ad381c63c75526136ff2881619234b39cb2d95c648fed4c1715d",
+    "examples/character_pilot/qa_generic_source.py": "9eb85fb2fbf8247f3a915893ec9ce081ef777c0c666451e398f2720256ed7a25",
+    "examples/character_pilot/qa_privacy.py": "5fdee914c617cd7e2780296ad76883cf633fecea0181173949d1891270299ce7",
+    "examples/character_pilot/qa_ruby.py": "18a6325f7add0ed9b2ff558cd7aba0258e4f56cae32777a486ab2363d8a01635",
+    "examples/character_pilot/qa_ruby_source.py": "40ccf81d8f8381a968027e064146b1e6ade4d009cd06ceff3319e32498265a16",
+    "examples/character_pilot/source_review.py": "c610198ddb2f225cd8943b6efba1099d65a037ee26ec8173ee007bb7b21353e2",
+    "examples/character_pilot/source_stage.py": "3dad0f6f927608c184e59585b3923cabb63f86460bbf5d6f34392832e002a1fe",
+    "examples/character_pilot/verify_character_playback.py": "49d251a94d6fa0486a238335b404dbdd8866f33999f753b84983e605add11d14",
+    "examples/character_pilot/verify_next_materials.py": "966a6839076f96c310acc2ae6d8ed733fd56ce344b5ccc93fc6c42e10cad5fde",
+    "examples/character_pilot/write_blend.py": "5730ed6e811747d156e1455b7b1cf44847072ce8a3db389f49b7b433e9f92cbb",
+    "examples/rusty/build_blender.py": "d38268f236394349fc46ab0a3c8f2284c56beddfdab0fb1dc379f0b2301cee93",
+    "examples/rusty/rusty_material_contract.py": "a33831689684cc724e3ee5a8bf862a97cd020bff3722c1883acde3e4de6dd7f6",
+    "examples/rusty/source_geometry.py": "4b036839101cef9955e95ab814fe9bd0b6b5884ce69aa3ba6f4c05e35b81078e",
+    "examples/rusty/stage_manifest.py": "f8368114dc3a4cb40c3bed2816ef51540ddbbdb6801b771da114278cd9177008",
+    "examples/rusty/verify_rusty_material.py": "7a63656a411857496c1787dea2860d759a59d838c62c9189d9e732ee2b79b16f"
+  },
+  "map": {
+    "examples/character_pilot/awake_palette_a.py": "199534b4c1c6f94e97f89774b82e90fa711925ec2be64de47a8548fcfb1afa1e",
+    "examples/character_pilot/profiles.py": "0065304c66981aa470a8fa0a28e995c2924b2932e8a0648d7e838dc0e6e62ef9",
+    "examples/character_pilot/qa_privacy.py": "5fdee914c617cd7e2780296ad76883cf633fecea0181173949d1891270299ce7",
+    "examples/character_pilot/verify_next_materials.py": "966a6839076f96c310acc2ae6d8ed733fd56ce344b5ccc93fc6c42e10cad5fde",
+    "examples/rusty/rusty_material_contract.py": "a33831689684cc724e3ee5a8bf862a97cd020bff3722c1883acde3e4de6dd7f6",
+    "examples/rusty/stage_manifest.py": "f8368114dc3a4cb40c3bed2816ef51540ddbbdb6801b771da114278cd9177008",
+    "examples/rusty/verify_rusty_material.py": "7a63656a411857496c1787dea2860d759a59d838c62c9189d9e732ee2b79b16f",
+    "examples/scene_pilot/blender_map.py": "8f52b56c62946cc872fe72841fa32e489db469cedb56eb25e126c10daedbf4a1",
+    "examples/scene_pilot/scope.py": "19352b4061c0acc774806bad1fd92b64feefb6226e602fdb18269e83add3648e",
+    "examples/scene_pilot/source_map.py": "47cb737c9ee26a61d6a6d337b1a63d82754ff22f4470a36a9344168f365973dd"
+  },
+  "worm": {
+    "examples/worm_pilot/qa_privacy.py": "5fdee914c617cd7e2780296ad76883cf633fecea0181173949d1891270299ce7",
+    "examples/worm_pilot/verify_worm.py": "e548ca1a114db812f86408e2d784c1a160009434fbde4589e040db9e6188de88",
+    "examples/worm_pilot/worm_slots.py": "12c65b77608980face717c0e3552e48df36a5bdb3a4223961f1f7d6f6cad1646",
+    "examples/worm_pilot/worm_source.py": "c718407c9ab51052a27907a0c50f31ff5dc1ea0676cd9f6195703a4fcc5eeae7",
+    "examples/worm_pilot/worm_stage.py": "dcee5cd5390384caba5682fcf94a8376262a18567cbc07d1557e22f21d0d13db",
+    "examples/worm_pilot/write_worm.py": "939bcdc1dda2c52421ea2bb0bf4339bfb91505bc79ba3ad9f8342af648f29884"
+  }
+}

@@ -1,7 +1,11 @@
 //! Read the pinned player's files directly. No player, editor, export or disk cache.
 mod graph;
 mod http;
+pub(crate) mod offline;
+pub(crate) mod skin_source;
 mod scene;
+pub(crate) mod static_packet;
+pub(crate) mod static_worker;
 #[cfg(test)]
 mod tests;
 

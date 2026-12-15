@@ -1,7 +1,7 @@
 //! Loopback API for a local tool or a cooperating event provider.
 use super::*;
 use gda_runtime::{
-    correlate::Session,
+    discovery::Discovery,
     events::{identifier, Event, Evidence},
 };
 use std::{
@@ -105,7 +105,7 @@ impl Action {
 
 #[derive(Default)]
 struct Feed {
-    current: Option<(String, Session)>,
+    current: Option<(String, Discovery)>,
     actions: HashMap<String, Action>,
 }
 
@@ -127,14 +127,14 @@ impl Feed {
                 self.current.is_none(),
                 "an event provider is already active"
             );
-            let mut state = Session::new(session, GAME, &lib.build);
-            let receipt = state.push(event, lookup)?;
+            let mut state = Discovery::for_feed(session, GAME, &lib.build);
+            let receipt = state.push(event, lookup).map_err(anyhow::Error::msg)?;
             self.current = Some((session.into(), state));
             return Ok(json!({"receipt":receipt}));
         }
         let (active, state) = self.current.as_mut().context("no active session")?;
         ensure!(active == session, "wrong session");
-        let receipt = state.push(event, lookup)?;
+        let receipt = state.push(event, lookup).map_err(anyhow::Error::msg)?;
         let mut out = json!({"receipt":receipt});
         if let Some(action) = &receipt.action {
             match &event.event {
@@ -165,6 +165,7 @@ impl Feed {
             }
         }
         if matches!(event.event, Event::Finish {}) {
+            out["discovery"] = state.finish_counts().map_err(anyhow::Error::msg)?;
             self.current = None;
             out["incomplete_actions"] = json!(self.actions.len());
             self.actions.clear();
@@ -465,5 +466,96 @@ mod tests {
         assert!(feed.abort("p1"));
         assert!(!feed.abort("p1"));
         feed.push(&lib, "p1", &event).unwrap();
+    }
+
+    fn post(lib: &Library, feed: &Mutex<Feed>, event: Value) -> Value {
+        let body = event.to_string();
+        let host = "127.0.0.1:8080";
+        let req = format!(
+            "POST /v1/events/test HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let r = dispatch(&mut req.as_bytes(), host, lib, feed);
+        assert_eq!(r.code, 200);
+        serde_json::from_slice(r.bytes.as_ref()).unwrap()
+    }
+
+    #[test]
+    fn live_discovery_aborted_stream_does_not_contaminate_replacement() {
+        let lib = Library {
+            build: "v1".into(),
+            ..Default::default()
+        };
+        let feed = Mutex::new(Feed::default());
+        let send = |row| post(&lib, &feed, row);
+        let start = json!({"at_us":0,"event":"start","session":"test","game":GAME,"build":"v1"});
+        send(start.clone());
+        send(json!({"at_us":1,"event":"action","id":"aborted"}));
+        assert!(feed.lock().unwrap().abort("test"));
+        assert!(send(start).get("discovery").is_none());
+        send(json!({"at_us":1,"event":"action","id":"enter"}));
+        send(json!({"at_us":2,"event":"request","action":"enter","request":"hint"}));
+        let bind = send(
+            json!({"at_us":3,"event":"bind","handle":"missing","id":"1".repeat(64),"sha256":"2".repeat(64)}),
+        );
+        assert_eq!(bind["receipt"]["status"], "UNRESOLVED");
+        send(json!({"at_us":4,"event":"render","action":"enter","handle":"missing"}));
+        let end = send(json!({"at_us":5,"event":"end","action":"enter"}));
+        assert_eq!(end["summary"]["unresolved"], 1);
+        assert!(end.get("discovery").is_none());
+        let done = send(json!({"at_us":6,"event":"finish"}));
+        assert_eq!(done["incomplete_actions"], 0);
+        assert_eq!(
+            done["discovery"],
+            json!({
+                "evidence":"PROVIDER_REPORTED","stock_runtime_verified":false,
+                "counts":{"events":7,"requested":1,"loaded":0,"bound":1,"uses":1,
+                    "resolved":0,"observed":0,"unresolved":2,"incomplete_actions":0}
+            })
+        );
+        assert!(feed.lock().unwrap().current.is_none());
+    }
+
+    #[test]
+    fn live_discovery_keeps_selection_and_observation_distinct() {
+        let mut lib = Library {
+            build: "v1".into(),
+            ..Default::default()
+        };
+        // A media selection carries no serialized object edges. No source file needed.
+        let key = AssetKey::new(GAME, &lib.build, &"a".repeat(64), "bank", -42).unwrap();
+        let id = asset_id(&key, Some(3));
+        let digest = sha256_bytes(b"fixture");
+        lib.insert(Asset {
+            id: id.clone(),
+            key,
+            member: 0,
+            category: "audio",
+            name: "sound".into(),
+            authored: vec![],
+            media_id: Some(3),
+            sha256: digest.clone(),
+            offset: 0,
+            size: 7,
+        })
+        .unwrap();
+        let feed = Mutex::new(Feed::default());
+        let send = |row| post(&lib, &feed, row);
+        send(json!({"at_us":0,"event":"start","session":"test","game":GAME,"build":"v1"}));
+        let bound = send(json!({"at_us":1,"event":"bind","handle":"h","id":id,"sha256":digest}));
+        assert_eq!(bound["receipt"]["status"], "LOADED");
+        assert!(bound.get("selection").is_none());
+        send(json!({"at_us":2,"event":"action","id":"listen"}));
+        let play = json!({"at_us":3,"event":"play","action":"listen","handle":"h"});
+        assert_eq!(send(play.clone())["selection"]["root"]["id"], id);
+        assert!(send(play).get("selection").is_none());
+        let done = send(json!({"at_us":4,"event":"finish"}));
+        assert_eq!(done["incomplete_actions"], 1);
+        assert_eq!(done["discovery"]["counts"]["incomplete_actions"], 1);
+        assert_eq!(done["discovery"]["counts"]["resolved"], 1);
+        assert_eq!(done["discovery"]["counts"]["observed"], 2);
+        assert!(done["discovery"].get("assets").is_none());
+        assert!(done["discovery"].get("unresolved_sample").is_none());
+        assert!(!done.to_string().contains(&id));
     }
 }

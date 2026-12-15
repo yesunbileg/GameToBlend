@@ -149,7 +149,7 @@ impl Resources {
         Ok(b)
     }
 }
-fn png_bytes(w: u32, h: u32, mut pixels: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn png_bytes(w: u32, h: u32, mut pixels: Vec<u8>) -> Result<Vec<u8>> {
     let row = w as usize * 4;
     ensure!(pixels.len() == row * h as usize, "pixel length mismatch");
     for y in 0..h as usize / 2 {

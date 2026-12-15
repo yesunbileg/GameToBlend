@@ -15,3 +15,5 @@ pub mod texture;
 pub mod unityfs;
 
 pub mod dds;
+
+pub mod skin;

@@ -34,6 +34,15 @@ pub struct MeshPrefix<'a> {
     pub compression: u8,
 }
 
+/// Borrowed class-43 skin spans, in exact serialized order. Keeping these
+/// separate leaves the existing geometry-only API unchanged.
+pub(crate) struct SkinPrefix<'a> {
+    pub inverse_bind_bytes: &'a [u8],
+    pub bone_name_hash_bytes: &'a [u8],
+    pub root_bone_name_hash: u32,
+    pub variable_bone_weight_bytes: &'a [u8],
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -126,18 +135,27 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
-    fn skip_fixed_array(&mut self, label: &str, elem_size: usize) -> Result<()> {
+    fn fixed_array(&mut self, label: &str, elem_size: usize) -> Result<&'a [u8]> {
         let count = self.read_count(label, MAX_ARRAY_LEN)?;
         let total_bytes = count
             .checked_mul(elem_size)
             .ok_or_else(|| anyhow!("{} byte size overflow", label))?;
-        self.skip(total_bytes)
-            .with_context(|| format!("skipping {} array", label))?;
+        self.take(total_bytes)
+            .with_context(|| format!("reading {} array", label))
+    }
+
+    fn skip_fixed_array(&mut self, label: &str, elem_size: usize) -> Result<()> {
+        let _ = self.fixed_array(label, elem_size)?;
         Ok(())
     }
 }
 
 pub fn parse(raw: &[u8]) -> Result<MeshPrefix<'_>> {
+    let (geometry, _) = parse_with_skin(raw)?;
+    Ok(geometry)
+}
+
+pub(crate) fn parse_with_skin(raw: &[u8]) -> Result<(MeshPrefix<'_>, SkinPrefix<'_>)> {
     let mut r = Reader::new(raw);
 
     // 1. Aligned string name
@@ -196,19 +214,19 @@ pub fn parse(raw: &[u8]) -> Result<MeshPrefix<'_>> {
     r.skip_fixed_array("fullWeights", 4)?;
 
     // 7. bindposes array: 64 bytes each
-    r.skip_fixed_array("bindposes", 64)?;
+    let inverse_bind_bytes = r.fixed_array("bindposes", 64)?;
 
     // 8. boneNameHashes array: u32 (4 bytes each)
-    r.skip_fixed_array("boneNameHashes", 4)?;
+    let bone_name_hash_bytes = r.fixed_array("boneNameHashes", 4)?;
 
     // 9. rootBoneNameHash: u32
-    let _root_bone_name_hash = r.read_u32().context("reading rootBoneNameHash")?;
+    let root_bone_name_hash = r.read_u32().context("reading rootBoneNameHash")?;
 
     // 10. bonesAABB array: 24 bytes each
     r.skip_fixed_array("bonesAABB", 24)?;
 
     // 11. variable bone weights array: u32 (4 bytes each)
-    r.skip_fixed_array("variable bone weights", 4)?;
+    let variable_bone_weight_bytes = r.fixed_array("variable bone weights", 4)?;
 
     // 12. 4 bytes: compression / readable / keepVertices / keepIndices
     let flags = r.take(4).context("reading mesh flags")?;
@@ -256,17 +274,25 @@ pub fn parse(raw: &[u8]) -> Result<MeshPrefix<'_>> {
     r.align4().context("aligning after vertex_data")?;
 
     // Stop before compressed mesh
-    Ok(MeshPrefix {
-        name,
-        submeshes,
-        index_format,
-        indices,
-        vertex_count,
-        channels,
-        vertex_data,
-        tail_offset: r.pos,
-        compression: flags[0],
-    })
+    Ok((
+        MeshPrefix {
+            name,
+            submeshes,
+            index_format,
+            indices,
+            vertex_count,
+            channels,
+            vertex_data,
+            tail_offset: r.pos,
+            compression: flags[0],
+        },
+        SkinPrefix {
+            inverse_bind_bytes,
+            bone_name_hash_bytes,
+            root_bone_name_hash,
+            variable_bone_weight_bytes,
+        },
+    ))
 }
 
 #[cfg(test)]
