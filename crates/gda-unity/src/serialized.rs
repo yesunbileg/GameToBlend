@@ -114,6 +114,11 @@ fn parse_non_neg_capped(val: i32, cap: usize, label: &str) -> Result<usize> {
 }
 
 pub fn objects(input: &[u8]) -> Result<Vec<ObjectInfo>> {
+    Ok(object_table(input)?.0)
+}
+
+/// Parsed object table and exact byte position of the following script/external table.
+pub fn object_table(input: &[u8]) -> Result<(Vec<ObjectInfo>, usize, usize, bool)> {
     ensure!(input.len() >= 16, "input too short for header");
     let mut hdr = Reader::new(input, 0, true);
     let metadata_size = hdr.read_u32_be()? as usize;
@@ -231,7 +236,7 @@ pub fn objects(input: &[u8]) -> Result<Vec<ObjectInfo>> {
         out.iter().all(|o| ids.insert(o.path_id)),
         "duplicate path IDs"
     );
-    Ok(out)
+    Ok((out, r.pos, data_offset, big_endian))
 }
 
 #[cfg(test)]

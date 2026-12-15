@@ -14,3 +14,5 @@ gda-unity = { path = "../gda-unity" }
 gda-runtime = { path = "../gda-runtime" }
 gda-audio = { path = "../gda-audio" }
 gda-cdn = { path = "../gda-cdn" }
+png = "=0.18.1"
+gda-graph = { path = "../gda-graph" }

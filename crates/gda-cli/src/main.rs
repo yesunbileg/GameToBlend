@@ -40,6 +40,16 @@ fn run() -> Result<()> {
             let n=gda_audio::verify_wav::verify(Path::new(&a[2]),&read_json(&a[1])?)?;
             println!("{}",json!({"files_verified":n}));
         }
+        Some("convert-preview") if a.len()==3=>{
+            println!("{}",serde_json::to_string_pretty(&convert_preview::convert(Path::new(&a[1]),Path::new(&a[2]))?)?);
+        }
+        Some("decode-audio") if a.len()==5=>{
+            println!("{}",serde_json::to_string_pretty(&decode_audio::decode(Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]),&a[4])?)?);
+        }
+        Some("package-textures") if a.len()==4=>{println!("{}",serde_json::to_string_pretty(&convert_preview::package_held_textures(Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]))?)?);}
+        Some("build-graph") if a.len()==3=>{
+            println!("{}",serde_json::to_string_pretty(&native_graph::build(Path::new(&a[1]),Path::new(&a[2]))?)?);
+        }
         Some("bank") if a.len()==2=>{
             let r=inspect_bank(&fs::read(&a[1])?)?;
             println!("{}",serde_json::to_string_pretty(&r)?);
@@ -73,7 +83,7 @@ fn run() -> Result<()> {
             let c=Catalog::open(Path::new(&a[1]))?;
             println!("{}",json!({"unique_asset_keys":c.count()?,"types":c.summary()?}));
         }
-        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  extract-native SOURCE_ROOT BASELINE OUTPUT\n  verify-wav MANIFEST ROOT\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
+        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  extract-native SOURCE_ROOT BASELINE OUTPUT\n  verify-wav MANIFEST ROOT\n  convert-preview RAW_ROOT OUTPUT\n  decode-audio RAW_ROOT OUTPUT DECODER DECODER_SHA256\n  package-textures RAW_ROOT CONVERTED OUTPUT\n  build-graph RAW_ROOT OUTPUT\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
         _=>bail!("invalid command; use --help"),
     }
     Ok(())
@@ -88,3 +98,9 @@ fn main() {
 mod recover_audio;
 
 mod extract_native;
+
+mod convert_preview;
+
+mod decode_audio;
+
+mod native_graph;
