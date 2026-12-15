@@ -161,3 +161,33 @@ fn opaque_audio_id_and_session_boundaries() {
         "UNRESOLVED"
     );
 }
+
+#[test]
+fn session_can_always_finish_at_limit() {
+    use gda_runtime::events::MAX_EVENTS;
+    let mut s = begin();
+    let action = Evidence {
+        at_us: 1,
+        event: Event::Action { id: "a".into() },
+    };
+    s.push(&action, lookup).unwrap();
+    let e = Evidence {
+        at_us: 2,
+        event: Event::Request {
+            action: "a".into(),
+            request: "r".into(),
+        },
+    };
+    for _ in 2..MAX_EVENTS - 1 {
+        s.push(&e, lookup).unwrap();
+    }
+    assert!(s.push(&e, lookup).is_err());
+    s.push(
+        &Evidence {
+            at_us: 3,
+            event: Event::Finish,
+        },
+        lookup,
+    )
+    .unwrap();
+}

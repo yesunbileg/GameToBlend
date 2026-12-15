@@ -58,20 +58,16 @@ fn is_target_script(raw: &[u8]) -> bool {
         && script.assembly == TARGET_SCRIPT_ASSEMBLY
 }
 
-pub fn extract(
-    data: &[u8],
-    source: &str,
-    source_sha: &str,
-    container: &str,
-    output: &Path,
-) -> Result<(Vec<Value>, Vec<Value>)> {
-    anyhow::ensure!(
-        !source.is_empty() && !container.is_empty() && gda_core::valid_sha(source_sha),
-        "invalid source provenance"
-    );
-    crate::extract_native::validate_player_layout(data)?;
-    let objects = gda_unity::serialized::objects(data)?;
+pub(crate) struct EmbeddedBank<'a> {
+    pub object: &'a gda_unity::serialized::ObjectInfo,
+    pub bank: gda_audio::custom_bank::CustomBank<'a>,
+    pub script_id: i64,
+}
 
+pub(crate) fn embedded<'a>(
+    data: &'a [u8],
+    objects: &'a [gda_unity::serialized::ObjectInfo],
+) -> Result<Vec<EmbeddedBank<'a>>> {
     // Only actual local MonoScript objects establish script identity.
     let mut verified_scripts = std::collections::HashSet::<i64>::new();
 
@@ -93,19 +89,10 @@ pub fn extract(
     }
 
     if verified_scripts.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
 
-    let banks_dir = output.join("banks");
-    let media_dir = output.join("media");
-
-    if !banks_dir.is_dir() || !media_dir.is_dir() {
-        bail!("Private banks and media output directories must already exist");
-    }
-
-    let mut banks = Vec::new();
-    let mut media_records = Vec::new();
-
+    let mut found = Vec::new();
     for object in objects
         .iter()
         .filter(|o| o.class_id == MONO_BEHAVIOUR_CLASS_ID)
@@ -135,6 +122,49 @@ pub fn extract(
             continue;
         }
 
+        found.push(EmbeddedBank {
+            object,
+            bank,
+            script_id: pointer.path_id,
+        });
+    }
+    Ok(found)
+}
+
+pub fn extract(
+    data: &[u8],
+    source: &str,
+    source_sha: &str,
+    container: &str,
+    output: &Path,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    anyhow::ensure!(
+        !source.is_empty() && !container.is_empty() && gda_core::valid_sha(source_sha),
+        "invalid source provenance"
+    );
+    crate::extract_native::validate_player_layout(data)?;
+    let objects = gda_unity::serialized::objects(data)?;
+
+    let entries = embedded(data, &objects)?;
+    if entries.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let banks_dir = output.join("banks");
+    let media_dir = output.join("media");
+
+    if !banks_dir.is_dir() || !media_dir.is_dir() {
+        bail!("Private banks and media output directories must already exist");
+    }
+
+    let mut banks = Vec::new();
+    let mut media_records = Vec::new();
+
+    for EmbeddedBank {
+        object,
+        bank,
+        script_id,
+    } in entries
+    {
         let bank_sha = gda_core::sha256_bytes(&bank.bytes);
         let bank_filename = format!("{}.bnk", bank_sha);
         let bank_relative = format!("banks/{}", bank_filename);
@@ -181,7 +211,7 @@ pub fn extract(
                 "source_sha256": source_sha,
                 "container": container,
                 "path_id": object.path_id,
-                "script_path_id": pointer.path_id
+                "script_path_id": script_id
             }));
 
             bank_media_count += 1;
@@ -196,7 +226,7 @@ pub fn extract(
             "source_sha256": source_sha,
             "container": container,
             "path_id": object.path_id,
-            "script_path_id": pointer.path_id
+            "script_path_id": script_id
         }));
     }
 

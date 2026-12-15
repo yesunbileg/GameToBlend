@@ -4,7 +4,78 @@ Local-first, evidence-based discovery and extraction for authorized game assets.
 This repository is independent of GameToBlend. It does not modify game inputs,
 inject into running games, or bypass access controls.
 
-## CLI
+## Direct backend
+
+From this checkout, point the native CLI at the folder containing `mognol/`.
+It reads the local Walking Zombie 2 build pinned in `docs/baseline.json`.
+
+```sh
+cargo run --release --locked -p gda-cli -- backend /path/to/Source 8765
+```
+
+The server verifies the 77 required input files and indexes them in memory.
+It needs about 3 GiB of RAM on this build. It starts no game, editor, display
+or remote connection. Leave off the port for a free local port. The first
+stdout line contains the API URL, build digest and counts. Stop with Ctrl+C.
+Use a trusted local machine. The service accepts native clients on loopback,
+rejects browser origins and has no user authentication.
+
+```sh
+curl 'http://127.0.0.1:8765/v1/instances?limit=1'
+curl 'http://127.0.0.1:8765/v1/assets?q=SM_Env_Plant_Corn_01&type=prefab'
+```
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/status` | Input counts, build ID and whether an event provider is active |
+| `GET /v1/scenes` | All serialized levels and scene bundles |
+| `GET /v1/instances` | Renderer owners across all scenes with transform chains, active flags, mesh, material slots and texture links. Optional `scene`, `offset` and `limit` (1–32) |
+| `GET /v1/assets` | Search names and authored paths with `q`, `type`, `offset` and `limit` (1–200) |
+| `GET /v1/assets/{id}` | Typed selection for an asset or instance. Check `unresolved`, `unexpanded_classes` and `truncated` |
+| `GET /v1/assets/{id}/raw` | Original serialized bytes, or exact bank / WEM bytes for audio |
+| `GET /v1/assets/{id}/payload` | Vertex data or original texture payload, including external streams. Missing or empty data returns 422 |
+
+Store the opaque `id` from a root or linked asset for re-use across runs.
+It covers build, source digest, member, signed object ID and any Wwise media ID.
+The content hash for each download is in `X-Content-SHA256`. JSON path IDs
+in selections are decimal strings. The graph describes serialized references.
+An active object can still be culled, changed by scripts or outside the camera.
+
+### Optional live input
+
+A cooperating provider sends one JSON event per `POST /v1/events/{session}`
+with `Content-Type: application/json`. Use the same session in the start event,
+the game and build from `/v1/status`, and nondecreasing microsecond timestamps.
+Each of these lines is a separate request. Replace the placeholders with
+provider data. The example describes a mesh already in memory when an action starts.
+
+```jsonl
+{"at_us":0,"event":"start","session":"demo","game":"wz2","build":"<build>"}
+{"at_us":1,"event":"bind","handle":"h","id":"<asset ID>","sha256":"<raw SHA-256>"}
+{"at_us":2,"event":"action","id":"enter"}
+{"at_us":3,"event":"render","action":"enter","handle":"h"}
+{"at_us":4,"event":"end","action":"enter"}
+{"at_us":5,"event":"finish"}
+```
+
+The first explicit use per action returns a selection. The end receipt groups
+provider-reported `observed` IDs, dependency-only `linked` IDs and unresolved
+counts. A request or load alone cannot establish use. Release a handle before
+rebinding. The enum in `crates/gda-runtime/src/events.rs` also supports full
+keys, instantiation, animation and sound. One session can send up to 100,000
+events including finish, 8 KiB each. `DELETE /v1/events/{session}` discards an
+interrupted session. The stock player has no verified event adapter here.
+
+On Linux, `capture GAME BUILD ROOT SECONDS -- PROGRAM [ARGS...]` optionally
+uses strace on a trusted local command. It supplies `GDATB_SESSION`, `GDATB_GAME`,
+`GDATB_BUILD`, `GDATB_ROOT` and an empty `GDATB_EVENTS` file for JSONL output.
+Without events it reports only scoped file-open evidence. This command is
+independent of the HTTP server.
+
+To check every placement against the pinned local source, run
+`GDATB_TEST_SOURCE=/path/to/Source cargo test --release --locked -p gda-cli pinned_scene_selections -- --ignored --nocapture`.
+
+## Python CLI
 
 Python 3.11+; Unity operations require UnityPy 1.25.4.
 
@@ -36,9 +107,8 @@ into core history. See docs/upstream-lock.json for revisions and license status.
 
 ## Not production complete
 
-No live game session, Unity internal API instrumentation, runtime dependency
-graph, automatic discovery of arbitrary CDN endpoints, or general 3D export
-has been verified. The Unity adapter is based on the observed game layout,
-not a universal extractor. UnityPy's reference checkout contains Git LFS
+Live gameplay on the stock player, automatic CDN discovery and general 3D
+export remain unverified. The Unity adapter targets the observed game layout.
+UnityPy's reference checkout contains Git LFS
 pointers because git-lfs is unavailable; the installed version was used for
 real tests. No third-party game media is stored in Git.

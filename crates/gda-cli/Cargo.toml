@@ -6,6 +6,9 @@ edition.workspace = true
 name = "game-direct-api"
 path = "src/main.rs"
 [dependencies]
+serde.workspace = true
+url.workspace = true
+tiny_http = "=0.12.0"
 gda-core = { path = "../gda-core" }
 gda-catalog = { path = "../gda-catalog" }
 serde_json.workspace = true

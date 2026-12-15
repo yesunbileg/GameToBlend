@@ -16,36 +16,7 @@ pub fn name(class_id: i32, raw: &[u8]) -> Result<Option<&str>> {
             }
         }
         1 => {
-            let mut offset = 0usize;
-            let count_bytes = read_slice(raw, &mut offset, 4)
-                .context("failed to read GameObject component count")?;
-            let component_count = i32::from_le_bytes(
-                count_bytes
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid component count slice length"))?,
-            );
-            if component_count < 0 {
-                return Err(anyhow!(
-                    "negative GameObject component count: {component_count}"
-                ));
-            }
-
-            let component_bytes = (component_count as usize)
-                .checked_mul(12)
-                .ok_or_else(|| anyhow!("GameObject component byte size overflow"))?;
-            let _components = read_slice(raw, &mut offset, component_bytes)
-                .context("failed to read GameObject component PPtr array")?;
-
-            let layer_bytes =
-                read_slice(raw, &mut offset, 4).context("failed to read GameObject layer")?;
-            let _layer = u32::from_le_bytes(
-                layer_bytes
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid layer slice length"))?,
-            );
-
-            let obj_name =
-                read_aligned_string(raw, &mut offset).context("failed to read GameObject name")?;
+            let (obj_name, _) = game_object_name(raw)?;
             if obj_name.is_empty() {
                 Ok(None)
             } else {
@@ -53,6 +24,49 @@ pub fn name(class_id: i32, raw: &[u8]) -> Result<Option<&str>> {
             }
         }
         _ => Ok(None),
+    }
+}
+
+fn game_object_name(raw: &[u8]) -> Result<(&str, usize)> {
+    let mut offset = 0usize;
+    let count_bytes =
+        read_slice(raw, &mut offset, 4).context("failed to read GameObject component count")?;
+    let component_count = i32::from_le_bytes(
+        count_bytes
+            .try_into()
+            .map_err(|_| anyhow!("invalid component count slice length"))?,
+    );
+    if component_count < 0 {
+        return Err(anyhow!(
+            "negative GameObject component count: {component_count}"
+        ));
+    }
+
+    let component_bytes = (component_count as usize)
+        .checked_mul(12)
+        .ok_or_else(|| anyhow!("GameObject component byte size overflow"))?;
+    let _components = read_slice(raw, &mut offset, component_bytes)
+        .context("failed to read GameObject component PPtr array")?;
+
+    let layer_bytes = read_slice(raw, &mut offset, 4).context("failed to read GameObject layer")?;
+    let _layer = u32::from_le_bytes(
+        layer_bytes
+            .try_into()
+            .map_err(|_| anyhow!("invalid layer slice length"))?,
+    );
+
+    let obj_name =
+        read_aligned_string(raw, &mut offset).context("failed to read GameObject name")?;
+    Ok((obj_name, offset))
+}
+
+/// Serialized GameObject.m_IsActive, before runtime scripts and scene changes.
+pub fn active_self(raw: &[u8]) -> Result<bool> {
+    let (_, offset) = game_object_name(raw)?;
+    match &raw[offset..] {
+        [_, _, 0] => Ok(false),
+        [_, _, 1] => Ok(true),
+        _ => Err(anyhow!("invalid GameObject tag or activity flag")),
     }
 }
 
@@ -116,6 +130,18 @@ mod tests {
         buf.extend_from_slice(&layer.to_le_bytes());
         push_aligned_string(&mut buf, obj_name);
         buf
+    }
+
+    #[test]
+    fn activity_comes_after_tag_and_aligned_name() {
+        let mut bytes = build_game_object(1, 0, "node");
+        assert!(active_self(&bytes).is_err());
+        bytes.extend([0, 1, 0]);
+        assert!(!active_self(&bytes).unwrap());
+        *bytes.last_mut().unwrap() = 1;
+        assert!(active_self(&bytes).unwrap());
+        bytes.push(1);
+        assert!(active_self(&bytes).is_err());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod backend;
 mod scan;
 use anyhow::{bail, ensure, Context, Result};
 use gda_catalog::Catalog;
@@ -15,6 +16,10 @@ fn read_json(p: &str) -> Result<Value> {
 fn run() -> Result<()> {
     let a: Vec<String> = env::args().skip(1).collect();
     match a.first().map(String::as_str) {
+        Some("backend") if (2..=3).contains(&a.len()) => {
+            let port = a.get(2).map(|s| s.parse()).transpose()?.unwrap_or(0);
+            backend::serve(Path::new(&a[1]), port)?;
+        }
         Some("capture") if a.len() >= 7 && a[5] == "--" => {
             use gda_runtime::capture::{capture, CaptureSpec};
             let spec = CaptureSpec {
@@ -94,7 +99,7 @@ fn run() -> Result<()> {
             let c=Catalog::open(Path::new(&a[1]))?;
             println!("{}",json!({"unique_asset_keys":c.count()?,"types":c.summary()?}));
         }
-        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  capture GAME BUILD ROOT SECONDS -- PROGRAM [ARGS...]\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  extract-native SOURCE_ROOT BASELINE OUTPUT\n  verify-wav MANIFEST ROOT\n  convert-preview RAW_ROOT OUTPUT\n  decode-audio RAW_ROOT OUTPUT DECODER DECODER_SHA256\n  package-textures RAW_ROOT CONVERTED OUTPUT\n  build-graph RAW_ROOT OUTPUT\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
+        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  backend SOURCE_ROOT [PORT]\n  capture GAME BUILD ROOT SECONDS -- PROGRAM [ARGS...]\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  extract-native SOURCE_ROOT BASELINE OUTPUT\n  verify-wav MANIFEST ROOT\n  convert-preview RAW_ROOT OUTPUT\n  decode-audio RAW_ROOT OUTPUT DECODER DECODER_SHA256\n  package-textures RAW_ROOT CONVERTED OUTPUT\n  build-graph RAW_ROOT OUTPUT\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
         _=>bail!("invalid command; use --help"),
     }
     Ok(())

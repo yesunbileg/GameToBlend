@@ -70,6 +70,10 @@ impl Session {
             !self.finished && self.sequence < MAX_EVENTS && e.at_us >= self.last,
             "invalid event order"
         );
+        ensure!(
+            self.sequence + 1 < MAX_EVENTS || matches!(e.event, Finish),
+            "finish the session before the event limit"
+        );
         let mut r = Receipt {
             sequence: self.sequence + 1,
             at_us: e.at_us,
@@ -151,9 +155,18 @@ impl Session {
                     r.unresolved("inactive action");
                 } else if let Some(Some(b)) = self.handles.get(handle) {
                     let compatible = match &e.event {
-                        Instantiate { .. } => b.category == "prefab",
+                        Instantiate { .. } => matches!(b.category, "prefab" | "instance" | "model"),
                         Render { .. } => {
-                            matches!(b.category, "prefab" | "mesh" | "material" | "texture")
+                            matches!(
+                                b.category,
+                                "prefab"
+                                    | "instance"
+                                    | "model"
+                                    | "mesh"
+                                    | "builtin_mesh"
+                                    | "material"
+                                    | "texture"
+                            )
                         }
                         Animate { .. } => matches!(b.category, "action" | "controller" | "rig"),
                         Play { .. } => b.category == "audio",
