@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/gda-core", "crates/gda-catalog", "crates/gda-cli"]
+members = ["crates/gda-core", "crates/gda-catalog", "crates/gda-cli", "crates/gda-unity", "crates/gda-runtime", "crates/gda-graph", "crates/gda-cdn", "crates/gda-audio"]
 resolver = "2"
 
 [workspace.package]
@@ -12,3 +12,4 @@ serde_json = "=1.0.150"
 sha2 = "=0.10.9"
 rusqlite = "=0.32.1"
 anyhow = "=1.0.103"
+url = "=2.5.8"

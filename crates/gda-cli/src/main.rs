@@ -1,3 +1,4 @@
+mod scan;
 use anyhow::{bail, ensure, Context, Result};
 use gda_catalog::Catalog;
 use gda_core::{inspect_bank, sha256_file};
@@ -14,6 +15,23 @@ fn read_json(p: &str) -> Result<Value> {
 fn run() -> Result<()> {
     let a: Vec<String> = env::args().skip(1).collect();
     match a.first().map(String::as_str) {
+        Some("unity-scan") if a.len()==3=>{
+            let report=scan::scan(Path::new(&a[1]),&read_json(&a[2])?)?;
+            println!("{}",serde_json::to_string_pretty(&report)?);
+            ensure!(report["errors"].as_array().context("errors")?.is_empty(),"source scan incomplete");
+        }
+        Some("trace") if a.len()==2=>{
+            let events=gda_runtime::trace::parse(&fs::read_to_string(&a[1])?);
+            println!("{}",serde_json::to_string_pretty(&events.iter().map(|e|json!({"path":e.path,"opened":e.opened,"raw":e.raw})).collect::<Vec<_>>())?);
+        }
+        Some("wav") if a.len()==2=>{
+            let r=gda_audio::wav::inspect(&fs::read(&a[1])?)?;
+            println!("{}",json!({"channels":r.channels,"rate":r.rate,"bits":r.bits,"frames":r.frames}));
+        }
+        Some("validate-url") if a.len()>=3=>{
+            let url=gda_cdn::policy::validate(&a[1],&a[2..])?;
+            println!("{}",json!({"host":url.host_str(),"policy":"syntax only; no DNS or network request"}));
+        }
         Some("bank") if a.len()==2=>{
             let r=inspect_bank(&fs::read(&a[1])?)?;
             println!("{}",serde_json::to_string_pretty(&r)?);
@@ -47,7 +65,7 @@ fn run() -> Result<()> {
             let c=Catalog::open(Path::new(&a[1]))?;
             println!("{}",json!({"unique_asset_keys":c.count()?,"types":c.summary()?}));
         }
-        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
+        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
         _=>bail!("invalid command; use --help"),
     }
     Ok(())

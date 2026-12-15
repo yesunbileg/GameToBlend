@@ -1,0 +1,5 @@
+[package]
+name = "gda-graph"
+version.workspace = true
+edition.workspace = true
+[dependencies]

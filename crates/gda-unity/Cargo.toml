@@ -1,0 +1,7 @@
+[package]
+name = "gda-unity"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+anyhow.workspace = true
+lzma-rs = "=0.3.0"

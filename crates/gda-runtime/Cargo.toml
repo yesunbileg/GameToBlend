@@ -1,0 +1,5 @@
+[package]
+name = "gda-runtime"
+version.workspace = true
+edition.workspace = true
+[dependencies]

@@ -10,3 +10,7 @@ gda-core = { path = "../gda-core" }
 gda-catalog = { path = "../gda-catalog" }
 serde_json.workspace = true
 anyhow.workspace = true
+gda-unity = { path = "../gda-unity" }
+gda-runtime = { path = "../gda-runtime" }
+gda-audio = { path = "../gda-audio" }
+gda-cdn = { path = "../gda-cdn" }
