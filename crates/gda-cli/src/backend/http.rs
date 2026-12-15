@@ -4,18 +4,30 @@ use gda_runtime::{
     correlate::Session,
     events::{identifier, Event, Evidence},
 };
-use std::{collections::BTreeSet, io::Cursor};
-use tiny_http::{Header, Method, Request, Response, Server};
+use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    io::{self, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
-type Reply = Response<Cursor<Vec<u8>>>;
-
-fn response(code: u16, value: Value) -> Reply {
-    Response::from_data(value.to_string().into_bytes())
-        .with_status_code(code)
-        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+pub(super) struct Reply<'a> {
+    pub(super) code: u16,
+    bytes: Cow<'a, [u8]>,
+    digest: Option<String>,
 }
 
-fn error(code: u16, msg: &str) -> Reply {
+fn response(code: u16, value: Value) -> Reply<'static> {
+    Reply {
+        code,
+        bytes: Cow::Owned(value.to_string().into_bytes()),
+        digest: None,
+    }
+}
+
+fn error(code: u16, msg: &str) -> Reply<'static> {
     response(code, json!({"error":msg}))
 }
 
@@ -152,7 +164,7 @@ impl Feed {
                 }
             }
         }
-        if matches!(event.event, Event::Finish) {
+        if matches!(event.event, Event::Finish {}) {
             self.current = None;
             out["incomplete_actions"] = json!(self.actions.len());
             self.actions.clear();
@@ -161,7 +173,7 @@ impl Feed {
     }
 }
 
-pub(super) fn binary(bytes: &[u8], expected: Option<&str>) -> Reply {
+pub(super) fn binary<'a>(bytes: &'a [u8], expected: Option<&str>) -> Reply<'a> {
     if bytes.is_empty() {
         return error(422, "empty source payload");
     }
@@ -169,33 +181,66 @@ pub(super) fn binary(bytes: &[u8], expected: Option<&str>) -> Reply {
     if expected.is_some_and(|s| s != sha) {
         return error(409, "content mismatch");
     }
-    Response::from_data(bytes.to_vec())
-        .with_header(Header::from_bytes("Content-Type", "application/octet-stream").unwrap())
-        .with_header(Header::from_bytes("X-Content-SHA256", sha).unwrap())
+    Reply {
+        code: 200,
+        bytes: Cow::Borrowed(bytes),
+        digest: Some(sha),
+    }
 }
 
-fn handle(req: &mut Request, host: &str, lib: &Library, feed: &mut Feed) -> Reply {
-    let hosts = req
-        .headers()
-        .iter()
-        .filter(|h| h.field.equiv("Host"))
-        .map(|h| h.value.as_str());
-    let origin = req
-        .headers()
-        .iter()
-        .any(|h| h.field.equiv("Origin") || h.field.equiv("Sec-Fetch-Site"));
-    if !local_request(host, hosts, origin) {
+// One fixed-length request per loopback connection. The limits also apply
+// when the client disconnects early or omits the end of the headers.
+fn dispatch<'a>(
+    reader: &mut impl Read,
+    host: &str,
+    lib: &'a Library,
+    feed: &Mutex<Feed>,
+) -> Reply<'a> {
+    let mut buf = [0; 16384];
+    let mut len = 0;
+    loop {
+        let Ok(n @ 1..) = reader.read(&mut buf[len..]) else {
+            return error(400, "incomplete request");
+        };
+        let start = len.saturating_sub(3);
+        len += n;
+        if buf[start..len].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if len == buf.len() {
+            return error(400, "invalid request headers");
+        }
+    }
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    let Ok(httparse::Status::Complete(offset)) = req.parse(&buf[..len]) else {
+        return error(400, "invalid request headers");
+    };
+    let values = |field: &'static str| {
+        req.headers
+            .iter()
+            .filter(move |h| h.name.eq_ignore_ascii_case(field))
+            .map(|h| std::str::from_utf8(h.value).unwrap_or(""))
+    };
+    if !local_request(
+        host,
+        values("Host"),
+        values("Origin").next().is_some() || values("Sec-Fetch-Site").next().is_some(),
+    ) {
         return error(403, "local clients only");
     }
-    if req.url().len() > 2048 {
+    if values("Transfer-Encoding").next().is_some() || values("Content-Length").count() > 1 {
+        return error(400, "expected a fixed length");
+    }
+    let url = req.path.unwrap_or_default();
+    if url.len() > 2048 {
         return error(414, "URL too long");
     }
-    let url = req.url().to_owned();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    if req.method() == &Method::Get {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    if req.method == Some("GET") {
         if path == "/v1/status" {
             let mut status = lib.status();
-            status["provider_active"] = json!(feed.current.is_some());
+            status["provider_active"] = json!(feed.lock().is_ok_and(|f| f.current.is_some()));
             return response(200, status);
         }
         if path == "/v1/scenes" {
@@ -246,34 +291,39 @@ fn handle(req: &mut Request, host: &str, lib: &Library, feed: &mut Feed) -> Repl
                 _ => {}
             }
         }
-    } else if req.method() == &Method::Delete {
-        if let Some(session) = path.strip_prefix("/v1/events/") {
-            return if feed.abort(session) {
+    } else if let Some(session) = path.strip_prefix("/v1/events/") {
+        if req.method == Some("DELETE") {
+            return if feed.lock().is_ok_and(|mut f| f.abort(session)) {
                 response(200, json!({"status":"ABORTED"}))
             } else {
                 error(404, "unknown session")
             };
         }
-    } else if req.method() == &Method::Post {
-        if let Some(session) = path.strip_prefix("/v1/events/") {
-            if !req
-                .headers()
-                .iter()
-                .any(|h| h.field.equiv("Content-Type") && h.value.as_str() == "application/json")
-            {
+        if req.method == Some("POST") {
+            if !values("Content-Type").eq(["application/json"]) {
                 return error(415, "expected application/json");
             }
-            let Some(n @ 1..=8192) = req.body_length() else {
+            let Some(n @ 1..=8192) = values("Content-Length")
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
                 return error(413, "expected 1 to 8192 bytes");
             };
-            let mut buf = vec![0; n];
-            if req.as_reader().read_exact(&mut buf).is_err() {
+            let mut body = vec![0; n];
+            let have = (len - offset).min(n);
+            body[..have].copy_from_slice(&buf[offset..offset + have]);
+            if reader.read_exact(&mut body[have..]).is_err() {
                 return error(400, "incomplete event");
             }
-            let Ok(e) = serde_json::from_slice::<Evidence>(&buf) else {
+            let Ok(event) = serde_json::from_slice::<Evidence>(&body) else {
                 return error(400, "invalid event");
             };
-            return match feed.push(lib, session, &e) {
+            let Ok(mut state) = feed.lock() else {
+                return error(500, "provider unavailable");
+            };
+            let result = state.push(lib, session, &event);
+            drop(state);
+            return match result {
                 Ok(data) => response(200, data),
                 Err(_) => error(409, "invalid event, build, session or order"),
             };
@@ -282,32 +332,106 @@ fn handle(req: &mut Request, host: &str, lib: &Library, feed: &mut Feed) -> Repl
     error(404, "unknown route")
 }
 
+struct TimedRead<'a> {
+    socket: &'a TcpStream,
+    deadline: Instant,
+}
+impl Read for TimedRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        self.socket.set_read_timeout(Some(remaining))?;
+        self.socket.read(buf)
+    }
+}
+
+fn exchange(
+    mut stream: TcpStream,
+    host: &str,
+    lib: &Library,
+    feed: &Mutex<Feed>,
+) -> io::Result<()> {
+    let mut reader = TimedRead {
+        socket: &stream,
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    let reply = dispatch(&mut reader, host, lib, feed);
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let label = match reply.code {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        _ => "Server Error",
+    };
+    let headers = match reply.digest {
+        Some(hash) => format!("Content-Type: application/octet-stream\r\nX-Content-SHA256: {hash}"),
+        None => "Content-Type: application/json".to_owned(),
+    };
+    write!(stream,"HTTP/1.1 {} {label}\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",reply.code,reply.bytes.len())?;
+    stream.write_all(&reply.bytes)
+}
+
 pub(super) fn serve(lib: Library, port: u16) -> Result<()> {
-    let server = Server::http(("127.0.0.1", port)).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let host = server
-        .server_addr()
-        .to_ip()
-        .context("local address")?
-        .to_string();
-    let mut feed = Feed::default();
+    let server = TcpListener::bind(("127.0.0.1", port))?;
+    let host = server.local_addr()?.to_string();
+    let feed = Mutex::new(Feed::default());
     println!(
         "{}",
         json!({"url":format!("http://{host}/v1"),"status":lib.status()})
     );
-    for mut req in server.incoming_requests() {
-        let mut reply = handle(&mut req, &host, &lib, &mut feed);
-        reply.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
-        reply.add_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap());
-        if req.respond(reply).is_err() {
-            eprintln!("client disconnected");
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for request in server.incoming() {
+                    let Ok(stream) = request else { break };
+                    let _ = exchange(stream, &host, &lib, &feed);
+                }
+            });
         }
-    }
+    });
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_http_request_and_event_response() {
+        let lib = Library {
+            build: "v1".into(),
+            ..Default::default()
+        };
+        let feed = std::sync::Mutex::new(Feed::default());
+        let send =
+            |request: &str| dispatch(&mut request.as_bytes(), "127.0.0.1:8080", &lib, &feed).code;
+        let base="POST /v1/events/test HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\n";
+        let start = r#"{"event":"start","game":"wz2","build":"v1","at_us":1,"session":"test"}"#;
+        assert_eq!(send(&format!("{base}Content-Length: 8193\r\n\r\n")), 413);
+        assert_eq!(send(&format!("{base}Content-Length: 30\r\n\r\n{{}}")), 400);
+        assert_eq!(
+            send(&format!(
+                "{base}Content-Length: {}\r\n\r\n{start}",
+                start.len()
+            )),
+            200
+        );
+        assert_eq!(
+            send("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"),
+            200
+        );
+        assert_eq!(
+            send("DELETE /v1/events/test HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"),
+            200
+        );
+    }
     #[test]
     fn action_summary_deduplicates_and_promotes_explicit_use() {
         let mut action = Action::default();

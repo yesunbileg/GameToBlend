@@ -136,7 +136,7 @@ fn opaque_audio_id_and_session_boundaries() {
         .push(
             &Evidence {
                 at_us: 0,
-                event: Event::Finish
+                event: Event::Finish {}
             },
             lookup
         )
@@ -146,7 +146,7 @@ fn opaque_audio_id_and_session_boundaries() {
         .push(
             &Evidence {
                 at_us: 3,
-                event: Event::Finish
+                event: Event::Finish {}
             },
             lookup
         )
@@ -185,7 +185,7 @@ fn session_can_always_finish_at_limit() {
     s.push(
         &Evidence {
             at_us: 3,
-            event: Event::Finish,
+            event: Event::Finish {},
         },
         lookup,
     )

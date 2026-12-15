@@ -60,7 +60,7 @@ pub enum Event {
         action: String,
         handle: String,
     },
-    Finish,
+    Finish {},
 }
 
 pub fn identifier(s: &str) -> bool {
@@ -109,7 +109,7 @@ impl Event {
             | Event::Instantiate { action, handle }
             | Event::Animate { action, handle }
             | Event::Play { action, handle } => vec![action, handle],
-            Event::Finish => vec![],
+            Event::Finish {} => vec![],
         };
         ensure!(ids.into_iter().all(identifier), "invalid event identifier");
         Ok(())
@@ -140,7 +140,7 @@ pub fn parse_events(input: &str, session: &str, game: &str, build: &str) -> Resu
                 "engine session mismatch"
             ),
             _ if i == 0 => anyhow::bail!("missing engine start"),
-            Event::Finish => finished = true,
+            Event::Finish {} => finished = true,
             _ => {}
         }
         events.push(e);

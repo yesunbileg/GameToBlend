@@ -322,6 +322,10 @@ impl Library {
                 }
             } else if o.class_id == 1 && is(".fbx") {
                 "model"
+            } else if o.class_id == 48 {
+                "shader"
+            } else if o.class_id == 89 {
+                "cubemap"
             } else if let Some(kind) = extract_native::category(o.class_id, is(".prefab")) {
                 kind
             } else {
@@ -329,8 +333,11 @@ impl Library {
             };
             let obj = raw::slice(&file.data, o.offset, o.size)?;
             let key = AssetKey::new(GAME, &self.build, sha, name, o.path_id)?;
-            let label = if builtin {
-                format!("{name}#{}", o.path_id)
+            let label = if builtin || matches!(o.class_id, 48 | 89) {
+                authored
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| format!("{name}#{}", o.path_id))
             } else {
                 names::name(o.class_id, obj)?.unwrap_or_default().to_owned()
             };

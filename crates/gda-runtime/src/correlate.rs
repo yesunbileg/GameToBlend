@@ -71,7 +71,7 @@ impl Session {
             "invalid event order"
         );
         ensure!(
-            self.sequence + 1 < MAX_EVENTS || matches!(e.event, Finish),
+            self.sequence + 1 < MAX_EVENTS || matches!(e.event, Finish {}),
             "finish the session before the event limit"
         );
         let mut r = Receipt {
@@ -165,6 +165,9 @@ impl Session {
                                     | "mesh"
                                     | "builtin_mesh"
                                     | "material"
+                                    | "shader"
+                                    | "builtin_shader"
+                                    | "cubemap"
                                     | "texture"
                             )
                         }
@@ -182,7 +185,7 @@ impl Session {
                     r.unresolved("unknown, ambiguous or released handle");
                 }
             }
-            Finish => {
+            Finish {} => {
                 self.finished = true;
                 self.handles.clear();
                 self.active.clear();

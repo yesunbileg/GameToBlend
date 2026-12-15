@@ -72,14 +72,31 @@ pub fn capture(spec: &CaptureSpec<'_>) -> Result<ObservationReport> {
     use std::{
         fs::{self, File},
         io::Read,
-        os::unix::process::CommandExt,
+        os::unix::{
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+            process::CommandExt,
+        },
         process::{Command, Stdio},
         time::Instant,
     };
     const LIMIT: u64 = 16 * 1024 * 1024;
-    fn read(path: &Path) -> Result<String> {
+    fn create(path: &Path) -> Result<File> {
+        Ok(File::options()
+            .mode(0o600)
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(path)?)
+    }
+    fn read(path: &Path, file: File) -> Result<String> {
+        let original = file.metadata()?;
+        let current = fs::symlink_metadata(path)?;
+        ensure!(
+            current.is_file() && current.dev() == original.dev() && current.ino() == original.ino(),
+            "observation file replaced"
+        );
         let mut s = String::new();
-        File::open(path)?.take(LIMIT + 1).read_to_string(&mut s)?;
+        file.take(LIMIT + 1).read_to_string(&mut s)?;
         ensure!(s.len() as u64 <= LIMIT, "observation too large");
         Ok(s)
     }
@@ -97,6 +114,7 @@ pub fn capture(spec: &CaptureSpec<'_>) -> Result<ObservationReport> {
         "bad capture settings"
     );
     let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
         .prefix("gda-")
         .rand_bytes(24)
         .tempdir()?;
@@ -108,8 +126,8 @@ pub fn capture(spec: &CaptureSpec<'_>) -> Result<ObservationReport> {
         .into_owned();
     let events = dir.path().join("events");
     let trace = dir.path().join("opens");
-    File::create(&events)?;
-    File::create(&trace)?;
+    let event_file = create(&events)?;
+    let trace_file = create(&trace)?;
     let start = Instant::now();
     let mut child = Command::new("strace")
         .args([
@@ -163,8 +181,8 @@ pub fn capture(spec: &CaptureSpec<'_>) -> Result<ObservationReport> {
         let _ = child.wait();
     }
     ensure!(result?.success(), "trace or local command failed");
-    let trace = scoped_opens(&read(&trace)?, &root);
-    let stream = read(&events)?;
+    let trace = scoped_opens(&read(&trace, trace_file)?, &root);
+    let stream = read(&events, event_file)?;
     let events = if stream.is_empty() {
         vec![]
     } else {

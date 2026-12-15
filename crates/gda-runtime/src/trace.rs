@@ -172,6 +172,16 @@ fn is_asset_path(path: &str) -> bool {
         return true;
     }
     let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if matches!(
+        file_name,
+        "level0"
+            | "level1"
+            | "globalgamemanagers"
+            | "unity_builtin_extra"
+            | "unity default resources"
+    ) {
+        return true;
+    }
     let Some((_, ext)) = file_name.rsplit_once('.') else {
         return false;
     };

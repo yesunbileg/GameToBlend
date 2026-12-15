@@ -39,6 +39,8 @@ Store the opaque `id` from a root or linked asset for re-use across runs.
 It covers build, source digest, member, signed object ID and any Wwise media ID.
 The content hash for each download is in `X-Content-SHA256`. JSON path IDs
 in selections are decimal strings. The graph describes serialized references.
+Shader and cubemap references have raw bytes and retain their entry in
+`unexpanded_classes`. No shader or cubemap decoding is implied.
 An active object can still be culled, changed by scripts or outside the camera.
 
 ### Optional live input
@@ -66,8 +68,10 @@ keys, instantiation, animation and sound. One session can send up to 100,000
 events including finish, 8 KiB each. `DELETE /v1/events/{session}` discards an
 interrupted session. The stock player has no verified event adapter here.
 
-On Linux, `capture GAME BUILD ROOT SECONDS -- PROGRAM [ARGS...]` optionally
-uses strace on a trusted local command. It supplies `GDATB_SESSION`, `GDATB_GAME`,
+On Linux, the optional `capture` command and its integration tests require
+strace with `--kill-on-exit` and permission to trace a child process. Run
+`capture GAME BUILD ROOT SECONDS -- PROGRAM [ARGS...]` with a trusted local
+command. It supplies `GDATB_SESSION`, `GDATB_GAME`,
 `GDATB_BUILD`, `GDATB_ROOT` and an empty `GDATB_EVENTS` file for JSONL output.
 Without events it reports only scoped file-open evidence. This command is
 independent of the HTTP server.

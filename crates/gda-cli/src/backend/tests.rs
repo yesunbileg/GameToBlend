@@ -12,14 +12,9 @@ fn scene_members_are_not_shared_asset_libraries() {
 
 #[test]
 fn no_payload_is_not_a_successful_download() {
-    assert_eq!(http::binary(&[], None).status_code().0, 422);
-    assert_eq!(http::binary(b"x", Some("wrong")).status_code().0, 409);
-    assert_eq!(
-        http::binary(b"x", Some(&sha256_bytes(b"x")))
-            .status_code()
-            .0,
-        200
-    );
+    assert_eq!(http::binary(&[], None).code, 422);
+    assert_eq!(http::binary(b"x", Some("wrong")).code, 409);
+    assert_eq!(http::binary(b"x", Some(&sha256_bytes(b"x"))).code, 200);
 }
 
 #[test]
@@ -128,6 +123,31 @@ fn pinned_scene_selections() -> Result<()> {
     let mut truncated = 0;
     let mut placements = 0;
     let mut active = 0;
+    let mut linked_raw = std::collections::HashSet::new();
+    for material in lib.assets.values().filter(|a| a.category == "material") {
+        let selection = lib.selection(material)?;
+        for node in selection["objects"].as_array().unwrap() {
+            if !matches!(node["class_id"].as_i64(), Some(48 | 89)) {
+                continue;
+            }
+            let id = node["id"].as_str().unwrap();
+            let asset = lib
+                .asset(id)
+                .context("material dependency has no raw entry")?;
+            assert!(selection["linked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == id));
+            if linked_raw.insert(id.to_owned()) {
+                assert_eq!(sha256_bytes(lib.raw(asset)?), asset.sha256);
+            }
+        }
+    }
+    eprintln!(
+        "{} distinct material shader and cubemap byte ranges",
+        linked_raw.len()
+    );
     for asset in lib.instances.values() {
         let selection = lib.selection(asset)?;
         if selection["truncated"] == true {

@@ -13,6 +13,23 @@ open("/private/unrelated.png", O_RDONLY) = 5"#;
     assert!(!json.contains("unrelated") && !json.contains("prefetch") && !json.contains("raw"));
 }
 #[test]
+fn extensionless_player_data_is_file_only() {
+    for name in [
+        "level0",
+        "level1",
+        "globalgamemanagers",
+        "Resources/unity_builtin_extra",
+        "Resources/unity default resources",
+    ] {
+        let trace = format!("open(\"/game/mognol/{name}\", O_RDONLY) = 3");
+        assert_eq!(
+            scoped_opens(&trace, Path::new("/game")).opens.len(),
+            1,
+            "{name}"
+        );
+    }
+}
+#[test]
 fn failed_open_is_not_load() {
     let r = scoped_opens(
         "open(\"/game/fail.wav\", O_RDONLY) = -1 ENOENT",
@@ -42,11 +59,46 @@ fn cached_use_without_open() {
         EVENTS.replace("v1", "v2"),
         EVENTS.replace("at_us\":7", "at_us\":0"),
         EVENTS.replace("render", "guess"),
+        EVENTS.replace("\"finish\"", "\"finish\",\"unexpected\":1"),
         EVENTS.replace("\"cached\"", "\"cached\",\"token\":\"secret\""),
         EVENTS.lines().take(3).collect::<Vec<_>>().join("\n"),
     ] {
         assert!(parse_events(&bad, "test", "demo", "v1").is_err());
     }
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn capture_directory_is_private() {
+    let root = tempfile::tempdir().unwrap();
+    let spec = CaptureSpec {
+        root: root.path(),
+        game: "demo",
+        build: "v1",
+        timeout: Duration::from_secs(4),
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"test "$(stat -c %a "${GDATB_EVENTS%/*}")" = 700"#.into(),
+        ],
+    };
+    capture(&spec).unwrap();
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn provider_cannot_replace_capture_output() {
+    let root = tempfile::tempdir().unwrap();
+    let spec = CaptureSpec {
+        root: root.path(),
+        game: "demo",
+        build: "v1",
+        timeout: Duration::from_secs(4),
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"ln -sf /dev/null "$GDATB_EVENTS""#.into(),
+        ],
+    };
+    assert!(capture(&spec).is_err());
 }
 #[cfg(target_os = "linux")]
 #[test]

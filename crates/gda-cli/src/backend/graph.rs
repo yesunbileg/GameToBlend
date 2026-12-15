@@ -96,7 +96,7 @@ impl Library {
                 || !native_graph::supported(class)
                 || class == 114
             {
-                if !self.assets.contains_key(&id) || matches!(class, 91 | 114) {
+                if !self.assets.contains_key(&id) || matches!(class, 48 | 89 | 91 | 114) {
                     *unexpanded.entry(class).or_default() += 1;
                 }
                 objects.push(record);
