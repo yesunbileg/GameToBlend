@@ -107,6 +107,31 @@ fn browser_origin_or_nonlocal_host_rejected() {
 
 #[test]
 #[ignore = "requires the pinned local Source files in GDATB_TEST_SOURCE"]
+fn pinned_bc7_texels_match_independent_decoder() -> Result<()> {
+    let root = std::env::var_os("GDATB_TEST_SOURCE").context("set GDATB_TEST_SOURCE")?;
+    let lib = Library::open(Path::new(&root))?;
+    let mut pairs = Vec::new();
+    for asset in lib.assets.values().filter(|a| a.category == "texture") {
+        let t = gda_unity::texture::parse(lib.raw(asset)?)?;
+        if t.format == 25 {
+            let payload = lib.payload(asset)?;
+            let rgba = gda_unity::decode::texture_rgba(&t, payload)?;
+            pairs.push(sha256_bytes(payload) + &sha256_bytes(&rgba));
+        }
+    }
+    // Reference: Pillow BCN 7 on the top mip in stored row order. Bind each
+    // RGBA digest to its original full payload, including lower mip levels.
+    pairs.sort_unstable();
+    assert_eq!(pairs.len(), 48);
+    assert_eq!(
+        sha256_bytes(pairs.concat().as_bytes()),
+        "ea98e0804cf62e38d5010d89674bb79eb39d246b2519a3352abe788f063088ea"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned local Source files in GDATB_TEST_SOURCE"]
 fn pinned_scene_selections() -> Result<()> {
     let root = std::env::var_os("GDATB_TEST_SOURCE").context("set GDATB_TEST_SOURCE")?;
     let lib = Library::open(Path::new(&root))?;

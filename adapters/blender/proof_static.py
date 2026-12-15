@@ -240,7 +240,7 @@ def _packet(directory):
              and g["submeshes"] == 1 and g["uv0"] is True and g["normals"] is True, "geometry")
     _read(root, "mesh.obj", files["mesh.obj"])
     t = m["texture"]
-    _require(type(t["format"]) is int and t["format"] in (3, 4, 10, 12)
+    _require(type(t["format"]) is int and t["format"] in (3, 4, 10, 12, 25)
              and type(t["color_space"]) is int and t["color_space"] in (0, 1), "unsupported RGB texture")
     header = _read(root, "texture.png", files["texture.png"])[:24]
     _require(_integer(t["width"]) and _integer(t["height"])

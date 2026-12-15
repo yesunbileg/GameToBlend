@@ -96,6 +96,26 @@ dynamic runtime changes and missing evidence must be handled separately;
 never substitute another asset by name or fill a missing channel with white.
 A static result does not prove absence of script overrides in an ancestor.
 
+### BC7 texture verification
+
+The native static exporter and `convert-preview` both check the size of every
+declared mip level and the full Texture2D payload before decoding. Unity
+format 25 uses [bcdec_rs 0.2.1](https://crates.io/crates/bcdec_rs/0.2.1)
+for the eight BC7 block modes. A reserved mode anywhere in the chain stops
+the export. The PNG contains the top level with RGBA preserved and one
+vertical flip for Blender. The opaque surface uses RGB. `package-textures`
+also keeps the original compressed mip chain in DDS, bound to the PNG
+record by the source payload hash.
+
+On the pinned build, 48 BC7 textures cover 74,109,184 top-level texels.
+The reference digest uses Pillow's independent BCN 7 decoder in stored row
+order. To repeat this check without Blender or a Python dependency, run
+
+```sh
+GDATB_TEST_SOURCE="$SOURCE_ROOT" cargo test --release --locked -p gda-cli \
+  pinned_bc7_texels_match_independent_decoder -- --ignored
+```
+
 ## Optional evidence tools: not required for a static export
 
 ### Jump across time in a declared plan

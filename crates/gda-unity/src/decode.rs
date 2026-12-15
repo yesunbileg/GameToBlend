@@ -1,7 +1,42 @@
-use anyhow::{bail, Context, Result};
+use crate::texture::Texture;
+use anyhow::{bail, ensure, Context, Result};
 
 const MAX_DIMENSION: u32 = 16384;
 const MAX_RGBA_BYTES: usize = 256 * 1024 * 1024;
+
+/// Validate the entire serialized texture before decoding the top level.
+/// The smaller mips are never a substitute for a missing or damaged base.
+pub fn texture_rgba(t: &Texture<'_>, data: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        t.image_count == 1 && t.dimension == 2,
+        "expected a single Texture2D"
+    );
+    ensure!(t.width > 0 && t.height > 0, "empty texture");
+    ensure!(
+        t.complete_image_size as usize == data.len(),
+        "completeImageSize mismatch"
+    );
+    let levels = u32::try_from(t.mips).context("negative mip count")?;
+    ensure!(
+        (1..=t.width.max(t.height).ilog2() + 1).contains(&levels),
+        "invalid mip count"
+    );
+    let mut expected = 0usize;
+    for level in 0..levels {
+        let w = (t.width >> level).max(1) as usize;
+        let h = (t.height >> level).max(1) as usize;
+        let len = base_mip_byte_len(w, h, t.format)?;
+        expected = expected
+            .checked_add(len)
+            .context("mip chain size overflow")?;
+    }
+    ensure!(expected == data.len(), "mip chain size mismatch");
+    if t.format == 25 && levels > 1 {
+        let base = base_mip_byte_len(t.width as usize, t.height as usize, t.format)?;
+        validate_bc7_modes(&data[base..])?;
+    }
+    rgba(t.width, t.height, t.format, data)
+}
 
 /// Decodes Unity texture base-mip bytes into tightly packed RGBA8 bytes.
 ///
@@ -13,6 +48,7 @@ const MAX_RGBA_BYTES: usize = 256 * 1024 * 1024;
 ///   3-color + transparent (`c0 <= c1`, index `3` -> `(0, 0, 0, 0)`) modes.
 /// - `12` (`DXT5` / `BC3`): 16 bytes per 4x4 block; 8-byte interpolated alpha block
 ///   plus 8-byte forced four-color BC1 RGB block.
+/// - `25` (`BC7`): 16 bytes per 4x4 RGBA block, all eight modes.
 /// - `26` (`BC4`): 8 bytes per 4x4 single-channel block; output uses explicit red
 ///   channel semantics (`R = value, G = 0, B = 0, A = 255`).
 /// - `27` (`BC5`): 16 bytes per 4x4 two-channel block; output uses explicit RG
@@ -54,6 +90,7 @@ pub fn rgba(width: u32, height: u32, format: i32, data: &[u8]) -> Result<Vec<u8>
         4 => decode_rgba32(base, &mut out),
         10 => decode_bc1(base, w, h, &mut out)?,
         12 => decode_bc3(base, w, h, &mut out)?,
+        25 => decode_bc7(base, w, h, &mut out)?,
         26 => decode_bc4(base, w, h, &mut out)?,
         27 => decode_bc5(base, w, h, &mut out)?,
         _ => bail!("unsupported Unity texture format: {format}"),
@@ -75,7 +112,7 @@ fn base_mip_byte_len(width: usize, height: usize, format: i32) -> Result<usize> 
                 .checked_mul(8)
                 .context("8-byte block buffer overflow")
         }
-        12 | 27 => {
+        12 | 25 | 27 => {
             let (bx, by) = block_dims(width, height);
             let blocks = bx.checked_mul(by).context("block count overflow")?;
             blocks
@@ -260,6 +297,28 @@ fn decode_bc3(src: &[u8], width: usize, height: usize, out: &mut [u8]) -> Result
     Ok(())
 }
 
+// All callers have checked the exact block count. A BC7 mode starts with
+// 0..7 zero bits followed by a one. Some decoders silently return transparent
+// black for the reserved prefix, which would look like valid texture data.
+pub(crate) fn validate_bc7_modes(src: &[u8]) -> Result<()> {
+    ensure!(
+        src.chunks_exact(16).all(|block| block[0] != 0),
+        "reserved BC7 mode"
+    );
+    Ok(())
+}
+
+fn decode_bc7(src: &[u8], width: usize, height: usize, out: &mut [u8]) -> Result<()> {
+    validate_bc7_modes(src)?;
+    let (columns, _) = block_dims(width, height);
+    for (i, block) in src.chunks_exact(16).enumerate() {
+        let mut pixels = [[0u8; 4]; 16];
+        bcdec_rs::bc7(block, pixels.as_flattened_mut(), 16);
+        write_block_to_rgba(pixels, i % columns, i / columns, width, height, out);
+    }
+    Ok(())
+}
+
 fn decode_bc4(src: &[u8], width: usize, height: usize, out: &mut [u8]) -> Result<()> {
     let (bx_count, by_count) = block_dims(width, height);
     for by in 0..by_count {
@@ -332,6 +391,44 @@ fn write_block_to_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bc7_block(mode: u8) -> [u8; 16] {
+        let mut bytes = std::array::from_fn(|i| i as u8);
+        bytes[0] = 1 << mode;
+        bytes
+    }
+
+    #[test]
+    fn bc7_all_modes_keep_rgba_and_row_order() {
+        // First texel of each synthetic block, checked with Pillow's BCN decoder.
+        let expected = [
+            [113, 5, 120, 255],
+            [12, 34, 56, 255],
+            [22, 55, 50, 255],
+            [1, 58, 91, 255],
+            [49, 16, 5, 88],
+            [2, 24, 161, 193],
+            [7, 69, 48, 8],
+            [44, 32, 153, 64],
+        ];
+        for (mode, first) in expected.iter().enumerate() {
+            let pixels = rgba(4, 4, 25, &bc7_block(mode as u8)).unwrap();
+            assert_eq!(&pixels[..4], first);
+        }
+        let data = [bc7_block(0), bc7_block(2), bc7_block(4), bc7_block(6)].concat();
+        let pixels = rgba(5, 5, 25, &data).unwrap();
+        assert_eq!(pixels.len(), 100);
+        for (i, mode) in [(0, 0), (4, 2), (20, 4), (24, 6)] {
+            assert_eq!(&pixels[i * 4..i * 4 + 4], &expected[mode]);
+        }
+        assert_eq!(&pixels[72..76], &[140, 8, 140, 255]);
+    }
+
+    #[test]
+    fn bc7_rejects_reserved_mode_and_short_blocks() {
+        assert!(rgba(4, 4, 25, &[0; 16]).is_err());
+        assert!(rgba(5, 4, 25, &[1; 31]).is_err());
+    }
 
     fn pack_rgb565(r: u8, g: u8, b: u8) -> u16 {
         let r5 = ((r >> 3) & 0x1F) as u16;

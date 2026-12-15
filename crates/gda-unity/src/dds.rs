@@ -43,6 +43,9 @@ pub fn package(w: u32, h: u32, mips: i32, format: i32, payload: &[u8]) -> Result
         "DDS mip byte length mismatch expected {total}, got {}",
         payload.len()
     );
+    if format == 25 {
+        crate::decode::validate_bc7_modes(payload)?;
+    }
     let mut d = Vec::with_capacity(148 + total);
     d.extend(b"DDS ");
     let flags =
@@ -83,6 +86,9 @@ mod tests {
         assert_eq!(d.mip_sizes, vec![16, 16]);
         assert_eq!(&d.bytes[148..], &b);
         assert!(package(4, 4, 2, 25, &b[..16]).is_err());
+        let mut bad_tail = b;
+        bad_tail[16] = 0;
+        assert!(package(4, 4, 2, 25, &bad_tail).is_err());
     }
     #[test]
     fn half_float_payload() {

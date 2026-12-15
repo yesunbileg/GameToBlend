@@ -98,6 +98,8 @@ if __name__ == "__main__":
         obj.data.attributes["unity_submesh"].data[0].value = 0
         m["texture"]["format"] = 1
         must_fail("Alpha8 is not an RGB texture")
+        m["texture"]["format"] = 25
+        assert result == verify(obj, m, root)
         m["texture"]["format"] = 4
         assert result == verify(obj, m, root)
         mat.node_tree.links.remove(tex.outputs["Color"].links[0])

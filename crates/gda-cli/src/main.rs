@@ -93,7 +93,7 @@ fn run() -> Result<()> {
         Some("decode-audio") if a.len()==5=>{
             println!("{}",serde_json::to_string_pretty(&decode_audio::decode(Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]),&a[4])?)?);
         }
-        Some("package-textures") if a.len()==4=>{println!("{}",serde_json::to_string_pretty(&convert_preview::package_held_textures(Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]))?)?);}
+        Some("package-textures") if a.len()==4=>{println!("{}",serde_json::to_string_pretty(&convert_preview::package_textures(Path::new(&a[1]),Path::new(&a[2]),Path::new(&a[3]))?)?);}
         Some("build-graph") if a.len()==3=>{
             println!("{}",serde_json::to_string_pretty(&native_graph::build(Path::new(&a[1]),Path::new(&a[2]))?)?);
         }

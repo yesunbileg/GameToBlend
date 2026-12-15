@@ -46,7 +46,7 @@ def _binding(m, root):
             "missing or unsupported _StandaloneColor")
     tint = tints[0][:3] + [1.0]
     tex = m["texture"]
-    require(type(tex["format"]) is int and tex["format"] in (3, 4, 10, 12), "unsupported RGB format")
+    require(type(tex["format"]) is int and tex["format"] in (3, 4, 10, 12, 25), "unsupported RGB format")
     # UnityCsReference GraphicsEnums.cs: TextureColorSpace.Linear=0, sRGB=1.
     require(type(tex["color_space"]) is int and tex["color_space"] in (0, 1), "unknown texture color space")
     tags = {"gdatb_material_id": slot["material_id"], "gdatb_shader_id": slot["shader_id"],

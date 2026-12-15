@@ -203,7 +203,7 @@ fn row_convert(row: &Value, root: &Path, out: &Path, resources: &mut Resources) 
             } else {
                 payload = t.inline.to_vec();
             }
-            let pixels = decode::rgba(t.width, t.height, t.format, &payload)?;
+            let pixels = decode::texture_rgba(&t, &payload)?;
             let bytes = png_bytes(t.width, t.height, pixels)?;
             let rel = format!("Textures/{id}.png");
             gda_unity::raw::write_new(&out.join(&rel), &bytes)?;
@@ -313,7 +313,7 @@ pub fn convert(root: &Path, out: &Path) -> Result<Value> {
     Ok(summary)
 }
 
-pub fn package_held_textures(root: &Path, converted: &Path, out: &Path) -> Result<Value> {
+pub fn package_textures(root: &Path, converted: &Path, out: &Path) -> Result<Value> {
     let root = root.canonicalize()?;
     let converted = converted.canonicalize()?;
     let parent = out.parent().context("output parent")?.canonicalize()?;
@@ -332,7 +332,11 @@ pub fn package_held_textures(root: &Path, converted: &Path, out: &Path) -> Resul
     let mut report = Vec::new();
     for l in BufReader::new(File::open(converted.join("manifest.jsonl"))?).lines() {
         let r: Value = serde_json::from_str(&l?)?;
-        if r["category"] != "texture" || r["result"]["status"] != "HOLD" {
+        // A BC7 PNG contains only the top level. Keep the original compressed
+        // mip chain available through the same DDS export as before.
+        let preview = &r["result"];
+        let bc7_png = preview["status"] == "BASE_MIP_PNG" && preview["format"] == 25;
+        if r["category"] != "texture" || !(preview["status"] == "HOLD" || bc7_png) {
             continue;
         }
         let result = (|| -> Result<Value> {
@@ -363,6 +367,17 @@ pub fn package_held_textures(root: &Path, converted: &Path, out: &Path) -> Resul
             } else {
                 t.inline.to_vec()
             };
+            ensure!(
+                t.complete_image_size as usize == payload.len(),
+                "completeImageSize mismatch"
+            );
+            let digest = gda_core::sha256_bytes(&payload);
+            if bc7_png {
+                ensure!(
+                    t.format == 25 && field(preview, "source_payload_sha256")? == digest,
+                    "BC7 source does not match preview"
+                );
+            }
             let d = gda_unity::dds::package(t.width, t.height, t.mips, t.format, &payload)?;
             let id = gda_core::sha256_bytes(&serde_json::to_vec(&json!([
                 r["source_sha256"],
@@ -376,7 +391,7 @@ pub fn package_held_textures(root: &Path, converted: &Path, out: &Path) -> Resul
                 "DDS payload differs"
             );
             Ok(
-                json!({"file":file,"sha256":gda_core::sha256_bytes(&d.bytes),"payload_sha256":gda_core::sha256_bytes(&payload),"width":t.width,"height":t.height,"mips":t.mips,"dxgi":d.dxgi,"source_format":t.format,"source_color_space":t.color_space,"mip_sizes":d.mip_sizes,"status":"DDS_SOURCE_PAYLOAD","orientation":"Unity stored rows; not transformed; color space metadata preserved separately"}),
+                json!({"file":file,"sha256":gda_core::sha256_bytes(&d.bytes),"payload_sha256":digest,"width":t.width,"height":t.height,"mips":t.mips,"dxgi":d.dxgi,"source_format":t.format,"source_color_space":t.color_space,"mip_sizes":d.mip_sizes,"status":"DDS_SOURCE_PAYLOAD","orientation":"Unity stored rows; not transformed; color space metadata preserved separately"}),
             )
         })();
         let result = match result {

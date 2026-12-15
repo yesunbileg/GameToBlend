@@ -180,9 +180,16 @@ class StaticProof(unittest.TestCase):
         self.s["unresolved"].append({})
         self.rejected()
 
+    def test_accept_native_bc7_base_map(self):
+        self.m["texture"]["format"] = 25
+        pack(self.root, self.m, self.s, self.a)
+        self.assertEqual(self.check(self.root)["manifest"]["texture"]["format"], 25)
+
     def test_reject_non_native_rgb_format(self):
-        self.m["texture"]["format"] = 1
-        self.rejected()
+        for fmt in (1, 24, 26, 27, 25.0, "25"):
+            with self.subTest(fmt=fmt):
+                self.m["texture"]["format"] = fmt
+                self.rejected()
 
     def test_reject_second_bound_map(self):
         tex = self.s["objects"][5]["metadata"]["textures"]

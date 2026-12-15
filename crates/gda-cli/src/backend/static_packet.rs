@@ -91,7 +91,7 @@ fn main_texture(slot: &Value) -> Result<&str> {
 }
 
 fn rgb_format(format: i32) -> bool {
-    matches!(format, 3 | 4 | 10 | 12)
+    matches!(format, 3 | 4 | 10 | 12 | 25)
 }
 
 fn selection_checks(s: &Value, renderer: &str) -> Result<()> {
@@ -186,7 +186,7 @@ pub(super) fn prepare(lib: &Library, owner: &str, renderer: &str) -> Result<Pack
         "unsupported base color texture"
     );
     let payload = lib.payload(tex)?;
-    let rgba = decode::rgba(t.width, t.height, t.format, payload)?;
+    let rgba = decode::texture_rgba(&t, payload)?;
     let png = crate::convert_preview::png_bytes(t.width, t.height, rgba)?;
     let mut manifest = json!({
         "schema":"gdatb.static.v1","game":GAME,"build":lib.build,
@@ -286,7 +286,7 @@ mod tests {
         for f in [1, 17, 26, 27, -1] {
             assert!(!rgb_format(f));
         }
-        for f in [3, 4, 10, 12] {
+        for f in [3, 4, 10, 12, 25] {
             assert!(rgb_format(f));
         }
     }

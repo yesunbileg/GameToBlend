@@ -5,6 +5,7 @@ pub struct Texture<'a> {
     pub name: &'a str,
     pub width: u32,
     pub height: u32,
+    pub complete_image_size: u32,
     pub format: i32,
     pub mips: i32,
     pub image_count: i32,
@@ -114,7 +115,6 @@ pub fn parse(raw: &[u8]) -> Result<Texture<'_>> {
 
     let width = width_i32 as u32;
     let height = height_i32 as u32;
-    let _complete_image_size = complete_image_size_i32 as u32;
 
     let _is_readable = r.read_bool().context("failed to read isReadable")?;
     let _read_allowed = r.read_bool().context("failed to read readAllowed")?;
@@ -175,6 +175,7 @@ pub fn parse(raw: &[u8]) -> Result<Texture<'_>> {
         name,
         width,
         height,
+        complete_image_size: complete_image_size_i32 as u32,
         format,
         mips,
         image_count,
@@ -287,6 +288,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bc7_preview_requires_the_complete_declared_mip_chain() {
+        // 5x3 occupies two blocks. The 2x1 and 1x1 mips each take one block.
+        fn preview(size: i32, mips: i32, payload: &[u8]) -> Result<Vec<u8>> {
+            let mut b = Builder::new();
+            b.push_header_up_to_data(
+                "Test", 0, false, 5, 3, size, 25, mips, [false; 4], 0, 1, 2, [0; 24], 0, 1,
+            );
+            b.push_data_and_stream(&[], 0, payload.len() as u32, "test.resS");
+            let bytes = b.build();
+            crate::decode::texture_rgba(&parse(&bytes)?, payload)
+        }
+        let data = [0x40; 64];
+        let pixels = preview(64, 3, &data).unwrap();
+        assert_eq!(pixels.len(), 5 * 3 * 4);
+        assert_eq!(preview(32, 1, &data[..32]).unwrap(), pixels);
+        assert!(preview(32, 3, &data[..32]).is_err());
+        assert!(preview(64, 1, &data).is_err());
+        assert!(preview(32, 3, &data).is_err());
+        for bad in [-1, 0, 4, i32::MAX] {
+            assert!(preview(64, bad, &data).is_err());
+        }
+        let mut invalid = data;
+        invalid[48] = 0;
+        assert!(preview(64, 3, &invalid).is_err());
+    }
     #[test]
     fn parses_synthetic_inline_texture() {
         let mut b = Builder::new();
