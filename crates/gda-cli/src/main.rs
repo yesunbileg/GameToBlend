@@ -32,6 +32,14 @@ fn run() -> Result<()> {
             let url=gda_cdn::policy::validate(&a[1],&a[2..])?;
             println!("{}",json!({"host":url.host_str(),"policy":"syntax only; no DNS or network request"}));
         }
+        Some("extract-native") if a.len()==4=>{
+            let r=extract_native::extract(Path::new(&a[1]),&read_json(&a[2])?,Path::new(&a[3]))?;
+            println!("{}",serde_json::to_string_pretty(&r)?);
+        }
+        Some("verify-wav") if a.len()==3=>{
+            let n=gda_audio::verify_wav::verify(Path::new(&a[2]),&read_json(&a[1])?)?;
+            println!("{}",json!({"files_verified":n}));
+        }
         Some("bank") if a.len()==2=>{
             let r=inspect_bank(&fs::read(&a[1])?)?;
             println!("{}",serde_json::to_string_pretty(&r)?);
@@ -65,7 +73,7 @@ fn run() -> Result<()> {
             let c=Catalog::open(Path::new(&a[1]))?;
             println!("{}",json!({"unique_asset_keys":c.count()?,"types":c.summary()?}));
         }
-        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
+        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  extract-native SOURCE_ROOT BASELINE OUTPUT\n  verify-wav MANIFEST ROOT\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
         _=>bail!("invalid command; use --help"),
     }
     Ok(())
@@ -76,3 +84,7 @@ fn main() {
         std::process::exit(2);
     }
 }
+
+mod recover_audio;
+
+mod extract_native;

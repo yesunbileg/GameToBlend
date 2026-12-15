@@ -135,6 +135,8 @@ name = "gda-audio"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "gda-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -182,6 +184,9 @@ dependencies = [
 [[package]]
 name = "gda-graph"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+]
 
 [[package]]
 name = "gda-runtime"

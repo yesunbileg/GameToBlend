@@ -4,3 +4,5 @@ version.workspace = true
 edition.workspace = true
 [dependencies]
 anyhow.workspace = true
+gda-core = { path = "../gda-core" }
+serde_json.workspace = true
