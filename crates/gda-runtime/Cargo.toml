@@ -3,3 +3,10 @@ name = "gda-runtime"
 version.workspace = true
 edition.workspace = true
 [dependencies]
+
+gda-core = { path = "../gda-core" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tempfile = "=3.23.0"
+rustix = { version = "=1.1.6", features = ["process"] }
