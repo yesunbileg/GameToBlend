@@ -18,6 +18,25 @@ import struct
 CORE_SHADER = "16fe9617da4d53deab56f7e0afc60afe4dc7e066e10298f3796af8a0f9dc202a"
 CORE_MATERIAL = "f963d05d9a240204b6af50234fffb15111f291fa88dd3a9ec327008169658473"
 CORE_SCHEMA = "gdatb.static.emission.v1"
+SLOT_PROFILE = "gdatb.static.slots.v1"
+NOFOG_SHADER = "5abfbecfcbb3071f1418e77bca5133a4283a3cbc8b1863be1eddf278e59d0482"
+NOFOG_MATERIAL = "c22d10c4aaecff8ae66cad8837d8568cb6298bc1c49c30679c247975630e69f1"
+AO_SHADER = "6d92cac9f8b3fa9f858957353e10d3b364b9b6db166c49a9e3bb1d927bdcac89"
+AO_BASE = "8768005333b66c73a654b1e9d02b3dc663c6bf4557e04bb674cb9634ea325830"
+AO_GLOW = "680b67cadb10d7378b680f98a3bf2962536fe1b74e1320e644183bccf28e6bf2"
+# Serialized material digest -> reviewed AO exponent and exact texture ID.
+AO_RECIPES = {
+    "b788008bb8bd2d759be005bc773fcdaf0763453976a5bf6418389f9f9cfec6bb": [
+        1.0,
+        "dd360377204070eae0fdca3a3a84bb44976dc8869d1dff41f0d645d874a72a02"
+    ],
+    "ceeac95e8941ec070184af5028a47176d9b3354dc0af8b7d278e3f63805f515a": [
+        1.0,
+        "9165092ebacb0a06ea24435ad9f397ed811fc59c3720e33b6c60e7664cb770d7"
+    ]
+}
+_NOFOG_KEYWORDS = ("_DISSOLVEINVERT_OFF _DISSOLVE_OFF _EMISSION _FOG_OFF _RIM_OFF "
+                   "_SPECULAR_OFF _TRIPLANARFROMTOP_OFF _VIEWPORTRIM_OFF")
 EMISSION_PROPERTY = "_EmissivieTexture"
 _CORE_KEYWORDS = ("_DISSOLVEINVERT_OFF _DISSOLVE_OFF _EMISSION _FOG _RIM_OFF "
                   "_SPECULAR_OFF _TRIPLANARFROMTOP_OFF _VIEWPORT_RIM")
@@ -115,7 +134,7 @@ def _properties(mat, slot):
                     _require(_number(value), "float property")
 
 
-def _graph(m, s, *, allow_emission=False):
+def _graph(m, s, *, allow_emission=False, typed=False):
     """Only checks information present in the serialized scene selection."""
     _require(m["game"] == "wz2" and _digest(m["build"]), "scope")
     _require(s["evidence"] == "SERIALIZED_REFERENCES" and s["truncated"] is False
@@ -138,10 +157,13 @@ def _graph(m, s, *, allow_emission=False):
     _require(assets[mesh["id"]]["type"] == "mesh" and assets[material["id"]]["type"] == "material"
              and assets[shader["id"]]["type"] == "shader", "typed assets")
     shader_sha = assets[shader["id"]]["sha256"]
-    core = allow_emission and shader_sha == CORE_SHADER and assets[material["id"]]["sha256"] == CORE_MATERIAL
+    material_sha = assets[material["id"]]["sha256"]
+    nofog = typed and shader_sha == NOFOG_SHADER and material_sha == NOFOG_MATERIAL
+    ao = typed and shader_sha == AO_SHADER and material_sha in AO_RECIPES
+    core = allow_emission and (ao or nofog or (shader_sha == CORE_SHADER and material_sha == CORE_MATERIAL))
     if core:
         textures = [n for n in nodes.values() if n["class_id"] == 28]
-        _require(len(textures) == 2, "expected two distinct texture assets")
+        _require(len(textures) == (3 if ao else 2), "expected distinct texture assets")
     else:
         textures = [one(28)]
     _require(set(assets) == {v["id"] for v in (owner, mesh, *textures, material, shader)},
@@ -182,7 +204,7 @@ def _graph(m, s, *, allow_emission=False):
     edge(material, "shader", shader, mat["shader"])
     names = _table(mat["textures"], "texture")
     _require((core or shader_sha == _WZ_DIFFUSE)
-             and mat["keywords"] == (_CORE_KEYWORDS if core else "")
+             and mat["keywords"] == (_NOFOG_KEYWORDS if nofog else _CORE_KEYWORDS if core and not ao else "")
              and mat["render_queue"] == -1 and mat["disabled_passes"] == []
              and "_StandaloneColor" in mat["colors"], "unsupported shader variant or missing tint")
     tint = mat["colors"]["_StandaloneColor"]
@@ -193,32 +215,43 @@ def _graph(m, s, *, allow_emission=False):
         roles.add(EMISSION_PROPERTY)
         # A direct RGB link is exact only for the reviewed unit emission tint.
         _require(mat["colors"]["_EmisColor"] == [1, 1, 1, 1]
-                 and mat["floats"]["_EmissiveIntensity"] == 1.7999999523162842,
+                 and mat["floats"]["_EmissiveIntensity"] == (1.0 if ao else 6.0 if nofog else 1.7999999523162842),
                  "unreviewed emission parameters")
-    _require((roles | {"_texcoord"}) <= names.keys()
+    coords = {"_texcoord"}
+    if ao:
+        roles.add("_AO")
+        coords.add("_texcoord2")
+        _require(mat["floats"]["_AOIntensity"] == AO_RECIPES[material_sha][0], "AO exponent")
+    _require((roles | coords) <= names.keys()
              and all(assets[t["id"]]["type"] == "texture" for t in textures), "texture slots")
     bound = {}
     for index, prop in enumerate(mat["textures"]):
         name = prop["property"]
-        if name in roles or name == "_texcoord":
-            _require(prop["scale"] == [1, 1] and prop["offset"] == [0, 0]
-                     and all(map(_number, [*prop["scale"], *prop["offset"]])),
+        if name in roles or name in coords:
+            _require((typed and name in roles or (prop["scale"] == [1, 1] and prop["offset"] == [0, 0]))
+                     and all(isinstance(prop[k], list) and len(prop[k]) == 2 and all(map(_number, prop[k]))
+                             for k in ("scale", "offset")),
                      "unsupported texture transform")
         if name not in roles:
             _pointer(prop["texture"], material, None)
             continue
         ptr = prop["texture"]
         targets = [t for t in textures if t["path_id"] == ptr["path_id"]]
-        _require(len(targets) == 1 and (not core or ptr["file_id"] == 0), "texture pointer")
+        _require(len(targets) == 1 and (not core or ptr["file_id"] == 0 or ao and name != "_AO"), "texture pointer")
         edge(material, f"textures[{index}].texture", targets[0], ptr)
         bound[name] = targets[0]["id"]
     _require(len(set(bound.values())) == len(roles), "aliased texture slots")
+    if ao:
+        _require(bound == {"_MainTex": AO_BASE, EMISSION_PROPERTY: AO_GLOW,
+                           "_AO": AO_RECIPES[material_sha][1]}, "AO texture identity")
     actual = Counter((e["from"], e["relation"], e["to"]) for e in s["links"])
     _require(actual == expected, "serialized reference graph")
     ids = dict(owner_id=owner["id"], renderer_id=renderer["id"],
                mesh_id=mesh["id"], texture_id=bound["_MainTex"])
     if core:
         ids["emission_texture_id"] = bound[EMISSION_PROPERTY]
+    if ao:
+        ids["ao_texture_id"] = bound["_AO"]
     return ids, assets[mesh["id"]], material, shader
 
 
@@ -231,10 +264,10 @@ def emission_strength(slot):
     return next(f["value"] for f in slot["floats"] if f["property"] == "_EmissiveIntensity")
 
 
-def validate_bindings(m, s, a):
+def validate_bindings(m, s, a, *, typed=False):
     core = m["schema"] == CORE_SCHEMA
     _require((core or m["schema"] == "gdatb.static.v1") and m["main_property"] == "_MainTex", "scope")
-    ids, mesh, material, shader = _graph(m, s, allow_emission=core)
+    ids, mesh, material, shader = _graph(m, s, allow_emission=core, typed=typed)
     _require(("emission_texture_id" in ids) == core and ("emission_texture_id" in m) == core
              and ("emission" in m) == core, "emission schema mismatch")
     _require(all(m[k] == v for k, v in ids.items()), "manifest identity")
@@ -250,6 +283,8 @@ def validate_bindings(m, s, a):
     expected["_MainTex"] = m["texture_id"]
     if core:
         expected[EMISSION_PROPERTY] = m["emission_texture_id"]
+    if "ao_texture_id" in ids:
+        expected["_AO"] = ids["ao_texture_id"]
     _require(_table(slot["textures"], "texture_id") == expected, "authored texture bindings")
     return mesh
 
@@ -262,6 +297,12 @@ def _packet(directory):
     root = Path(directory)
     _require(not root.is_symlink() and root.is_dir(), "packet directory")
     m = _read(root, "manifest.json")
+    if m["schema"] == "gdatb.manifest.v1":
+        if __package__:
+            from .slot_packet import check_slots
+        else:
+            from slot_packet import check_slots
+        return check_slots(root, m)
     files = m["files"]
     core = m["schema"] == CORE_SCHEMA
     _require(set(files) == (_FILES | {"emission.png"} if core else _FILES), "manifest file set")
@@ -304,5 +345,5 @@ def check_packet(directory):
     try:
         return _packet(directory)
     except (KeyError, IndexError, TypeError, AttributeError, OSError, OverflowError,
-            RecursionError, struct.error) as cause:
+            RecursionError, StopIteration, struct.error) as cause:
         raise ValueError("incomplete or malformed static packet") from cause

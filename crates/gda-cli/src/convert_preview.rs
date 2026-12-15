@@ -1,3 +1,6 @@
+mod strict;
+pub(crate) mod texture_files;
+use crate::backend::{asset_id, GAME};
 use anyhow::{bail, ensure, Context, Result};
 use gda_unity::{decode, geometry, mesh, mesh_tail, texture};
 use serde_json::{json, Value};
@@ -7,6 +10,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
 };
+use texture_files::path_id;
 fn checked_path(root: &Path, rel: &str) -> Result<PathBuf> {
     ensure!(
         !rel.is_empty()
@@ -27,7 +31,12 @@ fn checked_path(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(p)
 }
 fn read_json(path: &Path) -> Result<Value> {
-    Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+    let info = path.symlink_metadata()?;
+    ensure!(
+        info.is_file() && info.len() <= 8 << 20,
+        "invalid JSON metadata"
+    );
+    strict::parse(&fs::read(path)?)
 }
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().with_context(|| format!("missing {k}"))
@@ -39,6 +48,9 @@ struct Resource {
     size: u64,
 }
 struct Resources {
+    sources: BTreeMap<String, String>,
+    serialized: BTreeMap<(String, String), PathBuf>,
+    build: String,
     archive: BTreeMap<(String, String), Resource>,
     standalone: BTreeMap<String, Resource>,
     verified: HashSet<PathBuf>,
@@ -46,11 +58,15 @@ struct Resources {
 impl Resources {
     fn load(root: &Path) -> Result<Self> {
         let mut result = Self {
+            sources: BTreeMap::new(),
+            serialized: BTreeMap::new(),
+            build: String::new(),
             archive: BTreeMap::new(),
             standalone: BTreeMap::new(),
             verified: HashSet::new(),
         };
-        for d in fs::read_dir(root.join("sources"))? {
+        let mut folders = HashSet::new();
+        for d in fs::read_dir(checked_path(root, "sources")?)? {
             let p = d?.path();
             ensure!(
                 p.is_dir() && !p.symlink_metadata()?.file_type().is_symlink(),
@@ -58,12 +74,31 @@ impl Resources {
             );
             let m = read_json(&p.join("source.json"))?;
             let source = field(&m, "source")?;
+            let sha = field(&m, "source_sha256")?;
+            ensure!(
+                gda_core::valid_sha(sha)
+                    && result.sources.insert(source.into(), sha.into()).is_none(),
+                "duplicate source or bad digest"
+            );
             for n in m["nodes"].as_array().context("missing nodes")? {
-                if n["flags"].as_u64() == Some(4) {
+                let node = field(n, "node")?;
+                let folder = field(n, "folder")?;
+                let dir = checked_path(root, folder)?;
+                ensure!(
+                    dir.starts_with(&p) && dir.is_dir() && folders.insert(dir.clone()),
+                    "invalid or duplicate node folder"
+                );
+                if n["flags"].as_u64().is_some_and(|v| v & 4 != 0) {
+                    ensure!(
+                        result
+                            .serialized
+                            .insert((source.into(), node.into()), PathBuf::from(folder))
+                            .is_none(),
+                        "duplicate serialized member"
+                    );
                     continue;
                 }
-                let node = field(n, "node")?;
-                let path = checked_path(root, field(n, "folder")?)?.join("resource.bin");
+                let path = dir.join("resource.bin");
                 ensure!(
                     path.is_file() && !path.symlink_metadata()?.file_type().is_symlink(),
                     "invalid resource file"
@@ -89,6 +124,32 @@ impl Resources {
                 }
             }
         }
+        // Legacy source.json omits the compressed file size. Recover the
+        // native build digest only for the exact pinned path/SHA set. Partial
+        // or custom raw dumps are scoped separately, never to the full build.
+        let baseline: Value = serde_json::from_str(include_str!("../../../docs/baseline.json"))?;
+        let mut known = BTreeMap::new();
+        for f in baseline["files"].as_array().context("baseline")? {
+            let path = field(f, "path")?;
+            if crate::backend::selected(path) {
+                known.insert(
+                    path,
+                    (
+                        f["size"].as_u64().context("baseline size")?,
+                        field(f, "sha256")?,
+                    ),
+                );
+            }
+        }
+        let pinned = result.sources.len() == known.len()
+            && known
+                .iter()
+                .all(|(name, (_, sha))| result.sources.get(*name).is_some_and(|v| v == sha));
+        result.build = gda_core::sha256_bytes(&if pinned {
+            serde_json::to_vec(&known)?
+        } else {
+            serde_json::to_vec(&("raw-v1", &result.sources))?
+        });
         Ok(result)
     }
     fn get(
@@ -108,7 +169,9 @@ impl Resources {
                 .split_once('/')
                 .context("invalid archive resource path")?;
             ensure!(
-                parent == container && !name.contains('/') && !name.contains('\\'),
+                parent == container
+                    && !matches!(name, "" | "." | "..")
+                    && !name.contains(['/', '\\', ':']),
                 "archive resource identity mismatch"
             );
             self.archive
@@ -116,7 +179,8 @@ impl Resources {
                 .context("archive resource absent")?
         } else {
             ensure!(
-                !path.contains('/')
+                !path.is_empty()
+                    && !path.contains('/')
                     && !path.contains('\\')
                     && !path.contains(':')
                     && path != "."
@@ -168,11 +232,22 @@ pub(crate) fn png_bytes(w: u32, h: u32, mut pixels: Vec<u8>) -> Result<Vec<u8>> 
     }
     Ok(out)
 }
-fn row_convert(row: &Value, root: &Path, out: &Path, resources: &mut Resources) -> Result<Value> {
+fn row_convert(
+    row: &Value,
+    root: &Path,
+    out: &Path,
+    resources: &mut Resources,
+    blocks: Option<&Path>,
+) -> Result<Value> {
     let source = field(row, "source")?;
     let container = field(row, "container")?;
     let category = field(row, "category")?;
-    let raw = fs::read(checked_path(root, field(row, "file")?)?)?;
+    let raw_path = checked_path(root, field(row, "file")?)?;
+    ensure!(
+        raw_path.is_file() && raw_path.metadata()?.len() <= 512 << 20,
+        "invalid raw file"
+    );
+    let raw = fs::read(raw_path)?;
     ensure!(
         Some(raw.len() as u64) == row["size"].as_u64()
             && gda_core::sha256_bytes(&raw) == field(row, "sha256")?,
@@ -185,31 +260,10 @@ fn row_convert(row: &Value, root: &Path, out: &Path, resources: &mut Resources) 
     ]))?);
     match category {
         "texture" => {
+            let key = resources.key(row)?;
             let t = texture::parse(&raw)?;
-            ensure!(t.width > 0 && t.height > 0, "empty texture");
-            ensure!(
-                t.image_count == 1 && t.dimension == 2,
-                "unsupported texture dimension or array"
-            );
-            let payload;
-            if t.stream_size > 0 {
-                payload = resources.get(
-                    source,
-                    container,
-                    t.stream_path,
-                    t.stream_offset,
-                    t.stream_size,
-                )?;
-            } else {
-                payload = t.inline.to_vec();
-            }
-            let pixels = decode::texture_rgba(&t, &payload)?;
-            let bytes = png_bytes(t.width, t.height, pixels)?;
-            let rel = format!("Textures/{id}.png");
-            gda_unity::raw::write_new(&out.join(&rel), &bytes)?;
-            Ok(
-                json!({"file":rel,"sha256":gda_core::sha256_bytes(&bytes),"width":t.width,"height":t.height,"format":t.format,"mips":t.mips,"color_space":t.color_space,"status":"BASE_MIP_PNG","source_payload_sha256":gda_core::sha256_bytes(&payload)}),
-            )
+            let data = resources.payload(row, &t)?;
+            texture_files::save(out, &key, &t, &data, blocks)
         }
         "mesh" => {
             let m = mesh::parse(&raw)?;
@@ -237,6 +291,15 @@ fn row_convert(row: &Value, root: &Path, out: &Path, resources: &mut Resources) 
     }
 }
 pub fn convert(root: &Path, out: &Path) -> Result<Value> {
+    convert_with_blocks(root, out, None)
+}
+pub fn convert_with_blocks(root: &Path, out: &Path, blocks: Option<&Path>) -> Result<Value> {
+    if let Some(p) = blocks {
+        ensure!(
+            p.symlink_metadata()?.is_dir(),
+            "expected a real Crunch block directory"
+        );
+    }
     let root = root.canonicalize()?;
     let parent = out.parent().context("output parent")?.canonicalize()?;
     let out = parent.join(out.file_name().context("output name")?);
@@ -257,13 +320,17 @@ pub fn convert(root: &Path, out: &Path) -> Result<Value> {
             files.push(p)
         }
         for n in fs::read_dir(&dir)? {
-            let p = n?.path().join("objects.jsonl");
+            let child = n?;
+            ensure!(!child.file_type()?.is_symlink(), "source node symlink");
+            let p = child.path().join("objects.jsonl");
             if p.is_file() {
                 files.push(p)
             }
         }
     }
     files.sort();
+    let mut descriptors = Vec::new();
+    let mut texture_ids = HashSet::new();
     let mut manifest = std::io::BufWriter::new(
         File::options()
             .write(true)
@@ -274,17 +341,31 @@ pub fn convert(root: &Path, out: &Path) -> Result<Value> {
     let mut errors = BTreeMap::<String, u64>::new();
     let mut attempted = 0u64;
     for f in files {
+        ensure!(f.symlink_metadata()?.is_file(), "invalid object manifest");
         for line in BufReader::new(File::open(f)?).lines() {
-            let row: Value = serde_json::from_str(&line?)?;
+            let row = strict::parse(line?.as_bytes())?;
             let cat = field(&row, "category")?;
             if !matches!(cat, "mesh" | "texture") {
                 continue;
             }
             attempted += 1;
-            let result = row_convert(&row, &root, &out, &mut resources);
+            let path = path_id(&row)?.to_string();
+            let id = if cat == "texture" {
+                let id = resources.key(&row).ok().map(|key| asset_id(&key, None));
+                if let Some(id) = &id {
+                    ensure!(texture_ids.insert(id.clone()), "duplicate texture ID");
+                }
+                id
+            } else {
+                None
+            };
+            let result = row_convert(&row, &root, &out, &mut resources, blocks);
             let r = match result {
                 Ok(v) => {
                     *counts.entry(cat.into()).or_default() += 1;
+                    if cat == "texture" {
+                        descriptors.push(v["descriptor"].clone());
+                    }
                     v
                 }
                 Err(e) => {
@@ -296,7 +377,7 @@ pub fn convert(root: &Path, out: &Path) -> Result<Value> {
             writeln!(
                 manifest,
                 "{}",
-                json!({"source":row["source"],"source_sha256":row["source_sha256"],"container":row["container"],"path_id":row["path_id"],"category":cat,"name":row["name"],"raw_file":row["file"],"raw_sha256":row["sha256"],"result":r})
+                json!({"source":row["source"],"source_sha256":row["source_sha256"],"container":row["container"],"path_id":path,"build_id":resources.build,"texture_id":id,"category":cat,"name":row["name"],"raw_file":row["file"],"raw_sha256":row["sha256"],"result":r})
             )?;
             if attempted % 100 == 0 {
                 manifest.flush()?;
@@ -305,6 +386,21 @@ pub fn convert(root: &Path, out: &Path) -> Result<Value> {
         }
     }
     manifest.flush()?;
+    if !descriptors.is_empty() {
+        let files: Vec<_> = descriptors
+            .iter()
+            .map(|d| {
+                json!({"file":d["file"],"sha256":d["sha256"],
+            "type":if d["encoding"]=="PNG"{"png"}else{"exr"}})
+            })
+            .collect();
+        let packet = json!({"schema":"gdatb.manifest.v1","game_id":GAME,"build_id":resources.build,
+                         "files":files,"textures":descriptors,"runtime_verified":false});
+        gda_unity::raw::write_new(
+            &out.join("Textures/manifest.json"),
+            &serde_json::to_vec(&packet)?,
+        )?;
+    }
     let summary = json!({"attempted":attempted,"exported":counts,"held":errors.values().sum::<u64>(),"hold_reasons":errors,"status":"PARTIAL_ASSET_FORMAT_EXPORT_NOT_READY"});
     gda_unity::raw::write_new(
         &out.join("report.json"),
@@ -330,75 +426,30 @@ pub fn package_textures(root: &Path, converted: &Path, out: &Path) -> Result<Val
     let mut resources = Resources::load(&root)?;
     fs::create_dir(&out)?;
     let mut report = Vec::new();
-    for l in BufReader::new(File::open(converted.join("manifest.jsonl"))?).lines() {
-        let r: Value = serde_json::from_str(&l?)?;
-        // A BC7 PNG contains only the top level. Keep the original compressed
-        // mip chain available through the same DDS export as before.
-        let preview = &r["result"];
-        let bc7_png = preview["status"] == "BASE_MIP_PNG" && preview["format"] == 25;
-        if r["category"] != "texture" || !(preview["status"] == "HOLD" || bc7_png) {
+    let mut seen = HashSet::new();
+    let mut not_dds = 0u64;
+    let file = checked_path(&converted, "manifest.jsonl")?;
+    ensure!(file.is_file(), "invalid input manifest");
+    for l in BufReader::new(File::open(file)?).lines() {
+        let r = strict::parse(l?.as_bytes())?;
+        if r["category"] != "texture" {
             continue;
         }
-        let result = (|| -> Result<Value> {
-            let raw = fs::read(checked_path(&root, field(&r, "raw_file")?)?)?;
-            ensure!(
-                gda_core::sha256_bytes(&raw) == field(&r, "raw_sha256")?,
-                "raw hash mismatch"
-            );
-            let t = texture::parse(&raw)?;
-            ensure!(t.width > 0 && t.height > 0, "empty texture");
-            ensure!(
-                matches!(t.format, 17 | 24 | 25),
-                "unsupported format {}",
-                t.format
-            );
-            ensure!(
-                t.image_count == 1 && t.dimension == 2,
-                "unsupported dimension"
-            );
-            let payload = if t.stream_size > 0 {
-                resources.get(
-                    field(&r, "source")?,
-                    field(&r, "container")?,
-                    t.stream_path,
-                    t.stream_offset,
-                    t.stream_size,
-                )?
-            } else {
-                t.inline.to_vec()
-            };
-            ensure!(
-                t.complete_image_size as usize == payload.len(),
-                "completeImageSize mismatch"
-            );
-            let digest = gda_core::sha256_bytes(&payload);
-            if bc7_png {
-                ensure!(
-                    t.format == 25 && field(preview, "source_payload_sha256")? == digest,
-                    "BC7 source does not match preview"
-                );
-            }
-            let d = gda_unity::dds::package(t.width, t.height, t.mips, t.format, &payload)?;
-            let id = gda_core::sha256_bytes(&serde_json::to_vec(&json!([
-                r["source_sha256"],
-                r["container"],
-                r["path_id"]
-            ]))?);
-            let file = format!("{id}.dds");
-            gda_unity::raw::write_new(&out.join(&file), &d.bytes)?;
-            ensure!(
-                fs::read(out.join(&file))?[148..] == payload,
-                "DDS payload differs"
-            );
-            Ok(
-                json!({"file":file,"sha256":gda_core::sha256_bytes(&d.bytes),"payload_sha256":digest,"width":t.width,"height":t.height,"mips":t.mips,"dxgi":d.dxgi,"source_format":t.format,"source_color_space":t.color_space,"mip_sizes":d.mip_sizes,"status":"DDS_SOURCE_PAYLOAD","orientation":"Unity stored rows; not transformed; color space metadata preserved separately"}),
-            )
-        })();
+        let key = resources.key(&r);
+        let id = key.as_ref().ok().map(|k| asset_id(k, None));
+        if let Some(id) = &id {
+            ensure!(seen.insert(id.clone()), "duplicate texture ID");
+        }
+        let result = texture_files::package(&r, &root, &converted, &out, &mut resources);
         let result = match result {
-            Ok(v) => v,
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                not_dds += 1;
+                continue;
+            }
             Err(e) => json!({"status":"HOLD","reason":format!("{e:#}")}),
         };
-        report.push(json!({"source":r["source"],"source_sha256":r["source_sha256"],"container":r["container"],"path_id":r["path_id"],"name":r["name"],"result":result}));
+        report.push(json!({"source":r["source"],"source_sha256":r["source_sha256"],"container":r["container"],"path_id":path_id(&r)?.to_string(),"texture_id":id,"name":r["name"],"result":result}));
     }
     let n = report
         .iter()
@@ -409,6 +460,9 @@ pub fn package_textures(root: &Path, converted: &Path, out: &Path) -> Result<Val
         &serde_json::to_vec_pretty(&report)?,
     )?;
     Ok(
-        json!({"dds_files":n,"held":report.len()-n,"status":"CONTAINER_EXPORT_NOT_BLENDER_VERIFIED"}),
+        json!({"dds_files":n,"not_dds":not_dds,"held":report.len()-n,"status":"CONTAINER_EXPORT_NOT_BLENDER_VERIFIED"}),
     )
 }
+
+#[cfg(test)]
+mod tests;

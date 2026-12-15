@@ -4,6 +4,7 @@ from collections import Counter
 from hashlib import file_digest, sha256
 from http.client import HTTPConnection, IncompleteRead
 import json
+import math
 from pathlib import Path
 import re
 from urllib.parse import urlencode
@@ -58,7 +59,37 @@ def _stable_asset(status, item):
     return ident
 
 
-def instance_row(status, scene, offset, selection):
+PROFILES = ("all", "diffuse", "trainstation", "expanded")
+SOURCE_FIELDS = ("source_sha256", "member", "path_id", "name", "sha256")
+STATION = "BuildPlayer-TrainStation"
+
+
+def _visual_proof(selection, ids, shader):
+    """Keep ordered typed inputs apart from the per-placement transform."""
+    by_id = {a["id"]: a for a in selection["linked"]}
+    refs = []
+    for role in ("mesh_id", "material_id", "shader_id", "texture_id", "emission_texture_id"):
+        if role in ids:
+            asset = by_id[ids[role]]
+            refs.append([role, asset["id"], asset["source_sha256"], asset["sha256"]])
+    dependency = sha256(_bytes(["gdatb-slot-v1", 0, refs])).hexdigest()
+    tr = next(n for n in selection["objects"] if n["class_id"] == 4)
+    renderer = next(n for n in selection["objects"] if n["class_id"] == 23)
+    owner = selection["root"]
+    transform = {k: tr["metadata"][k] for k in ("position", "rotation", "scale")}
+    transform.update(id=tr["id"], path_id=tr["path_id"], parents=tr["initial_hierarchy"]["parents"])
+    for item in (transform, *transform["parents"]):
+        for name, n in (("position", 3), ("rotation", 4), ("scale", 3)):
+            values = item[name]
+            _check(type(values) is list and len(values) == n and all(
+                   type(v) in (int, float) and math.isfinite(v) for v in values), "invalid placement")
+    return dict(source_sha256=owner["source_sha256"], owner_path_id=owner["path_id"],
+                renderer_path_id=renderer["path_id"], slot=0, transform=transform,
+                shader_sha256=by_id[shader["id"]]["sha256"], dependencies=refs,
+                dependency_sha256=dependency)
+
+
+def instance_row(status, scene, offset, selection, *, profile=None):
     row = dict(scope="scene_instance", scene=scene, offset=offset, owner_id=None,
                status="HOLD", reason="invalid owner identity")
     try:
@@ -69,15 +100,29 @@ def instance_row(status, scene, offset, selection):
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
         return row
     row["owner_id"] = ident
+    if profile:
+        row.update({field: owner[field] for field in SOURCE_FIELDS})
     try:
-        ids, _, material, _ = _graph(status, selection)
+        if profile == "trainstation" and scene != STATION:
+            return dict(row, reason="outside TrainStation emission profile")
+        ids, _, material, shader = _graph(status, selection,
+                                           allow_emission=profile in ("all", "trainstation", "expanded"))
+        if profile == "all" and "emission_texture_id" in ids and scene != STATION:
+            return dict(row, reason="reviewed dual material outside TrainStation; use expanded profile")
+        if profile == "trainstation" and "emission_texture_id" not in ids:
+            return dict(row, reason="outside TrainStation emission profile")
+        if profile:
+            ids.update(material_id=material["id"], shader_id=shader["id"])
+            row.update(_visual_proof(selection, ids, shader))
+        else:
+            ids.update(material_id=material["id"])
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError, IndexError) as error:
         message = str(error) if isinstance(error, ValueError) else ""
         row["reason"] = (message.removeprefix("static packet: ")
                          if message.startswith("static packet: ") else "invalid selection")
         return row
     return dict(row, **{k: v for k, v in ids.items() if k != "owner_id"},
-                material_id=material["id"], status="CANDIDATE",
+                status="CANDIDATE",
                 reason="static metadata gate passed; payload and Blender not checked")
 
 
@@ -169,7 +214,8 @@ def _file_digest(path):
         return file_digest(fd, "sha256").hexdigest()
 
 
-def run(get, out):
+def run(get, out, *, profile=None):
+    _check(profile is None or profile in PROFILES, "unsupported batch profile")
     status = _status(get("/v1/status"))
     scenes = _scene_list(get("/v1/scenes"), status)
     _write_file(out/"status.json", status)
@@ -185,7 +231,7 @@ def run(get, out):
         for scene, total in scenes:
             census = dict(scene=scene, expected=total, missing_identity=0, candidates=0)
             for i, selection in _paged(get, "/v1/instances", total, 32, scene):
-                row = instance_row(status, scene, i, selection)
+                row = instance_row(status, scene, i, selection, profile=profile)
                 if selection is None:
                     row["reason"] = "instance page unavailable"
                 owner = row["owner_id"]
@@ -200,8 +246,12 @@ def run(get, out):
                 else:
                     owners.add(owner)
                 if row["status"] == "CANDIDATE":
-                    candidate = tuple(row[k] for k in ("mesh_id", "material_id", "texture_id"))
-                    variant = sha256(_bytes(["gdatb-static-object-local-v1", status["build"], *candidate])).hexdigest()
+                    if profile:
+                        payload = ["gdatb-static-object-local-v2", status["build"], row["dependency_sha256"]]
+                    else:
+                        payload = ["gdatb-static-object-local-v1", status["build"],
+                                   row["mesh_id"], row["material_id"], row["texture_id"]]
+                    variant = sha256(_bytes(payload)).hexdigest()
                     rep = variants.setdefault(variant, owner)
                     row.update(variant_id=variant, representative_owner_id=rep)
                     instances["candidates"] += 1
@@ -221,6 +271,8 @@ def run(get, out):
             if record is not None:
                 try:
                     row = asset_row(status, i, record)
+                    if profile:
+                        row.update({field: record[field] for field in (*SOURCE_FIELDS, "media_id")})
                 except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
                     pass
             ident = row["id"]
@@ -253,6 +305,8 @@ def run(get, out):
                   coverage_complete=intact, blender_outputs_verified=0, ready=False,
                   runtime_verified=False, instances=instances, catalog=catalog, scenes=scenes_summary,
                   files={x: _file_digest(out/x) for x in ("status.json", "instances.jsonl", "assets.jsonl")})
+    if profile:
+        report["profile"] = profile
     _write_file(out/"summary.json", report)
     return report
 

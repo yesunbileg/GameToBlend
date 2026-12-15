@@ -130,8 +130,9 @@ def resource(par,observed):
         if k in par:need(par[k]==observed["peak_blender_children"],"reported and independently swept peak differ")
     return scalar
 
-def verify_one(path,base,groups,meta):
-    report=run(path,base,groups,meta)
+def verify_one(path,base,groups,meta,*,report=None):
+    if report is None:
+        report=run(path,base,groups,meta)
     need(not list(path.glob(".verify-*")), "private per-job stage left after run")
     rows={r["variant_id"]:r for _,r in lines(path/"outcome.jsonl",len(groups))}
     ordinals=[q["ordinal"] for q in rows.values()]
@@ -148,7 +149,8 @@ def verify_one(path,base,groups,meta):
     for ord,q in byord.items():
         hist=sorted(per[ord],key=lambda x:x["start"])
         if q["status"]=="PREVIEW":
-            need(q["attempted"] and [x["stage"] for x in hist]==["export","verify","rgb"] and all(x["exit"]==0 for x in hist),
+            expected = ["verify","rgb"] if q.get("cache") == "hit" else ["export","verify","rgb"]
+            need(q["attempted"] and [x["stage"] for x in hist]==expected and all(x["exit"]==0 for x in hist),
                  "preview absent from authored export/verify/RGB subprocess evidence")
         if not q["attempted"]:
             need(not hist,"nonattempted variant launched actual Blender")
@@ -181,7 +183,7 @@ def semantic_receipt(path,q):
     # each artifact/receipt earlier. Compare same paths + actual graph evidence.
     return (
         {k:r[k] for k in ("build","owner_id","renderer_id","mesh_id","texture_id","vertices","triangles","material","checks","manifest_sha256")},
-        {k:c[k] for k in ("sampling","tint","uv_centroids","chromatic","backface_culled")},
+        {k:c[k] for k in ("sampling","tint","uv_centroids","chromatic","backface_culled","emission") if k in c},
         c["max_linear_rgb_error"],
     )
 

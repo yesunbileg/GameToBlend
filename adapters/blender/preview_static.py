@@ -19,7 +19,7 @@ from mathutils import Matrix, Vector
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from preview_mesh import build_geometry, parse_obj
 import preview_material
-from proof_static import check_packet
+from proof_static import SLOT_PROFILE, check_packet
 from verify_geometry import require, verify_geometry
 
 
@@ -29,14 +29,18 @@ def digest(path):
 
 
 def identity_keys(manifest):
-    keys = ("game", "build", "owner_id", "renderer_id", "mesh_id", "texture_id")
+    keys = ("game", "build", "owner_id", "renderer_id", "mesh_id")
+    if manifest.get("profile") == SLOT_PROFILE:
+        return (*keys, "material_ids", "texture_ids")
+    keys = (*keys, "texture_id")
     return (*keys, "emission_texture_id") if "emission" in manifest else keys
 
 
 def tags(manifest, packet_sha):
     return {
         "gda_state": "STATIC_PREVIEW", "gdatb_manifest_sha256": packet_sha,
-        **{"gdatb_" + key: manifest[key] for key in identity_keys(manifest)},
+        **{"gdatb_" + key: (json.dumps(manifest[key]) if key.endswith("_ids") else manifest[key])
+           for key in identity_keys(manifest)},
     }
 
 
@@ -101,12 +105,13 @@ def validate(packet, root, packet_sha, geometry, append_source=None):
             and all(Path(p).resolve() in allowed for p in paths)
             and all(Path(lib.filepath).resolve() in allowed for lib in bpy.data.libraries)
             and all(data.library is None for data in bpy.data.user_map()), "standalone dependencies")
-    image_count = 2 if "emission" in packet["manifest"] else 1
-    require(len(bpy.data.materials) == 1 and len(bpy.data.images) == image_count,
-            "expected one material and its packed textures")
-    material = bpy.data.materials[0]
-    require(all(not data.animation_data for data in
-                (scene, obj, obj.data, material, material.node_tree)), "unanimated preview")
+    m = packet["manifest"]
+    image_count = len(m["texture_ids"]) if "slots" in m else 2 if "emission" in m else 1
+    require(len(bpy.data.materials) == len(m.get("slots", [None])) and len(bpy.data.images) == image_count,
+            "expected exactly the bound materials and packed textures")
+    require(all(not data.animation_data for data in (scene, obj, obj.data))
+            and all(not mat.animation_data and mat.node_tree and not mat.node_tree.animation_data
+                    for mat in bpy.data.materials), "unanimated preview")
     for key, expected in tags(packet["manifest"], packet_sha).items():
         require(obj.get(key) == expected, key)
     verify_geometry(obj, packet["geometry"], geometry)
@@ -161,7 +166,10 @@ def verify(root, asset, receipt, packet, packet_sha, geometry):
                  "No scene placement, shader parity, animation or gameplay claim.",
         **{key: manifest[key] for key in identity_keys(manifest)},
     }
-    if "emission" in manifest:
+    if manifest.get("profile") == SLOT_PROFILE:
+        report["scope"] = ("Object-local indexed submeshes, UV and packed source material inputs. "
+                           "No placement, lighting, runtime or shader parity claim.")
+    elif "emission" in manifest:
         report["scope"] = ("One local mesh with UV0, packed base color and RGB emission. "
                            "No placement, lighting, runtime or shader parity claim.")
     encoded = json.dumps(report, indent=2, allow_nan=False) + "\n"

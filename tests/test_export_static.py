@@ -66,7 +66,10 @@ class ExportStatic(unittest.TestCase):
             slot = self.authored["slots"][0]
             shader = next(a for a in self.selection["linked"] if a["id"] == slot["shader_id"])
             tint = next(c["rgba"] for c in slot["colors"] if c["property"] == "_StandaloneColor")
-            material = dict(material_id=slot["material_id"], texture_id=self.manifest["texture_id"],
+            texture = self.manifest["texture"]
+            material = dict(width=texture["width"], height=texture["height"],
+                            color_space="sRGB" if texture["color_space"] else "Non-Color",
+                            material_id=slot["material_id"], texture_id=self.manifest["texture_id"],
                             packed_sha256=self.manifest["files"]["texture.png"], property="_MainTex",
                             shader_sha256=shader["sha256"], tint_property="_StandaloneColor",
                             tint=tint, cull="Back", mapping="wzdiffuse-v1")
@@ -74,6 +77,14 @@ class ExportStatic(unittest.TestCase):
                           sha256=sha(DATA), manifest_sha256=self.digest, ready=False,
                           runtime_verified=False, checks=["scripts_off_reopen", "fresh_object_append"],
                           material_views=1, material=material)
+            if self.fault == "wrong-size":
+                material["width"] += 1
+            if self.fault == "missing-size":
+                del material["height"]
+            if self.fault == "color-space":
+                material["color_space"] = "incorrect"
+            if self.fault == "packed-bytes":
+                material["packed_sha256"] = "0" * 64
             if self.fault == "shader":
                 material["shader_sha256"] = "0" * 64
             if self.fault == "tint":
@@ -121,7 +132,8 @@ class ExportStatic(unittest.TestCase):
                 self.assertEqual(list(self.root.iterdir()), [self.source])
 
     def test_mismatched_shader_proof_never_publishes(self):
-        for self.fault in ("shader", "tint", "texture", "mapping", "variant", "cull"):
+        for self.fault in ("shader", "tint", "texture", "mapping", "variant", "cull",
+                           "wrong-size", "missing-size", "color-space", "packed-bytes"):
             self.dest = self.root / self.fault
             with self.subTest(fault=self.fault):
                 with self.assertRaisesRegex(ValueError, "shader proof"):

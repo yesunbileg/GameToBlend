@@ -14,6 +14,26 @@ from .verification.manifest import verify_files
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="game-direct-api")
     commands = parser.add_subparsers(dest="command", required=True)
+    creator = commands.add_parser("library", help="build a verified offline Blender Asset Library")
+    creator.add_argument("--source", type=Path, required=True)
+    creator.add_argument("--output", type=Path, required=True)
+    creator.add_argument("--binary", type=Path)
+    creator.add_argument("--blender", type=Path)
+    creator.add_argument("--workers", type=int, choices=range(1, 5), default=3)
+    creator.add_argument("--resume", action="store_true")
+    creator.add_argument("--max-jobs", type=int)
+    creator.add_argument("--scene-report", type=Path, action="append", default=[],
+                         help="include a reviewed partial scene (repeatable)")
+    creator.add_argument("--rig-report", type=Path, action="append", default=[],
+                         help="include reviewed rig takes (repeatable)")
+    creator.add_argument("--profile", choices=("all","diffuse","trainstation","expanded"), default="all")
+    audit = commands.add_parser("library-check", help="verify a sealed library without game files")
+    audit.add_argument("directory", type=Path)
+    audit.add_argument("--blender", type=Path, help="also reopen and Append relocated copies")
+    locate = commands.add_parser("library-search", help="search a sealed catalog by name, tag or ID")
+    locate.add_argument("directory", type=Path)
+    locate.add_argument("query")
+    locate.add_argument("--limit", type=int, default=50)
     trace = commands.add_parser("trace")
     trace.add_argument("log", type=Path)
     observed = commands.add_parser("capture")
@@ -43,7 +63,20 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         status = 0
-        if args.command == "trace":
+        if args.command == "library":
+            from .library import build
+            result = build(args.source, args.output, binary=args.binary, blender=args.blender,
+                           workers=args.workers, resume=args.resume,
+                           max_jobs=args.max_jobs, profile=args.profile,
+                           scene_reports=args.scene_report, rig_reports=args.rig_report)
+            status = 2 if result.get("variants", {}).get("FAILED") else 0
+        elif args.command == "library-check":
+            from .library import audit
+            result = audit(args.directory, blender=args.blender)
+        elif args.command == "library-search":
+            from .library_catalog import search
+            result = search(args.directory, args.query, args.limit)
+        elif args.command == "trace":
             result = parse_trace(args.log.read_text(errors="replace"))
         elif args.command == "capture":
             target = args.target[1:] if args.target[:1] == ["--"] else args.target

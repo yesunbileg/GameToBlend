@@ -47,7 +47,7 @@ fn component(f: u8, b: &[u8]) -> Result<f32> {
     ensure!(v.is_finite(), "nonfinite vertex");
     Ok(v)
 }
-pub fn decode(m: &MeshPrefix<'_>, data: &[u8]) -> Result<Geometry> {
+fn layout(m: &MeshPrefix<'_>, data: &[u8]) -> Result<([usize; 32], [usize; 32])> {
     let n = m.vertex_count as usize;
     ensure!(n > 0 && n <= 5_000_000, "unsupported vertex count");
     ensure!(
@@ -89,36 +89,54 @@ pub fn decode(m: &MeshPrefix<'_>, data: &[u8]) -> Result<Geometry> {
             );
         }
     }
-    fn channel<const D: usize>(
-        m: &MeshPrefix<'_>,
-        data: &[u8],
-        off: &[usize; 32],
-        stride: &[usize; 32],
-        slot: usize,
-        n: usize,
-    ) -> Result<Option<Vec<[f32; D]>>> {
-        let Some(c) = m.channels.get(slot) else {
-            return Ok(None);
-        };
-        let d = (c.dimension & 15) as usize;
-        if d == 0 {
-            return Ok(None);
-        }
-        ensure!(d >= D, "channel dimension");
-        let z = size(c.format)?;
-        let s = c.stream as usize;
-        let mut v = Vec::with_capacity(n);
-        for i in 0..n {
-            let start = off[s] + i * stride[s] + c.offset as usize;
-            let mut a = [0.; D];
-            for k in 0..D {
-                let p = start + k * z;
-                a[k] = component(c.format, data.get(p..p + z).context("component range")?)?;
-            }
-            v.push(a);
-        }
-        Ok(Some(v))
+    Ok((off, stride))
+}
+
+fn channel<const D: usize>(
+    m: &MeshPrefix<'_>,
+    data: &[u8],
+    off: &[usize; 32],
+    stride: &[usize; 32],
+    slot: usize,
+    n: usize,
+) -> Result<Option<Vec<[f32; D]>>> {
+    let Some(c) = m.channels.get(slot) else {
+        return Ok(None);
+    };
+    let d = (c.dimension & 15) as usize;
+    if d == 0 {
+        return Ok(None);
     }
+    ensure!(d >= D, "channel dimension");
+    let z = size(c.format)?;
+    let s = c.stream as usize;
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        let start = off[s] + i * stride[s] + c.offset as usize;
+        let mut a = [0.; D];
+        for k in 0..D {
+            let p = start + k * z;
+            a[k] = component(c.format, data.get(p..p + z).context("component range")?)?;
+        }
+        v.push(a);
+    }
+    Ok(Some(v))
+}
+
+/// Return exact authored 2D coordinates, never a copy of another UV set.
+/// Unity's TexCoord0..7 are channel slots 4..11 in this supported layout.
+pub fn uv_layer(m: &MeshPrefix<'_>, data: &[u8], layer: usize) -> Result<Option<Vec<[f32; 2]>>> {
+    ensure!(layer < 8, "UV layer outside 0..8");
+    let (off, stride) = layout(m, data)?;
+    if let Some(c) = m.channels.get(4 + layer) {
+        ensure!(matches!(c.dimension & 15, 0 | 2), "expected 2D UV channel");
+    }
+    channel::<2>(m, data, &off, &stride, 4 + layer, m.vertex_count as usize)
+}
+
+pub fn decode(m: &MeshPrefix<'_>, data: &[u8]) -> Result<Geometry> {
+    let n = m.vertex_count as usize;
+    let (off, stride) = layout(m, data)?;
     let positions = channel::<3>(m, data, &off, &stride, 0, n)?.context("missing positions")?;
     let normals = channel::<3>(m, data, &off, &stride, 1, n)?;
     let uv = channel::<2>(m, data, &off, &stride, 4, n)?;
@@ -243,5 +261,44 @@ mod tests {
         assert_eq!(g.positions[1], [4., 5., 6.]);
         assert_eq!(g.groups[0], vec![[0, 1, 2]]);
         assert!(decode(&m, &data[..10]).is_err());
+    }
+
+    #[test]
+    fn secondary_uv_is_optional_and_uses_aligned_vertex_stream() {
+        let blank = Channel {
+            stream: 0,
+            offset: 0,
+            format: 0,
+            dimension: 0,
+        };
+        let mut m = MeshPrefix {
+            name: "UV",
+            submeshes: vec![],
+            index_format: 0,
+            indices: &[],
+            vertex_count: 1,
+            channels: vec![blank; 6],
+            vertex_data: &[],
+            tail_offset: 0,
+            compression: 0,
+        };
+        m.channels[0].dimension = 3;
+        m.channels[5] = Channel {
+            stream: 1,
+            offset: 0,
+            format: 1,
+            dimension: 2,
+        };
+        let mut data = vec![0; 16]; // position plus alignment, *not* UV0
+        data.extend([0x00, 0x3c, 0x00, 0xb8]);
+        assert_eq!(uv_layer(&m, &data, 1).unwrap(), Some(vec![[1., -0.5]]));
+        assert!(uv_layer(&m, &data, 0).unwrap().is_none());
+        assert!(uv_layer(&m, &data, 2).unwrap().is_none());
+        assert!(uv_layer(&m, &data, 8).is_err());
+        assert!(uv_layer(&m, &data[..19], 1).is_err());
+        data[17] = 0x7c;
+        assert!(uv_layer(&m, &data, 1).is_err());
+        m.channels[5].dimension = 1;
+        assert!(uv_layer(&m, &data, 1).is_err());
     }
 }

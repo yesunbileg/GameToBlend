@@ -1,13 +1,17 @@
 //! Read the pinned player's files directly. No player, editor, export or disk cache.
+mod census;
 mod graph;
 mod http;
 pub(crate) mod offline;
 pub(crate) mod skin_source;
-mod scene;
+pub(crate) mod rig_source;
+pub(crate) mod scene;
 pub(crate) mod static_packet;
 pub(crate) mod static_worker;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod texture_inventory;
 
 use crate::{extract_native, recover_audio};
 use anyhow::{ensure, Context, Result};
@@ -26,7 +30,7 @@ use std::{
     path::{Component, Path},
 };
 
-const GAME: &str = "wz2";
+pub(crate) const GAME: &str = "wz2";
 const CAP: usize = 512 * 1024 * 1024;
 type Object = (usize, i64);
 
@@ -83,7 +87,7 @@ struct Library {
     counts: BTreeMap<&'static str, usize>,
 }
 
-fn asset_id(key: &AssetKey, media: Option<u32>) -> String {
+pub(crate) fn asset_id(key: &AssetKey, media: Option<u32>) -> String {
     sha256_bytes(&serde_json::to_vec(&(key, media)).expect("serializable asset identity"))
 }
 
@@ -106,7 +110,7 @@ fn verified(root: &Path, relative: &str, size: u64, sha: &str) -> Result<Vec<u8>
     Ok(data)
 }
 
-fn selected(p: &str) -> bool {
+pub(crate) fn selected(p: &str) -> bool {
     p.starts_with("mognol/")
         && ((p.starts_with("mognol/StreamingAssets/Standalone/Bundles/")
             && !p.ends_with(".manifest"))

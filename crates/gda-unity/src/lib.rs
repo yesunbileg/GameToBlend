@@ -1,6 +1,7 @@
 // Implementation modules accepted after focused verification.
 pub mod container;
 pub mod decode;
+pub mod exr;
 pub mod external;
 pub mod geometry;
 pub mod lz4;

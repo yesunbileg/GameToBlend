@@ -2,7 +2,7 @@
 import argparse
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import file_digest, sha256
 import json
 import os
@@ -22,6 +22,11 @@ PRIVACY = Path(__file__).resolve().parents[1] / "worm_pilot"
 HEX = re.compile("[0-9a-f]{64}")
 IDS = ("owner_id", "renderer_id", "mesh_id", "material_id", "texture_id")
 VISUAL = IDS[2:]
+DOTS_IDS = ("source_sha256", "dependency_sha256", "shader_id", "shader_sha256", "slot")
+ROOT = ADAPTERS.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from game_direct_api import dots
 LIMIT_BYTES = 1 << 20
 
 
@@ -41,6 +46,31 @@ def hash_id(value):
 
 def encode(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+
+
+def _variant(row, build):
+    if "dependency_sha256" not in row:
+        require(not ({"emission_texture_id", "shader_id", "dependencies", "slot"} & row.keys()),
+                "legacy variant cannot declare a second material profile")
+        return IDS, ["gdatb-static-object-local-v1", build, *(row[k] for k in VISUAL)]
+    ids = IDS + DOTS_IDS
+    roles = ["mesh_id", "material_id", "shader_id", "texture_id"]
+    if "emission_texture_id" in row:
+        ids += ("emission_texture_id",)
+        roles.append("emission_texture_id")
+        require(row["emission_texture_id"] != row["texture_id"], "aliased emission")
+    require(type(row["slot"]) is int and row["slot"] == 0, "single slot required")
+    refs = row["dependencies"]
+    require([ref[0] for ref in refs] == roles and all(
+            len(ref) == 4 and ref[1] == row[ref[0]] and all(map(hash_id, ref[1:])) for ref in refs)
+            and refs[2][3] == row["shader_sha256"]
+            and sha256(encode(["gdatb-slot-v1", 0, refs])[:-1]).hexdigest() == row["dependency_sha256"],
+            "dependency changed")
+    scope = dict(game_id="wz2", build_id=build, source_sha256=row["source_sha256"], member=row["scene"])
+    for item in ("owner", "renderer"):
+        require(dots.asset_id(dict(scope, path_id=row[item+"_path_id"])) == row[item+"_id"],
+                "placement source mismatch")
+    return ids, ["gdatb-static-object-local-v2", build, row["dependency_sha256"]]
 
 
 def plan(rows, expected, build, require_claims=False):
@@ -65,13 +95,14 @@ def plan(rows, expected, build, require_claims=False):
             require(isinstance(row.get("reason"), str) and row["reason"], "classified source HOLD")
             continue
         require(state == "CANDIDATE" and all(hash_id(row.get(k)) for k in IDS), "invalid case IDs")
-        key = tuple(row[k] for k in VISUAL)
-        variant = sha256(encode(["gdatb-static-object-local-v1", build, *key])[:-1]).hexdigest()
+        fields, payload = _variant(row, build)
+        variant = sha256(encode(payload)[:-1]).hexdigest()
+        key = variant
         if require_claims:
             rep_claim = row.get("representative_owner_id")
             require(row.get("variant_id") == variant and hash_id(rep_claim), "census variant identity")
             claims.setdefault(key, set()).add(rep_claim)
-        rep = {k: row[k] for k in IDS}
+        rep = {k: row[k] for k in fields}
         current = variants.get(key)
         if current is None:
             variants[key] = dict(rep, instances=1, variant_id=variant)
@@ -114,13 +145,13 @@ def rows(path):
     with path.open("rb") as src:
         while raw := src.readline(LIMIT_BYTES + 1):
             require(raw.endswith(b"\n") and len(raw) <= LIMIT_BYTES, "bounded census rows")
-            yield json.loads(raw)
+            yield dots.loads(raw)
 
 
 def load(path):
     require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= LIMIT_BYTES,
             "bounded regular JSON")
-    return json.loads(path.read_bytes())
+    return dots.loads(path.read_bytes())
 
 
 def catalog(path, expected):
@@ -136,26 +167,48 @@ def catalog(path, expected):
 
 
 class NativeWorker:
-    def __init__(self, binary, source, packets, log):
-        self.process = subprocess.Popen([binary, "static-worker", source, packets], stdin=subprocess.PIPE,
+    def __init__(self, binary, source, packets, log, *, census=False):
+        cmd = [binary, "static-worker", source, packets]
+        if census:
+            cmd.append("--census")
+        self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=log, bufsize=0)
-        self.buffer = b""
+        self.buffer = bytearray()
         self.seq = 0
 
-    def line(self, timeout):
+    def page(self, endpoint, query, timeout):
+        request = encode(dict(endpoint=endpoint, query=query))
+        require(len(request) <= 8192 and self.process.stdin.write(request) == len(request),
+                "short or oversized native page request")
+        reply = self.line(timeout, (32 << 20) + 1024)
+        require(type(reply.get("code")) is int and set(reply) == {"code", "data"},
+                "invalid native page")
+        if reply["code"] in (400, 404, 422) and reply["data"] is None:
+            from adapters.blender.batch_census import PageUnavailable
+            raise PageUnavailable()
+        require(reply["code"] == 200 and type(reply["data"]) in (dict, list), "native census failed")
+        return reply["data"]
+
+    def finish_census(self):
+        request = encode(dict(finish=True))
+        require(self.process.stdin.write(request) == len(request), "native census termination failed")
+
+    def line(self, timeout, limit=1 << 17):
         fd = self.process.stdout.fileno()
         deadline = time.monotonic() + timeout
-        while b"\n" not in self.buffer:
+        offset = 0
+        while self.buffer.find(b"\n", offset) < 0:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([fd], [], [], left)[0]:
                 raise TimeoutError("native worker timed out")
             data = os.read(fd, 16384)
             if not data:
                 raise EOFError("native worker ended")
-            self.buffer += data
-            require(len(self.buffer) <= 1 << 17, "oversized native response")
+            offset = len(self.buffer)
+            self.buffer.extend(data)
+            require(len(self.buffer) <= limit, "oversized native response")
         line, self.buffer = self.buffer.split(b"\n", 1)
-        reply = json.loads(line)
+        reply = dots.loads(line)
         require(isinstance(reply, dict), "native response object")
         return reply
 
@@ -228,7 +281,8 @@ def blender_call(blender, script, args, temp, log, deadline, observe=None):
             return data
 
 
-def verify_build(blender, case, native_reply, packet, final, temp, log, deadline, observe=None):
+def verify_build(blender, case, native_reply, packet, final, temp, log, deadline, observe=None,
+                 *, cache=None):
     if str(ADAPTERS) not in sys.path:
         sys.path.insert(0, str(ADAPTERS))
     if str(PRIVACY) not in sys.path:
@@ -240,12 +294,31 @@ def verify_build(blender, case, native_reply, packet, final, temp, log, deadline
     doc = checked["manifest"]
     h = digest(packet / "manifest.json")
     ids = tuple(k for k in IDS if k != "material_id")
+    dual = "emission_texture_id" in case
+    require(("emission_texture_id" in doc) == dual == ("emission_texture_id" in native_reply),
+            "wrong texture profile in native packet")
+    if dual:
+        ids += ("emission_texture_id",)
+    if "dependency_sha256" in case:
+        from adapters.blender.batch_census import instance_row
+        selection = checked["selection"]
+        current = instance_row(doc, selection["root"]["member"], 0, selection, profile="expanded")
+        require(current["status"] == "CANDIDATE" and all(current[k] == case[k] for k in DOTS_IDS),
+                "source dependencies do not match census")
     require(native_reply["runtime_verified"] is False and native_reply["manifest_sha256"] == h
             and all(case[k] == doc[k] == native_reply[k] for k in ids)
             and checked["authored"]["slots"][0]["material_id"] == case["material_id"],
             "packet provenance or exact material identity")
     asset, receipt, color = (final / k for k in ("asset.blend", "receipt.json", "rgb.json"))
-    blender_call(blender, "preview_static.py", ("export", packet, asset), temp, log, deadline, observe)
+    extra = {}
+    if cache is not None:
+        from resume import cache_key
+        require(cache.recipe["build"] == doc["build"], "packet belongs to another build")
+        extra.update(cache_key=cache_key(case, h, cache.recipe), cache=cache.restore(case, h, asset))
+    # A hit only saves the export. Verification, independent RGB/emission,
+    # packed images and privacy proof are mandatory on every fresh copy.
+    if extra.get("cache") != "hit":
+        blender_call(blender, "preview_static.py", ("export", packet, asset), temp, log, deadline, observe)
     blender_call(blender, "preview_static.py", ("verify", packet, asset, receipt), temp, log, deadline, observe)
     proof = load(receipt)
     saved = digest(asset)
@@ -262,7 +335,11 @@ def verify_build(blender, case, native_reply, packet, final, temp, log, deadline
     data = blender_call(blender, "verify_swatches.py", (packet, asset), temp, log, deadline, observe)
     matches = [line.split(b" ", 1)[1] for line in data.splitlines() if line.startswith(b"CPU_SWATCH_PASS ")]
     require(len(matches) == 1, "independent CPU color evidence missing")
-    rgb = json.loads(matches[0])
+    from qa_auto_ledger import emission
+    rgb = dots.loads(matches[0])
+    if dual:
+        extra["packed_emission_sha256"] = doc["files"]["emission.png"]
+    emission(dict(case, packed_texture_sha256=doc["files"]["texture.png"], **extra), proof, rgb)
     require(rgb.get("blend_sha256") == saved == digest(asset)
             and rgb.get("uv_centroids") == proof["triangles"] and rgb.get("backface_culled") is True
             and type(rgb.get("max_linear_rgb_error")) in (int, float)
@@ -278,30 +355,38 @@ def verify_build(blender, case, native_reply, packet, final, temp, log, deadline
                 bytes=sum(p.stat().st_size for p in final.iterdir()), vertices=proof["vertices"],
                 triangles=proof["triangles"], name=checked["geometry"]["name"],
                 native_manifest_sha256=h, packed_texture_sha256=doc["files"]["texture.png"],
-                private_path_matches=private_path_matches, ready=False, runtime_verified=False)
+                private_path_matches=private_path_matches, ready=False, runtime_verified=False, **extra)
 
 
 def reason(text):
     return text if isinstance(text, str) and re.fullmatch("[A-Za-z0-9_. :,()=-]{1,180}",text) else "native gate rejected"
 
 
-def isolated_build(blender, case, reply, packet, temp, deadline, observe):
+def isolated_build(blender, case, reply, packet, temp, deadline, observe, cache=None):
     """Workers prepare only; the coordinator is the sole publication owner."""
     final = temp / "result"
     final.mkdir(mode=0o700)
     with (temp / "blender.log").open("xb") as log:
-        return verify_build(blender, case, reply, packet, final, temp, log, deadline, observe)
+        opts = dict(cache=cache) if cache is not None else {}
+        return verify_build(blender, case, reply, packet, final, temp, log, deadline, observe, **opts)
 
 
 def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_seconds,
-               blender_workers=3):
-    started = time.monotonic()
+               blender_workers=3, *, session=None):
+    started = session.started if session else time.monotonic()
     deadline = started + max_seconds
     source = source.resolve(strict=True)
     census = census.resolve(strict=True)
     output = output.parent.resolve(strict=True) / output.name
     require(source.is_dir() and not output.is_relative_to(source)
-            and not output.is_relative_to(census) and not os.path.lexists(output), "new private run output")
+            and not output.is_relative_to(census), "new private run output")
+    if session:
+        require(output == session.output and not output.is_symlink()
+                and set(output.iterdir()) == {output / "packets", output / "concurrency.jsonl"}
+                and not (output / "packets").is_symlink() and not any((output / "packets").iterdir()),
+                "unexpected pre-existing session contents")
+    else:
+        require(not os.path.lexists(output), "new private run output")
     status = load(census / "status.json")
     summary = load(census / "summary.json")
     require(status["game"] == "wz2" and hash_id(status["build"])
@@ -322,11 +407,13 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
     require(sum(c["instances"] for c in cases) == summary["instances"]["candidates"]
             and len(cases) == summary["instances"]["unique_object_local_variants"],
             "exact census candidate denominator")
-    limits = allocation(blender_workers)
+    # Admission is measured *before* opening the (large) native index.
+    limits = session.limits if session else allocation(blender_workers)
     slots = limits["workers_effective"]
-    output.mkdir(mode=0o700)
     packets, published = output / "packets", output / "PREVIEW"
-    packets.mkdir(mode=0o700)
+    if not session:
+        output.mkdir(mode=0o700)
+        packets.mkdir(mode=0o700)
     published.mkdir(mode=0o700)
     used, attempted, tallies, errors = 0, 0, Counter(), Counter()
     interrupted_packets = set()
@@ -344,7 +431,7 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
 
     with (output / "outcome.jsonl").open("xb") as ledger, \
             (output / "private-run.log").open("xb") as log, \
-            (output / "concurrency.jsonl").open("xb") as trace:
+            (nullcontext() if session else (output / "concurrency.jsonl").open("xb")) as trace:
         def journal(case, ordinal, row):
             nonlocal ledger_broken
             require(ordinal == sum(tallies.values()), "publication order changed")
@@ -357,6 +444,9 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
             except OSError as exc:
                 ledger_broken = True
                 raise LedgerWriteError("outcome ledger append failed; run cannot be sealed") from exc
+            if session:
+                session.progress.record(result, len(cases),
+                                        previous_attempt=(result["attempted"] and session.cache.retrying(case)))
             tallies[result["status"]] += 1
             if "reason" in result:
                 errors[result["reason"]] += 1
@@ -482,8 +572,9 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
                         interrupted_packets.add(packet)
                         ready_row("ERROR", failure("staging",exc), True)
                         continue
+                    kwargs = dict(cache=session.cache) if session else {}
                     future = pool.submit(isolated_build, blender, case, reply, packet, temp, deadline,
-                                         audit.observer(ordinal))
+                                         audit.observer(ordinal), **kwargs)
                     pending.append((case, ordinal, None, future, temp, packet))
                     audit.pending(len(pending))
             finally:
@@ -492,13 +583,15 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
                 while pending and not ledger_broken:
                     collect(pending.popleft())
 
-        with Audit(trace, limits) as audit:
+        with (nullcontext(session.audit) if session else Audit(trace, limits)) as audit:
             try:
                 with ThreadPoolExecutor(max_workers=slots, thread_name_prefix="gdatb-blender") as pool:
                     named = False
                     try:
-                        with native(binary, source, packets, log) as worker:
-                            audit.native_start(worker)
+                        context = closing(session.worker) if session else native(binary, source, packets, log)
+                        with context as worker:
+                            if not session:
+                                audit.native_start(worker)
                             named = True
                             run_cases(worker, audit, pool)
                     finally:

@@ -29,16 +29,28 @@ fn run() -> Result<()> {
         Some("compare-materials") if a.len() == 2 => {
             println!("{}", backend::offline::compare_materials(Path::new(&a[1]))?);
         }
-        Some("static-worker") if a.len() == 3 => {
-            backend::static_worker::run(Path::new(&a[1]), Path::new(&a[2]))?;
+        Some("static-worker") if a.len() == 3 || (a.len() == 4 && a[3] == "--census") => {
+            backend::static_worker::run(Path::new(&a[1]), Path::new(&a[2]), a.len() == 4)?;
+        }
+        Some("static-slots") if a.len() == 5 => {
+            let packet = backend::static_packet::export_slots(Path::new(&a[1]), &a[2], &a[3], Path::new(&a[4]))?;
+            println!("{packet}");
         }
         Some("static-packet") if a.len() == 5 => {
             let packet = backend::static_packet::export(Path::new(&a[1]), &a[2], &a[3], Path::new(&a[4]))?;
             println!("{packet}");
         }
+        Some("rig-source") if a.len() == 3 => {
+            println!("{}", backend::rig_source::inspect(Path::new(&a[1]), &a[2])?);
+        }
         Some("material-source") if a.len() == 4 => {
             let slots = backend::offline::material_source(Path::new(&a[1]), &a[2], &a[3])?;
             println!("{slots}");
+        }
+        Some("scene-census") if (2..=3).contains(&a.len()) || (a.len() == 4 && a[3] == "--uv1") => {
+            let uv = a.last().is_some_and(|s| s == "--uv1");
+            let member = a.get(2).map(String::as_str).filter(|v| *v != "--uv1");
+            backend::scene::census(Path::new(&a[1]), member, uv)?;
         }
         Some("skin-source")
             if a.len() == 3 || (a.len() == 4 && a[3] == "--bits") =>
@@ -87,6 +99,9 @@ fn run() -> Result<()> {
             let n=gda_audio::verify_wav::verify(Path::new(&a[2]),&read_json(&a[1])?)?;
             println!("{}",json!({"files_verified":n}));
         }
+        Some("convert-preview") if a.len()==4=>{
+            println!("{}",serde_json::to_string_pretty(&convert_preview::convert_with_blocks(Path::new(&a[1]),Path::new(&a[2]),Some(Path::new(&a[3])))?)?);
+        }
         Some("convert-preview") if a.len()==3=>{
             println!("{}",serde_json::to_string_pretty(&convert_preview::convert(Path::new(&a[1]),Path::new(&a[2]))?)?);
         }
@@ -130,7 +145,7 @@ fn run() -> Result<()> {
             let c=Catalog::open(Path::new(&a[1]))?;
             println!("{}",json!({"unique_asset_keys":c.count()?,"types":c.summary()?}));
         }
-        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  backend SOURCE_ROOT [PORT]\n  simulate PLAN_JSON [SOURCE_ROOT]\n  inspect-events LOG SESSION GAME BUILD [SOURCE_ROOT]\n  material-source SOURCE_ROOT OWNER_ID RENDERER_ID\n  static-packet SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  skin-source SOURCE_ROOT PROFILE [--bits]\n  compare-materials SNAPSHOT_JSON\n  capture GAME BUILD ROOT SECONDS -- PROGRAM [ARGS...]\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  extract-native SOURCE_ROOT BASELINE OUTPUT\n  verify-wav MANIFEST ROOT\n  convert-preview RAW_ROOT OUTPUT\n  decode-audio RAW_ROOT OUTPUT DECODER DECODER_SHA256\n  package-textures RAW_ROOT CONVERTED OUTPUT\n  build-graph RAW_ROOT OUTPUT\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
+        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  backend SOURCE_ROOT [PORT]\n  simulate PLAN_JSON [SOURCE_ROOT]\n  inspect-events LOG SESSION GAME BUILD [SOURCE_ROOT]\n  material-source SOURCE_ROOT OWNER_ID RENDERER_ID\n  static-packet SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  static-slots SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  scene-census SOURCE_ROOT [MEMBER] [--uv1]\n  skin-source SOURCE_ROOT PROFILE [--bits]\n  compare-materials SNAPSHOT_JSON\n  capture GAME BUILD ROOT SECONDS -- PROGRAM [ARGS...]\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  extract-native SOURCE_ROOT BASELINE OUTPUT\n  verify-wav MANIFEST ROOT\n  convert-preview RAW_ROOT OUTPUT [CRUNCH_BLOCKS]\n  decode-audio RAW_ROOT OUTPUT DECODER DECODER_SHA256\n  package-textures RAW_ROOT CONVERTED OUTPUT\n  build-graph RAW_ROOT OUTPUT\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
         _=>bail!("invalid command; use --help"),
     }
     Ok(())

@@ -11,6 +11,9 @@ pub struct Texture<'a> {
     pub image_count: i32,
     pub dimension: i32,
     pub color_space: i32,
+    pub filter_mode: i32,
+    pub wrap_u: i32,
+    pub wrap_v: i32,
     pub inline: &'a [u8],
     pub stream_offset: u32,
     pub stream_size: u32,
@@ -128,9 +131,13 @@ pub fn parse(raw: &[u8]) -> Result<Texture<'_>> {
     let image_count = r.read_i32().context("failed to read imageCount")?;
     let dimension = r.read_i32().context("failed to read textureDimension")?;
 
-    let _texture_settings = r
-        .take(24)
-        .context("failed to read 24-byte texture settings")?;
+    // Unity 2019.4 GLTextureSettings: filter, anisotropy, mip bias, U/V/W.
+    // Retain unknown codes for inspection; only a reviewed sampler may render.
+    let filter_mode = r.read_i32().context("texture filter mode")?;
+    r.take(8).context("texture anisotropy/mip bias")?;
+    let wrap_u = r.read_i32().context("wrap U")?;
+    let wrap_v = r.read_i32().context("wrap V")?;
+    r.take(4).context("wrap W")?;
 
     let _lightmap_format = r.read_i32().context("failed to read lightmapFormat")?;
     let color_space = r.read_i32().context("failed to read colorSpace")?;
@@ -181,6 +188,9 @@ pub fn parse(raw: &[u8]) -> Result<Texture<'_>> {
         image_count,
         dimension,
         color_space,
+        filter_mode,
+        wrap_u,
+        wrap_v,
         inline,
         stream_offset,
         stream_size,
@@ -389,6 +399,22 @@ mod tests {
         assert_eq!(tex.stream_offset, 4096);
         assert_eq!(tex.stream_size, 1048576);
         assert_eq!(tex.stream_path, "sharedassets0.resource");
+    }
+
+    #[test]
+    fn sampler_is_read_from_its_own_ordered_fields() {
+        let mut b = Builder::new();
+        let mut settings = [0u8; 24];
+        for (i, n) in [2i32, 8, 0x3e800000, 1, 0, 2].iter().enumerate() {
+            settings[i * 4..i * 4 + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        b.push_header_up_to_data(
+            "Sampler", -1, false, 1, 1, 4, 4, 1, [false; 4], 0, 1, 2, settings, 6, 1,
+        );
+        b.push_data_and_stream(&[1, 2, 3, 4], 0, 0, "");
+        let raw = b.build();
+        let t = parse(&raw).unwrap();
+        assert_eq!((t.filter_mode, t.wrap_u, t.wrap_v), (2, 1, 0));
     }
 
     #[test]

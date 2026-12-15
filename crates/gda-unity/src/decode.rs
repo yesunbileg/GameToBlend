@@ -7,35 +7,83 @@ const MAX_RGBA_BYTES: usize = 256 * 1024 * 1024;
 /// Validate the entire serialized texture before decoding the top level.
 /// The smaller mips are never a substitute for a missing or damaged base.
 pub fn texture_rgba(t: &Texture<'_>, data: &[u8]) -> Result<Vec<u8>> {
+    texture_layout(t, data)?;
+    rgba(t.width, t.height, t.format, data)
+}
+
+/// Declared mip levels are a contract, not a hint. Never stop checking at mip 0:
+/// Blender may choose a different level. Rows remain in Unity storage order.
+pub fn texture_layout(t: &Texture<'_>, data: &[u8]) -> Result<Vec<usize>> {
     ensure!(
         t.image_count == 1 && t.dimension == 2,
         "expected a single Texture2D"
     );
-    ensure!(t.width > 0 && t.height > 0, "empty texture");
     ensure!(
         t.complete_image_size as usize == data.len(),
         "completeImageSize mismatch"
     );
-    let levels = u32::try_from(t.mips).context("negative mip count")?;
+    if t.stream_size != 0 {
+        ensure!(
+            !t.stream_path.is_empty()
+                && t.stream_size as usize == data.len()
+                && t.inline.is_empty(),
+            "invalid texture stream"
+        );
+    } else {
+        ensure!(
+            t.stream_path.is_empty() && t.stream_offset == 0 && t.inline == data,
+            "invalid inline texture"
+        );
+    }
+    mip_layout(t.width, t.height, t.mips, t.format, data)
+}
+
+pub(crate) fn mip_layout(
+    width: u32,
+    height: u32,
+    mips: i32,
+    format: i32,
+    data: &[u8],
+) -> Result<Vec<usize>> {
     ensure!(
-        (1..=t.width.max(t.height).ilog2() + 1).contains(&levels),
+        width > 0 && height > 0 && width <= MAX_DIMENSION && height <= MAX_DIMENSION,
+        "unsupported dimensions"
+    );
+    let levels = u32::try_from(mips).context("negative mip count")?;
+    ensure!(
+        (1..=width.max(height).ilog2() + 1).contains(&levels),
         "invalid mip count"
     );
+    let mut sizes = Vec::with_capacity(levels as usize);
     let mut expected = 0usize;
     for level in 0..levels {
-        let w = (t.width >> level).max(1) as usize;
-        let h = (t.height >> level).max(1) as usize;
-        let len = base_mip_byte_len(w, h, t.format)?;
+        let w = (width >> level).max(1) as usize;
+        let h = (height >> level).max(1) as usize;
+        let len = base_mip_byte_len(w, h, format)?;
         expected = expected
             .checked_add(len)
             .context("mip chain size overflow")?;
+        sizes.push(len);
     }
-    ensure!(expected == data.len(), "mip chain size mismatch");
-    if t.format == 25 && levels > 1 {
-        let base = base_mip_byte_len(t.width as usize, t.height as usize, t.format)?;
-        validate_bc7_modes(&data[base..])?;
+    ensure!(
+        expected == data.len(),
+        "mip chain size mismatch: expected {expected}, got {}",
+        data.len()
+    );
+    match format {
+        // Four reserved 5-bit BC6H mode prefixes otherwise decode as black.
+        24 => ensure!(
+            data.chunks_exact(16).all(|b| b[0] & 0b10011 != 0b10011),
+            "reserved BC6H mode"
+        ),
+        25 => validate_bc7_modes(data)?,
+        17 => ensure!(
+            data.chunks_exact(2).all(|h| h[1] & 0x7c != 0x7c),
+            "nonfinite RGBAHalf sample"
+        ),
+        _ => {}
     }
-    rgba(t.width, t.height, t.format, data)
+    Ok(sizes)
 }
 
 /// Decodes Unity texture base-mip bytes into tightly packed RGBA8 bytes.
@@ -74,6 +122,7 @@ pub fn rgba(width: u32, height: u32, format: i32, data: &[u8]) -> Result<Vec<u8>
         bail!("decoded RGBA size {rgba_len} exceeds maximum {MAX_RGBA_BYTES} bytes");
     }
 
+    ensure!(!matches!(format, 17 | 24), "HDR requires EXR, not RGBA8");
     let base_len = base_mip_byte_len(w, h, format)?;
     if data.len() < base_len {
         bail!(
@@ -105,6 +154,9 @@ fn base_mip_byte_len(width: usize, height: usize, format: i32) -> Result<usize> 
         1 => Ok(pixels),
         3 => pixels.checked_mul(3).context("RGB24 byte length overflow"),
         4 => pixels.checked_mul(4).context("RGBA32 byte length overflow"),
+        17 => pixels
+            .checked_mul(8)
+            .context("RGBAHalf byte length overflow"),
         10 | 26 => {
             let (bx, by) = block_dims(width, height);
             let blocks = bx.checked_mul(by).context("block count overflow")?;
@@ -112,7 +164,7 @@ fn base_mip_byte_len(width: usize, height: usize, format: i32) -> Result<usize> 
                 .checked_mul(8)
                 .context("8-byte block buffer overflow")
         }
-        12 | 25 | 27 => {
+        12 | 24 | 25 | 27 => {
             let (bx, by) = block_dims(width, height);
             let blocks = bx.checked_mul(by).context("block count overflow")?;
             blocks

@@ -15,6 +15,7 @@ CHILD_RSS_BYTES = 1280 * MIB
 AGGREGATE_RSS_BYTES = 5120 * MIB
 RSS_POLL_SECONDS = 0.05
 NATIVE_AND_HOST_RESERVE_MIB = 2048
+FROZEN_HOST_RESERVE_MIB = 1024
 SLOT_RESERVE_MIB = 768
 BASE_DISK_RESERVE_BYTES = 512 * MIB
 
@@ -31,6 +32,16 @@ def _kib(path, key):
 
 
 def allocation(requested):
+    """Production: admit only when there is room for the resident native index."""
+    return _allocation(requested, NATIVE_AND_HOST_RESERVE_MIB)
+
+
+def frozen_packet_allocation(requested):
+    """Packet-only benchmark after the native process exited. Never for export."""
+    return _allocation(requested, FROZEN_HOST_RESERVE_MIB)
+
+
+def _allocation(requested, reserve_mib):
     """Admission bound; actual sampled RSS limits remain active during the run."""
     if type(requested) is not int or not 1 <= requested <= 4:
         raise ValueError("expected one to four Blender workers")
@@ -38,7 +49,7 @@ def allocation(requested):
     if available is None:
         raise OSError("Linux available RAM could not be observed")
     affinity = len(os.sched_getaffinity(0))
-    capacity = (available // 1024 - NATIVE_AND_HOST_RESERVE_MIB) // SLOT_RESERVE_MIB
+    capacity = (available // 1024 - reserve_mib) // SLOT_RESERVE_MIB
     effective = min(requested, affinity, capacity)
     if effective < 1:
         raise OSError("insufficient observed RAM for native index plus Blender")

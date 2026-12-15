@@ -1,5 +1,7 @@
 //! Small, source-bound bridge from one unbatched scene renderer to Blender.
 //! Geometry is object-local. This is not shader, hierarchy or gameplay parity.
+mod ordered;
+
 use super::{Library, GAME};
 use anyhow::{ensure, Context, Result};
 use gda_core::{sha256_bytes, valid_sha};
@@ -159,6 +161,20 @@ fn selection_checks(s: &Value, renderer: &str) -> Result<()> {
 }
 
 pub(crate) fn export(root: &Path, owner: &str, renderer: &str, dir: &Path) -> Result<Value> {
+    export_profile(root, owner, renderer, dir, false)
+}
+
+pub(crate) fn export_slots(root: &Path, owner: &str, renderer: &str, dir: &Path) -> Result<Value> {
+    export_profile(root, owner, renderer, dir, true)
+}
+
+fn export_profile(
+    root: &Path,
+    owner: &str,
+    renderer: &str,
+    dir: &Path,
+    typed: bool,
+) -> Result<Value> {
     ensure!(
         valid_sha(owner) && valid_sha(renderer),
         "expected exact owner and renderer IDs"
@@ -166,12 +182,16 @@ pub(crate) fn export(root: &Path, owner: &str, renderer: &str, dir: &Path) -> Re
     let root = root.canonicalize()?;
     let out = destination(&root, dir)?;
     let lib = Library::open(&root)?;
-    prepare(&lib, owner, renderer)?.publish(&out)
+    prepare_profile(&lib, owner, renderer, typed)?.publish(&out)
 }
 
 /// Complete a validated source packet in memory before doing any output I/O.
 /// This is the unchanged single-packet source gate, also used by the resident worker.
 pub(super) fn prepare(lib: &Library, owner: &str, renderer: &str) -> Result<Packet> {
+    prepare_profile(lib, owner, renderer, false)
+}
+
+fn prepare_profile(lib: &Library, owner: &str, renderer: &str, typed: bool) -> Result<Packet> {
     ensure!(
         valid_sha(owner) && valid_sha(renderer),
         "expected exact owner and renderer IDs"
@@ -182,6 +202,38 @@ pub(super) fn prepare(lib: &Library, owner: &str, renderer: &str) -> Result<Pack
     let authored =
         authored_slots(&selection, GAME, &lib.build, renderer).map_err(anyhow::Error::msg)?;
     let slots = authored["slots"].as_array().context("no slots")?;
+    ensure!(
+        (1..=32).contains(&slots.len()),
+        "invalid or excessive material slots"
+    );
+    ensure!(typed || slots.len() == 1, "requires one material slot");
+    let mid = mesh_id(&selection)?;
+    let geo = lib.asset(mid).context("unknown mesh")?;
+    ensure!(geo.category == "mesh", "expected an authored Mesh");
+    let m = mesh::parse(lib.raw(geo)?)?;
+    let tail = mesh_tail::parse(lib.raw(geo)?, m.tail_offset)?;
+    ensure!(
+        tail.packed_counts.iter().all(|&n| n == 0),
+        "packed geometry is unsupported"
+    );
+    let vertices = lib.payload(geo)?;
+    let geometry = geometry::decode(&m, vertices)?;
+    ensure!(
+        geometry.groups.len() == slots.len()
+            && geometry.groups.iter().all(|g| !g.is_empty())
+            && geometry.normals.is_some()
+            && geometry.uv.is_some(),
+        "one nonempty submesh per slot, normals and UV0 required"
+    );
+    let mut obj = Vec::new();
+    geometry::obj(&geometry, &mut obj)?;
+    if typed {
+        let summary = json!({"vertices":geometry.positions.len(),
+            "triangles":geometry.groups.iter().map(Vec::len).sum::<usize>(),
+            "submeshes":geometry.groups.len(),"uv0":true,"normals":true,
+            "source":lib.files[geo.member].identity.source,"payload_sha256":sha256_bytes(vertices)});
+        return ordered::packet(lib, &selection, &authored, summary, obj);
+    }
     ensure!(
         slots.len() == 1 && slots[0]["slot"] == 0,
         "requires one material slot"
@@ -196,23 +248,6 @@ pub(super) fn prepare(lib: &Library, owner: &str, renderer: &str) -> Result<Pack
         );
     }
     let (tid, emission) = texture_ids(slot, core)?;
-    let mid = mesh_id(&selection)?;
-    let geo = lib.asset(mid).context("unknown mesh")?;
-    ensure!(geo.category == "mesh", "expected an authored Mesh");
-    let m = mesh::parse(lib.raw(geo)?)?;
-    let tail = mesh_tail::parse(lib.raw(geo)?, m.tail_offset)?;
-    ensure!(
-        tail.packed_counts.iter().all(|&n| n == 0),
-        "packed geometry is unsupported"
-    );
-    let vertices = lib.payload(geo)?;
-    let geometry = geometry::decode(&m, vertices)?;
-    ensure!(
-        geometry.groups.len() == 1 && geometry.normals.is_some() && geometry.uv.is_some(),
-        "one submesh with normals and UV0 required"
-    );
-    let mut obj = Vec::new();
-    geometry::obj(&geometry, &mut obj)?;
     let (texture, png) = texture_png(lib, tid)?;
     let mut manifest = json!({
         "schema":"gdatb.static.v1","game":GAME,"build":lib.build,
@@ -248,11 +283,15 @@ pub(super) fn prepare(lib: &Library, owner: &str, renderer: &str) -> Result<Pack
     }
     // The manifest is always the last write.
     files.push(("manifest.json", report));
+    let files = files
+        .into_iter()
+        .map(|(name, data)| (name.to_owned(), data))
+        .collect();
     Ok(Packet { files, receipt })
 }
 
 pub(super) struct Packet {
-    files: Vec<(&'static str, Vec<u8>)>,
+    files: Vec<(String, Vec<u8>)>,
     receipt: Value,
 }
 
@@ -264,7 +303,7 @@ impl Packet {
         fs::create_dir(out).context("create exclusive packet directory")?;
         let mut made = Vec::with_capacity(self.files.len());
         for (name, bytes) in self.files {
-            if let Err(e) = write_new(&out.join(name), &bytes) {
+            if let Err(e) = write_new(&out.join(&name), &bytes) {
                 // Only files created by this attempt, never recursive removal.
                 // If rollback itself fails, no success receipt is emitted.
                 for file in made {
@@ -280,6 +319,7 @@ impl Packet {
 }
 #[cfg(test)]
 mod tests {
+    use super::ordered::{reviewed_roles, sampler, DIFFUSE_SHADER, NOFOG_MATERIAL, NOFOG_SHADER};
     use super::*;
 
     #[test]
@@ -356,5 +396,52 @@ mod tests {
         assert!(destination(&current, &not_dir).is_err());
         assert!(destination(&current, &current.join("new_output")).is_err());
         assert!(destination(&current, &current).is_err());
+    }
+
+    #[test]
+    fn test_strict_sampler_transport() {
+        assert_eq!(sampler(1, 0, 0).unwrap(), "repeat");
+        assert_eq!(sampler(2, 1, 1).unwrap(), "clamp");
+        for (mode, u, v) in [(0, 1, 1), (1, 0, 1), (1, 2, 2), (1, -1, -1), (8, 1, 1)] {
+            assert!(sampler(mode, u, v).is_err());
+        }
+    }
+
+    #[test]
+    fn material_identity_not_just_keyword() {
+        assert!(reviewed_roles(NOFOG_SHADER, NOFOG_MATERIAL).is_ok());
+        assert!(reviewed_roles(CORE_SHADER, CORE_MATERIAL).is_ok());
+        assert!(reviewed_roles(DIFFUSE_SHADER, &"a".repeat(64)).is_ok());
+        assert!(reviewed_roles(CORE_SHADER, NOFOG_MATERIAL).is_err());
+        assert!(reviewed_roles(NOFOG_SHADER, CORE_MATERIAL).is_err());
+        assert!(reviewed_roles("Custom/Standalone/WzDiffuse", CORE_MATERIAL).is_err());
+    }
+
+    #[test]
+    fn material_profile_requires_reviewed_properties() {
+        let mut meta = json!({
+            "keywords":"", "render_queue":-1, "disabled_passes":[],
+            "colors":{"_StandaloneColor":[0.8,0.56,1.0,1.0]}
+        });
+        assert!(!ordered::review(&meta, DIFFUSE_SHADER, &"1".repeat(64)).unwrap());
+        meta["keywords"] = json!("_ALPHATEST_ON");
+        assert!(ordered::review(&meta, DIFFUSE_SHADER, &"1".repeat(64)).is_err());
+        meta["keywords"] = json!(reviewed_roles(NOFOG_SHADER, NOFOG_MATERIAL).unwrap().0);
+        meta["colors"]["_EmisColor"] = json!([1.0, 1.0, 1.0, 1.0]);
+        meta["floats"] = json!({"_EmissiveIntensity":6.0});
+        assert!(ordered::review(&meta, NOFOG_SHADER, NOFOG_MATERIAL).unwrap());
+        meta["floats"]["_EmissiveIntensity"] = json!(1.8);
+        assert!(ordered::review(&meta, NOFOG_SHADER, NOFOG_MATERIAL).is_err());
+        meta["floats"]["_EmissiveIntensity"] = json!(6.0);
+        meta["disabled_passes"] = json!(["FORWARDBASE"]);
+        assert!(ordered::review(&meta, NOFOG_SHADER, NOFOG_MATERIAL).is_err());
+    }
+
+    #[test]
+    fn profile_rejects_preexisting_output_before_reading_source() {
+        let current = std::env::current_dir().unwrap();
+        let file = current.join("Cargo.toml");
+        let id = "a".repeat(64);
+        assert!(export_slots(&current, &id, &id, &file).is_err());
     }
 }

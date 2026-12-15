@@ -124,3 +124,6 @@ impl Library {
         Ok(json!({"active_in_hierarchy":active,"parents":chain}))
     }
 }
+
+mod census;
+pub(crate) use census::census;

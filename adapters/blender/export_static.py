@@ -7,6 +7,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -15,9 +16,9 @@ import sys
 import tempfile
 
 if __package__:
-    from .proof_static import CORE_SCHEMA, EMISSION_PROPERTY, check_packet, emission_strength
+    from .proof_static import AO_SHADER, CORE_SCHEMA, EMISSION_PROPERTY, NOFOG_SHADER, SLOT_PROFILE, check_packet, emission_strength
 else:
-    from proof_static import CORE_SCHEMA, EMISSION_PROPERTY, check_packet, emission_strength
+    from proof_static import AO_SHADER, CORE_SCHEMA, EMISSION_PROPERTY, NOFOG_SHADER, SLOT_PROFILE, check_packet, emission_strength
 
 
 def require(condition, label):
@@ -52,27 +53,96 @@ def publish(fresh, destination):
 def check_shader_proof(packet, material):
     # check_packet pinned the actual serialized Shader digest and source links.
     # Bind the *receipt* to that shader, texture, and exact renderer tint too.
+    m = packet["manifest"]
+    if m.get("profile") == SLOT_PROFILE:
+        require(material.get("mapping") == SLOT_PROFILE and isinstance(material.get("slots"), list),
+                "missing indexed shader proof")
+        for i, (slot, doc, result) in enumerate(zip(packet["authored"]["slots"], m["slots"],
+                                                    material["slots"], strict=True)):
+            require(type(result.get("slot")) is int and result["slot"] == i, "wrong slot proof")
+            _check_one(slot, doc, result, doc["shader_sha256"])
+            for role in ("texture", "emission", "ao"):
+                if role not in doc:
+                    continue
+                record = result if role == "texture" else result[role]
+                require(all(record.get(k) == doc[role][k] for k in
+                            ("sampler", "scale", "offset", "orientation")), "wrong sampler proof")
+        return
     slot = packet["authored"]["slots"][0]
     shader = next(n for n in packet["selection"]["linked"] if n["id"] == slot["shader_id"])
+    _check_one(slot, m, material, shader["sha256"])
+
+
+def _check_one(slot, doc, material, shader_sha):
     tint = next(c["rgba"] for c in slot["colors"] if c["property"] == "_StandaloneColor")
-    doc = packet["manifest"]
     core = doc["schema"] == CORE_SCHEMA
     expected = {
         "material_id": slot["material_id"], "texture_id": doc["texture_id"],
-        "shader_sha256": shader["sha256"], "property": "_MainTex",
-        "mapping": "wzcorewar-forward-v1" if core else "wzdiffuse-v1",
+        "shader_sha256": shader_sha, "property": "_MainTex",
+        "packed_sha256": doc["files"][doc.get("texture_file", "texture.png")],
+        "color_space": "sRGB" if doc["texture"]["color_space"] else "Non-Color",
+        "width": doc["texture"]["width"], "height": doc["texture"]["height"],
+        "mapping": ("wzcorewar-ao-v1" if shader_sha == AO_SHADER else
+                    "wzcorewar-nofog-v1" if shader_sha == NOFOG_SHADER else
+                    "wzcorewar-forward-v1" if core else "wzdiffuse-v1"),
         "tint_property": "_StandaloneColor", "tint": tint[:3] + [1.0], "cull": "Back",
     }
     require(("emission" in material) == core, "unexpected emission proof")
     if core:
         expected["emission"] = dict(
-            texture_id=doc["emission_texture_id"], packed_sha256=doc["files"]["emission.png"],
+            texture_id=doc["emission_texture_id"],
+            packed_sha256=doc["files"][doc.get("emission_file", "emission.png")],
             property=EMISSION_PROPERTY, color_space="sRGB", strength=emission_strength(slot))
+        if "slot" in doc:
+            expected["emission"].update({k: doc["emission"][k] for k in
+                                         ("sampler", "orientation", "scale", "offset")})
+    require(("ao" in material) == ("ao" in doc), "unexpected AO proof")
+    if "ao" in doc:
+        expected["ao"] = dict(texture_id=doc["ao_texture_id"], packed_sha256=doc["files"][doc["ao_file"]],
+                              property="_AO", color_space="sRGB", channel="R", uv_set=1,
+                              power=doc["ao_intensity"], uv_sha256=doc["uv1_sha256"])
+        expected["ao"].update({k: doc["ao"][k] for k in ("sampler", "orientation", "scale", "offset")})
     require(all(material.get(k) == v for k, v in expected.items()),
             "inconsistent shader proof")
 
 
-def export_static(binary, blender, source, owner, renderer, output):
+def check_color_proof(packet, report, sha256):
+    """Bind the typed CPU swatches to this exact preview and each ordered slot."""
+    m = packet["manifest"]
+    rows = report["slots"]
+    require(m["profile"] == SLOT_PROFILE and report["blend_sha256"] == sha256
+            and report["backface_culled"] is True and isinstance(rows, list)
+            and len(rows) == len(m["material_ids"]) and len(rows) > 0, "missing slot color proof")
+
+    def error(v):
+        return type(v) in (int, float) and 0 <= v < 1e-5
+
+    for i, row in enumerate(rows):
+        count = row["uv_centroids"]
+        require(type(row["slot"]) is int and row["slot"] == i and row["material_id"] == m["material_ids"][i]
+                and row["backface_culled"] is True and error(row["max_linear_rgb_error"])
+                and type(count) is int and count > 0 and type(row["chromatic"]) is int
+                and 0 <= row["chromatic"] <= count, "wrong color proof")
+        require(("ao" in row) == ("ao" in m["slots"][i]), "missing or extra AO proof")
+        if "ao" in row:
+            branch = row["ao"]
+            require(branch["uv1_centroids"] == count and branch["power"] == m["slots"][i]["ao_intensity"]
+                    and branch["uv_sha256"] == m["slots"][i]["uv1_sha256"]
+                    and 0 <= branch["minimum"] <= branch["maximum"] <= 1.0, "wrong AO control")
+        require(("emission" in row) == ("emission" in m["slots"][i]), "missing or extra emission proof")
+        if "emission" in row:
+            branch = row["emission"]
+            peak = branch["control_peak"]
+            require(error(branch["max_linear_rgb_error"]) and type(peak) in (int, float)
+                    and math.isfinite(peak) and peak > 1e-5 and type(branch["nonzero_centroids"]) is int
+                    and 0 <= branch["nonzero_centroids"] <= count, "wrong emission control")
+    require(report["uv_centroids"] == m["mesh"]["triangles"] == sum(r["uv_centroids"] for r in rows)
+            and report["chromatic"] == sum(r["chromatic"] for r in rows)
+            and report["max_linear_rgb_error"] == max(r["max_linear_rgb_error"] for r in rows),
+            "inconsistent swatch totals")
+
+
+def export_static(binary, blender, source, owner, renderer, output, *, slots=False):
     source = Path(source).resolve(strict=True)
     output = Path(output)
     require(source.is_dir() and output.name not in ("", ".", ".."), "invalid paths")
@@ -88,7 +158,7 @@ def export_static(binary, blender, source, owner, renderer, output):
         final.mkdir()
         asset, receipt = final / "asset.blend", final / "receipt.json"
         result = subprocess.run(
-            [binary, "static-packet", source, owner, renderer, packet],
+            [binary, "static-slots" if slots else "static-packet", source, owner, renderer, packet],
             stdout=subprocess.PIPE, check=True, timeout=1800,
         )
         native = json.loads(result.stdout)
@@ -98,7 +168,9 @@ def export_static(binary, blender, source, owner, renderer, output):
                 and native["manifest_sha256"] == expected, "unconfirmed native packet")
         checked = check_packet(packet)
         doc = checked["manifest"]
-        ids = ("owner_id", "renderer_id", "mesh_id", "texture_id")
+        require((doc.get("profile") == SLOT_PROFILE) == slots, "unexpected packet profile")
+        ids = ("owner_id", "renderer_id", "mesh_id")
+        ids += ("material_ids", "texture_ids") if slots else ("texture_id",)
         if doc["schema"] == CORE_SCHEMA:
             ids += ("emission_texture_id",)
         require(doc["owner_id"] == owner
@@ -119,9 +191,19 @@ def export_static(binary, blender, source, owner, renderer, output):
                 and proof["checks"] == ["scripts_off_reopen", "fresh_object_append"]
                 and all(proof[k] == doc[k] for k in (*ids, "game", "build"))
                 and proof["manifest_sha256"] == expected == digest(manifest)
-                and proof["material"]["packed_sha256"] == doc["files"]["texture.png"]
                 and proof["sha256"] == digest(asset), "inconsistent Blender verification")
         check_shader_proof(checked, proof["material"])
+        if slots:
+            sampler = adapter.with_name("verify_swatches.py")
+            result = subprocess.run(cmd[:-2] + [sampler, "--", packet, asset],
+                                    stdout=subprocess.PIPE, check=True, timeout=1800)
+            evidence = [line.partition(b" ")[2] for line in result.stdout.splitlines()
+                        if line.startswith(b"CPU_SWATCH_PASS ")]
+            require(len(evidence) == 1 and proof["sha256"] == digest(asset)
+                    and digest(manifest) == expected, "missing samples or changed preview")
+            proof["swatch"] = json.loads(evidence[0])
+            check_color_proof(checked, proof["swatch"], proof["sha256"])
+            receipt.write_text(json.dumps(proof, allow_nan=False, indent=2) + "\n", encoding="utf-8")
         json.dumps(proof, allow_nan=False)
         publish(final, output)
         return proof
@@ -131,6 +213,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--binary", required=True, help="native game-direct-api executable")
     cli.add_argument("--blender", required=True, help="Blender executable")
+    cli.add_argument("--slots", action="store_true", help="typed ordered slot packet with source samplers")
     cli.add_argument("source", metavar="SOURCE_ROOT")
     cli.add_argument("owner", metavar="OWNER_ID")
     cli.add_argument("renderer", metavar="RENDERER_ID")

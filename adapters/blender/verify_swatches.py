@@ -8,7 +8,7 @@ Only the in-memory diagnostic scene is changed. No .blend or render is kept.
 """
 from array import array
 import json
-from math import ceil, floor, isfinite, sqrt
+from math import ceil, isfinite, sqrt
 from pathlib import Path
 import sys
 import tempfile
@@ -17,45 +17,21 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from preview_static import digest, parse_obj, validate
-from proof_static import CORE_SCHEMA, CORE_SHADER, check_packet, emission_strength
+from proof_static import AO_SHADER, CORE_SCHEMA, CORE_SHADER, NOFOG_SHADER, SLOT_PROFILE, check_packet, emission_strength
 from verify_geometry import require
+from material_sampling import expected
 
 WZ_DIFFUSE = "75fb554d3eddaff21fc48493db5992d8dedcaab8c6386c660384d002ccdb8143"
 TOLERANCE = 1e-5
 
 
-def recipe(packet):
-    slot = packet["authored"]["slots"][0]
+def recipe(packet, manifest, index):
+    slot = packet["authored"]["slots"][index]
     shader = next(a for a in packet["selection"]["linked"] if a["id"] == slot["shader_id"])
-    core = packet["manifest"]["schema"] == CORE_SCHEMA
-    require(shader["sha256"] == (CORE_SHADER if core else WZ_DIFFUSE), "unreviewed color recipe")
+    core = manifest["schema"] == CORE_SCHEMA
+    require(shader["sha256"] in ((CORE_SHADER, NOFOG_SHADER, AO_SHADER) if core else (WZ_DIFFUSE,)),
+            "unreviewed color recipe")
     return next(c["rgba"][:3] for c in slot["colors"] if c["property"] == "_StandaloneColor")
-
-
-def expected(pixels, w, h, srgb, uv, tint):
-    """Bilinear repeat on PNG bytes, not a readback of the packed texture."""
-    x, y = uv.x * w - 0.5, uv.y * h - 0.5
-    left, bottom = floor(x), floor(y)
-    def linear(x):
-        if not srgb:
-            return x
-        return x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
-
-    rgb = [0.0, 0.0, 0.0]
-    linear_first = [0.0, 0.0, 0.0]
-    for px in (left, left + 1):
-        for py in (bottom, bottom + 1):
-            weight = (1.0 - abs(x - px)) * (1.0 - abs(y - py))
-            offset = 4 * ((py % h) * w + px % w)
-            for i, value in enumerate(pixels[offset:offset + 3]):
-                rgb[i] += value * weight
-                linear_first[i] += linear(value) * weight * tint[i]
-    # Cycles CPU on 8-bit PNGs filters encoded taps, then decodes the result.
-    # A mixed-texel synthetic test distinguishes the two orders. Never choose
-    # whichever is closest to the render. The alternate is sensitivity only.
-    rendered = tuple(linear(v) * scale for v, scale in zip(rgb, tint, strict=True))
-    sensitivity = max(abs(v - ref) for v, ref in zip(rendered, linear_first, strict=True))
-    return rendered, sensitivity
 
 
 def emission(material):
@@ -89,7 +65,7 @@ def grid(obj, centers, n):
     bpy.context.collection.objects.link(target)
     mesh.materials.append(obj.active_material)
     obj.hide_render = True
-    return [layer.data[p.loop_start].uv.copy() for p in mesh.polygons]
+    return target, [layer.data[p.loop_start].uv.copy() for p in mesh.polygons]
 
 
 def sample(n, count):
@@ -140,28 +116,82 @@ def main():
     require("FINISHED" in bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False,
                                                    use_scripts=False), "read preview")
     validate(packet, root, digest(root / "manifest.json"), geometry)
-    tint = recipe(packet)
     obj = bpy.context.scene.objects[0]
-    centers = [tuple(sum(geometry[1][v][axis] for v in face) / 3 for axis in (0, 1))
-               for face in geometry[3]]
+    reports = []
+    for index, view in enumerate(m.get("slots", [m])):
+        obj.active_material_index = index
+        centers = [tuple(sum(geometry[1][v][axis] for v in face) / 3 for axis in (0, 1))
+                   for face, group in zip(geometry[3], geometry[4], strict=True) if group == index]
+        secondary = None
+        if "ao" in view:
+            uv1 = m["mesh"]["uv1"]["uv"]
+            secondary = [tuple(sum(uv1[v][axis] for v in face) / 3 for axis in (0, 1))
+                         for face, group in zip(geometry[3], geometry[4], strict=True) if group == index]
+        report = _sample_slot(packet, view, index, obj, centers, root, secondary)
+        if m.get("profile") == SLOT_PROFILE:
+            report.update(slot=index, material_id=m["material_ids"][index])
+        reports.append(report)
+    if m.get("profile") == SLOT_PROFILE:
+        report = dict(slots=reports, uv_centroids=sum(r["uv_centroids"] for r in reports),
+                      max_linear_rgb_error=max(r["max_linear_rgb_error"] for r in reports),
+                      backface_culled=all(r["backface_culled"] for r in reports),
+                      chromatic=sum(r["chromatic"] for r in reports),
+                      scope="Per-slot base color and emission controls only, not lighting or runtime.")
+    else:
+        report = reports[0]
+    require(report["uv_centroids"] == m["mesh"]["triangles"], "unverified faces")
+    require(before == digest(path), "unmodified preview")
+    print("CPU_SWATCH_PASS", json.dumps(dict(report, blend_sha256=before)))
+
+
+def _params(info):
+    return {k: info[k] for k in ("scale", "offset", "orientation", "sampler") if k in info}
+
+
+def _sample_slot(packet, m, index, obj, centers, root, secondary=None):
+    tint = recipe(packet, m, index)
+    require(centers, "empty submesh")
     srgb = m["texture"]["color_space"] == 1
     probes = list(centers)
     if "emission" in m:
         # UV centroids may all sample black. Also exercise the brightest
         # texel without counting this control as an actual mesh sample.
         import numpy as np
-        glow = read_pixels(root / "emission.png")
+        glow = read_pixels(root / m.get("emission_file", "emission.png"))
         pixels, w, h = glow
         peak = int(np.frombuffer(pixels, dtype=np.float32).reshape(-1, 4)[:, :3].max(axis=1).argmax())
-        probes.append(((peak % w + .5) / w, (peak // w + .5) / h))
+        uv = [(peak % w + .5) / w, (peak // w + .5) / h]
+        info = m["emission"]
+        if info.get("orientation") == "flip_v":
+            uv[1] = 1 - uv[1]
+        require(all(info.get("scale", [1, 1])), "cannot invert zero scale for emission control")
+        probes.append(tuple((v - offset) / scale for v, offset, scale in
+                            zip(uv, info.get("offset", [0, 0]), info.get("scale", [1, 1]), strict=True)))
     n = ceil(sqrt(len(probes) + 1))
-    samples = grid(obj, probes, n)
+    target, samples = grid(obj, probes, n)
+    factors = None
+    if secondary is not None:
+        # The bright emission control and reversed quad are not AO witnesses.
+        mesh = target.data
+        layer = mesh.uv_layers.new(name="UV1", do_init=False)
+        source = read_pixels(root / m["ao_file"])
+        factors = []
+        for face, point in zip(mesh.polygons, secondary + secondary[:1] * 2, strict=True):
+            for loop in face.loop_indices:
+                layer.data[loop].uv = point
+            uv = layer.data[face.loop_start].uv
+            sample_rgb, _ = expected(*source, True, uv, [1., 1., 1.], **_params(m["ao"]))
+            factors.append(sample_rgb[0] ** m["ao_intensity"])
+        mesh.uv_layers.active = mesh.uv_layers["UV0"]
+        mesh.uv_layers["UV0"].active_render = True
     shader, emit = emission(obj.active_material)
-    actual, error, sensitivity = check_channel(n, samples, read_pixels(root / "texture.png"), srgb, tint)
+    actual, error, sensitivity = check_channel(n, samples, read_pixels(root / m.get("texture_file", "texture.png")),
+                                               srgb, tint, factors=factors, **_params(m["texture"]))
+    sampler = m["texture"].get("sampler", "repeat")
     report = {
-        "blend_sha256": before, "uv_centroids": len(centers), "max_linear_rgb_error": error,
+        "uv_centroids": len(centers), "max_linear_rgb_error": error,
         "backface_culled": True, "tint": tint,
-        "sampling": "bilinear_repeat_then_srgb_decode" if srgb else "bilinear_repeat_linear",
+        "sampling": f"bilinear_{sampler}_then_srgb_decode" if srgb else f"bilinear_{sampler}_linear",
         "max_delta_if_decoded_before_filtering": sensitivity,
         "chromatic": sum(max(a[:3]) - min(a[:3]) > TOLERANCE for a in actual[:len(centers)]),
         "scope": "Base color and culling only; not gameplay, lighting or shader parity.",
@@ -170,15 +200,19 @@ def main():
         color = shader.inputs["Emission Color"].links[0].from_socket
         obj.active_material.node_tree.links.new(color, emit.inputs["Color"])
         emit.inputs["Strength"].default_value = shader.inputs["Emission Strength"].default_value
-        strength = emission_strength(packet["authored"]["slots"][0])
-        values, delta, _ = check_channel(n, samples, glow, True, [strength] * 3)
+        strength = emission_strength(packet["authored"]["slots"][index])
+        values, delta, _ = check_channel(n, samples, glow, True, [strength] * 3, **_params(m["emission"]))
         brightest = max(values[-2][:3])
         require(brightest > TOLERANCE, "emission control")
         report["emission"] = dict(max_linear_rgb_error=delta, control_peak=brightest,
                                   nonzero_centroids=sum(max(a[:3]) > TOLERANCE for a in values[:-2]))
         report["scope"] = "Base color, emission inputs and backface culling sampled independently."
-    require(before == digest(path), "unmodified preview")
-    print("CPU_SWATCH_PASS", json.dumps(report))
+    if factors is not None:
+        report["ao"] = dict(uv1_centroids=len(centers), minimum=min(factors), maximum=max(factors),
+                            power=m["ao_intensity"], uv_sha256=m["uv1_sha256"])
+        report["scope"] = "Base color × AO Red (UV1), RGB emission and backface culling."
+    bpy.data.objects.remove(target, do_unlink=True)
+    return report
 
 
 def read_pixels(path):
@@ -192,9 +226,12 @@ def read_pixels(path):
     return pixels, w, h
 
 
-def check_channel(n, samples, source, srgb, tint):
+def check_channel(n, samples, source, srgb, tint, *, factors=None, **params):
     pixels, w, h = source
-    expected_rgb, sensitivities = zip(*(expected(pixels, w, h, srgb, uv, tint) for uv in samples))
+    expected_rgb, sensitivities = zip(*(expected(pixels, w, h, srgb, uv, tint, **params) for uv in samples))
+    if factors is not None:
+        expected_rgb = [tuple(c * strength for c in rgb)
+                        for rgb, strength in zip(expected_rgb, factors, strict=True)]
     actual = sample(n, len(samples))
     require(all(isfinite(c) for color in actual for c in color), "finite swatches")
     require(all(abs(a[3] - 1) < 1e-5 for a in actual[:-1]), "opaque front-facing samples")

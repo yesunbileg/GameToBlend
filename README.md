@@ -4,6 +4,23 @@ Local-first, evidence-based discovery and extraction for authorized game assets.
 This repository is independent of GameToBlend. It does not modify game inputs,
 inject into running games, or bypass access controls.
 
+## Offline Creator Library
+
+From a source checkout, build the Rust CLI, set `SOURCE_ROOT` to the parent
+of `mognol/`, and choose a **new**, separate output location. No game process,
+Unity Editor, network, display or screenshots are required for the export.
+
+```sh
+cargo build --release --locked -p gda-cli
+python3 -B -m game_direct_api library --source "$SOURCE_ROOT" --output "$LIBRARY"
+```
+
+Read the [Creator Library guide](docs/creator-library.md) for the exact
+supported cohorts, Asset Browser setup, cache recovery and proof limits.
+The current recipes produce **PREVIEW**, not finished READY assets.
+See the [integrated verification report](docs/dots-integration.md) for
+measured coverage, performance, optional map and rig inputs, and limitations.
+
 ## One object in Blender
 
 For an authorized copy of the pinned build, start with the

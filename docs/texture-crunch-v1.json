@@ -1,0 +1,66 @@
+{
+  "3d3ac83e350b3365c321ddd4b86c9fd50c65cf4a627c26ed69b9f8e27bb82d07": {
+    "blocks_sha256": "527bd3f7a9e4379fd46c9a7bc5e6591e1a0c9b8f13eb2decff6586886247d28b",
+    "filename": "0581084b829596e55196b0889b6ef7085527ed42f25f3b65212d3e318dd9e848.crn",
+    "format": 29,
+    "width": 1024,
+    "height": 1024,
+    "mip_count": 1
+  },
+  "6b3e13f0514596a2bb6d551fb86ec0bc8b32aebe631ee10aeb447e75388861d8": {
+    "blocks_sha256": "43c9842424984e858ecfa8e822f0fc47e8f71630e3d514c56c70c2500c4e1fce",
+    "filename": "1b62de23912b389dc5c6e2e70565153746c471a2886fdc7a81d856cfa94829bb.crn",
+    "format": 28,
+    "width": 1024,
+    "height": 1024,
+    "mip_count": 1
+  },
+  "72cf67c2b81f36fa1ea6667e5e296a1cca07e1c06f2f7f9fa1782f44db18fd26": {
+    "blocks_sha256": "78967ad8f808baac8d387f4fdf99252fa8879090f8d570e3d42d3f4a752aafdb",
+    "filename": "25438072bc515529fd6184872260f6bf9fd47edb40b6092e33369c2a49a7f1a4.crn",
+    "format": 28,
+    "width": 2048,
+    "height": 2048,
+    "mip_count": 1
+  },
+  "e6e3e002bc7c76d557c500512306ce59e54e04b95e39cb120971c2535f162fc6": {
+    "blocks_sha256": "eb72dbe0daccc0edf712b9dfa42dce1b65b4305192f0bc530c786bc93672d39a",
+    "filename": "29b176d84fb77a51c42d156015d45a75d5e865e545d880bdc90d0857682a3a10.crn",
+    "format": 28,
+    "width": 512,
+    "height": 512,
+    "mip_count": 1
+  },
+  "ba0f9d401852cafd86c6b4552285ac071ed4588e83b1df9ac35c6db0f8d92458": {
+    "blocks_sha256": "b64d9d2c35d83cd9140e996d1e63c524bd4f458b76b57549d637a6a254f08d2e",
+    "filename": "8efec5e6690ab691ef9c5e1bbb39d52b5f75bf5707e6d0685b0161e93b0b01f3.crn",
+    "format": 29,
+    "width": 128,
+    "height": 128,
+    "mip_count": 8
+  },
+  "256369e02546c6bbf06372d7c9d8cb00f5c32ce36ede67f16396f91a9864ea67": {
+    "blocks_sha256": "7508d88695e2bc8072102f85f736cf380efa030608707983a5d4d36340eb2b09",
+    "filename": "d5c84e9c5302b5af70419830b55ed631a9788b1f2ae33c8f1893b4cb8c8140fb.crn",
+    "format": 29,
+    "width": 512,
+    "height": 512,
+    "mip_count": 1
+  },
+  "aa10363fa2f4125161a55f2cc8d8ad98910087634ca877002ba1a57234e62fc8": {
+    "blocks_sha256": "ffa0201b12912840a9b68bf28d35d74d402a5a9bbe71e5604a13b33a6fbfa6d6",
+    "filename": "d6b216c8623e39c8af12dc506c8a58a25264c1f236c68e3662ff45df3999aaa2.crn",
+    "format": 29,
+    "width": 128,
+    "height": 128,
+    "mip_count": 8
+  },
+  "b4c47b31c70c54cea1c5c303eb1fb1e425406109744a33c725880f009aadd188": {
+    "blocks_sha256": "b6d65e8d6f19d671a6d45b957ced75a67af10b0e91a9f189921218dad0a23ff8",
+    "filename": "e94c0ac12faffb1d2542a466ae1a4cdbc042f853d57d7e85e414d238d791de8f.crn",
+    "format": 28,
+    "width": 128,
+    "height": 128,
+    "mip_count": 1
+  }
+}

@@ -1,0 +1,112 @@
+{
+  "texture": {
+    "schema": "gdatb.texture.v1",
+    "game_id": "wz2",
+    "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "texture_id": "c1c1bd7e12a5d7ab00003d9286f29c8e05dcd135ee7846e818a9a1f854e58c50",
+    "payload_sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+    "width": 2,
+    "height": 2,
+    "mip_count": 1,
+    "encoding": "PNG",
+    "color_space": "sRGB",
+    "alpha": "STRAIGHT",
+    "orientation": "identity",
+    "file": "texture.png",
+    "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "material": {
+    "schema": "gdatb.material.v1",
+    "game_id": "wz2",
+    "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "renderer_id": "ee053f4909059205b7eff708a01d77ae9c5ef3c6237ba1695434001893218e40",
+    "slot": 0,
+    "material_id": "d0dda40a6927b69448c3f9402a2074288cea547cf7ad580f18f99d57f1c32b87",
+    "shader_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "property": "_MainTex",
+    "texture_id": "c1c1bd7e12a5d7ab00003d9286f29c8e05dcd135ee7846e818a9a1f854e58c50",
+    "uv_set": 0,
+    "scale": [
+      1,
+      1
+    ],
+    "offset": [
+      0,
+      0
+    ],
+    "sampler": "repeat",
+    "channel": "RGB",
+    "node": "Base Color"
+  },
+  "job": {
+    "schema": "gdatb.job.v1",
+    "game_id": "wz2",
+    "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "owner_id": "e2bd07543267bef61b5dba889d465b0f4b051597b636f89d979adcb6b3f6de94",
+    "renderer_id": "ee053f4909059205b7eff708a01d77ae9c5ef3c6237ba1695434001893218e40",
+    "dependency_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "recipe_version": "test.1"
+  },
+  "result": {
+    "schema": "gdatb.result.v1",
+    "game_id": "wz2",
+    "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "owner_id": "e2bd07543267bef61b5dba889d465b0f4b051597b636f89d979adcb6b3f6de94",
+    "renderer_id": "ee053f4909059205b7eff708a01d77ae9c5ef3c6237ba1695434001893218e40",
+    "dependency_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "recipe_version": "test.1",
+    "sha256": null,
+    "runtime_verified": false,
+    "status": "HOLD",
+    "reason": "example_no_proof"
+  },
+  "receipt": {
+    "schema": "gdatb.receipt.v1",
+    "game_id": "wz2",
+    "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "owner_id": "e2bd07543267bef61b5dba889d465b0f4b051597b636f89d979adcb6b3f6de94",
+    "renderer_id": "ee053f4909059205b7eff708a01d77ae9c5ef3c6237ba1695434001893218e40",
+    "dependency_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "recipe_version": "test.1",
+    "sha256": null,
+    "runtime_verified": false,
+    "status": "HOLD",
+    "reason": "example_no_proof",
+    "checks": {}
+  },
+  "rig": {
+    "schema": "gdatb.rig.v1",
+    "game_id": "wz2",
+    "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "owner_id": "e2bd07543267bef61b5dba889d465b0f4b051597b636f89d979adcb6b3f6de94",
+    "renderer_id": "ee053f4909059205b7eff708a01d77ae9c5ef3c6237ba1695434001893218e40",
+    "joint_ids": [
+      "22be7b4cea88aa4a0ad6c3454af15e93a871aed3ab999ccb6df6d0ee5312f023"
+    ],
+    "clip_ids": [
+      "30485cdf583ac82239d7919a3b63e5c560b32043b8545ef7b7d967f29a322aa1"
+    ]
+  },
+  "scene": {
+    "schema": "gdatb.scene.v1",
+    "game_id": "wz2",
+    "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "owner_id": "e2bd07543267bef61b5dba889d465b0f4b051597b636f89d979adcb6b3f6de94",
+    "renderer_id": "ee053f4909059205b7eff708a01d77ae9c5ef3c6237ba1695434001893218e40",
+    "scene_id": "f5c860495bfb9915e3fe00f7552ea0c9ff901c926e4f4366c5161589bc786921",
+    "instance_id": "e07ba4b6915156ff841ffbfd086a3c8e006d5c97d0742dfe25692a117842b7a1",
+    "parent_id": null
+  },
+  "manifest": {
+    "schema": "gdatb.manifest.v1",
+    "game_id": "wz2",
+    "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "files": [
+      {
+        "type": "json",
+        "file": "data.json",
+        "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+      }
+    ]
+  }
+}

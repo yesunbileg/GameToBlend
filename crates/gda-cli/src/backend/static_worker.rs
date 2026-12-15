@@ -22,7 +22,7 @@ struct Job {
 const MAX_LINE: usize = 8 * 1024;
 const MAX_JOBS: usize = 120_000;
 
-pub(crate) fn run(root: &Path, work: &Path) -> Result<()> {
+pub(crate) fn run(root: &Path, work: &Path, census: bool) -> Result<()> {
     let root = root
         .canonicalize()
         .context("resolve static worker source")?;
@@ -35,9 +35,14 @@ pub(crate) fn run(root: &Path, work: &Path) -> Result<()> {
         "build":lib.build,
         "verified_sources":lib.sources
     });
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    if census {
+        super::census::run(&lib, &mut input, &mut output)?;
+    }
     serve(
-        io::stdin().lock(),
-        io::stdout().lock(),
+        input,
+        output,
         &work,
         &startup,
         MAX_JOBS,

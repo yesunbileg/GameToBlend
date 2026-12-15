@@ -12,9 +12,14 @@ from pathlib import Path
 import bpy
 
 if __package__:
-    from .proof_static import CORE_SCHEMA, EMISSION_PROPERTY, emission_strength, validate_bindings
+    from .material_sampling import mapped_uv
 else:
-    from proof_static import CORE_SCHEMA, EMISSION_PROPERTY, emission_strength, validate_bindings
+    from material_sampling import mapped_uv
+
+if __package__:
+    from .proof_static import CORE_SCHEMA, SLOT_PROFILE, NOFOG_SHADER, check_packet, EMISSION_PROPERTY, emission_strength, validate_bindings
+else:
+    from proof_static import CORE_SCHEMA, SLOT_PROFILE, NOFOG_SHADER, check_packet, EMISSION_PROPERTY, emission_strength, validate_bindings
 
 
 def require(test, label):
@@ -26,15 +31,25 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _binding(m, root):
-    raw = (Path(root) / "authored.json").read_bytes()
-    require(digest(raw) == m["files"]["authored.json"], "authored SHA")
-    doc = json.loads(raw)
-    selection = (Path(root) / "selection.json").read_bytes()
-    require(digest(selection) == m["files"]["selection.json"], "selection SHA")
-    graph = json.loads(selection)
-    validate_bindings(m, graph, doc)
-    slot = doc["slots"][0]
+def _bindings(manifest, root):
+    if manifest.get("profile") == SLOT_PROFILE:
+        # Never accept a caller-supplied "already validated" slot array.
+        checked = check_packet(root)
+        require(checked["manifest"] == manifest, "altered slot manifest")
+        graph, doc = checked["selection"], checked["authored"]
+        rows = manifest["slots"]
+    else:
+        def read(name):
+            raw = (Path(root) / name).read_bytes()
+            require(digest(raw) == manifest["files"][name], "sidecar SHA")
+            return json.loads(raw)
+        doc, graph = read("authored.json"), read("selection.json")
+        validate_bindings(manifest, graph, doc)
+        rows = [manifest]
+    return [(m, *_binding(m, slot, graph)) for m, slot in zip(rows, doc["slots"], strict=True)]
+
+
+def _binding(m, slot, graph):
     shader = next(n for n in graph["linked"] if n["id"] == slot["shader_id"])
     core = m["schema"] == CORE_SCHEMA
     tints = [c["rgba"] for c in slot["colors"] if c["property"] == "_StandaloneColor"]
@@ -49,6 +64,11 @@ def _binding(m, root):
             "gdatb_property": m["main_property"], "gdatb_texture_id": m["texture_id"]}
     tags["gdatb_shader_sha256"] = shader["sha256"]
     tags["gdatb_mapping"] = "wzcorewar-forward-v1" if core else "wzdiffuse-v1"
+    if shader["sha256"] == NOFOG_SHADER:
+        tags["gdatb_mapping"] = "wzcorewar-nofog-v1"
+    if "ao" in m:
+        tags["gdatb_mapping"] = "wzcorewar-ao-v1"
+        tags["gdatb_ao_texture_id"] = m["ao_texture_id"]
     if core:
         tags["gdatb_emission_texture_id"] = m["emission_texture_id"]
     tags["gdatb_serialized_slot"] = json.dumps(slot, sort_keys=True, separators=(",", ":"))
@@ -56,29 +76,79 @@ def _binding(m, root):
     return tags, tint, color_space, emission_strength(slot) if core else 0.0
 
 
-def _image(root, manifest, filename, identity, color_space):
+def _image(root, info, sha, identity, color_space, filename, cache):
+    key = ("image", identity, sha, color_space)
+    if key in cache:
+        return cache[key]
     raw = (Path(root) / filename).read_bytes()
-    require(digest(raw) == manifest["files"][filename], "PNG SHA")
+    require(digest(raw) == sha, "texture SHA")
     image = bpy.data.images.load(str(Path(root) / filename), check_existing=False)
     image.name = "RGB " + identity[:16]
     image["gdatb_texture_id"] = identity
     image.colorspace_settings.name = color_space
     # Both reviewed paths sample RGB even when stored alpha is zero.
     image.alpha_mode = "NONE"
-    image.filepath_raw = "//" + identity + ".png"
+    image.filepath_raw = "//" + identity + Path(filename).suffix
     image.pack(data=raw, data_len=len(raw))
+    _verify_image(image, info, identity, sha, color_space)
+    cache[key] = image
     return image
 
 
-def apply(obj, manifest, root):
-    """Build the UV0 base map and the optional reviewed emissive branch."""
-    tags, tint, color_space, strength = _binding(manifest, root)
-    require(not obj.material_slots, "refusing to replace materials")
-    image = _image(root, manifest, "texture.png", manifest["texture_id"], color_space)
+def _transforms(info):
+    """Apply authored UV transform first. Never edit the source mesh's UVs."""
+    scale, offset = info.get("scale", [1, 1]), info.get("offset", [0, 0])
+    if scale != [1, 1] or offset != [0, 0]:
+        yield "Scale + offset", (*scale, 1), (*offset, 0)
+    if info.get("orientation", "identity") == "flip_v":
+        yield "Storage rows: 1 - V", (1, -1, 1), (0, 1, 0)
+
+
+def _connect(tree, uv, tex, info, label):
+    src = uv.outputs["UV"]
+    tex.label = label
+    tex.extension = "EXTEND" if info.get("sampler") == "clamp" else "REPEAT"
+    transforms = list(_transforms(info))
+    for i, (operation, scale, offset) in enumerate(transforms):
+        node = tree.nodes.new("ShaderNodeVectorMath")
+        node.operation, node.label = "MULTIPLY_ADD", label + " · " + operation
+        node.location = (tex.location.x - 245 * (len(transforms) - i), tex.location.y)
+        node.inputs[1].default_value = scale
+        node.inputs[2].default_value = offset
+        tree.links.new(src, node.inputs[0])
+        src = node.outputs[0]
+    tree.links.new(src, tex.inputs["Vector"])
+
+
+def _check_path(links, uv, tex, info):
+    require(tex.extension == ("EXTEND" if info.get("sampler") == "clamp" else "REPEAT"),
+            "sampler extension")
+    dst = tex.inputs["Vector"]
+    for _, scale, offset in reversed(list(_transforms(info))):
+        require(len(dst.links) == 1, "missing UV transform")
+        node = dst.links[0].from_node
+        require(node.type == "VECT_MATH" and node.operation == "MULTIPLY_ADD"
+                and _same(node.inputs[1].default_value, scale)
+                and _same(node.inputs[2].default_value, offset), "altered UV transform")
+        links.append((node.outputs[0], dst))
+        dst = node.inputs[0]
+    links.append((uv.outputs["UV"], dst))
+
+
+def _material(root, manifest, tags, tint, color_space, strength, cache):
+    def image_for(role, identity, space):
+        file = manifest.get(role + "_file", role + ".png")
+        return _image(root, manifest[role], manifest["files"][file], identity, space, file, cache)
+
+    key = ("material", tags["gdatb_material_id"], tags["gdatb_serialized_slot"],
+           json.dumps([manifest["texture"], manifest.get("emission"), manifest.get("ao")], sort_keys=True))
+    if key in cache:
+        return cache[key]
+    image = image_for("texture", manifest["texture_id"], color_space)
     label = "Base + emission " if strength else "Base map "
     mat = bpy.data.materials.new(label + tags["gdatb_material_id"][:16])
-    for key, value in tags.items():
-        mat[key] = value
+    for tag, value in tags.items():
+        mat[tag] = value
     mat.diffuse_color = tint
     mat.surface_render_method = "DITHERED"
     mat.use_nodes = True
@@ -100,13 +170,41 @@ def apply(obj, manifest, root):
     mix = tree.nodes.new("ShaderNodeMixShader")
     mix.label = "Cull back faces"
     out = tree.nodes.new("ShaderNodeOutputMaterial")
-    for node, location in ((uv, (-910, 0)), (tex, (-700, 0)), (multiply, (-360, 0)),
+    for node, location in ((uv, (-910 - 245 * max(len(list(_transforms(manifest[r])))
+                                              for r in ("texture", "emission") if r in manifest), 0)), (tex, (-700, 0)), (multiply, (-360, 0)),
                            (shader, (-100, 0)), (facing, (-40, 550)), (back, (235, 235)),
                            (mix, (475, 0)), (out, (700, 0))):
         node.location = location
-    tree.links.new(uv.outputs["UV"], tex.inputs["Vector"])
+    _connect(tree, uv, tex, manifest["texture"], "_MainTex")
     tree.links.new(tex.outputs["Color"], multiply.inputs[1])
-    tree.links.new(multiply.outputs[0], shader.inputs["Base Color"])
+    base = multiply.outputs[0]
+    if "ao" in manifest:
+        # FORWARDBASE: base *= pow(AO.r, _AOIntensity); independent UV1.
+        # The same multiplier must never be applied to the emission branch.
+        secondary = tree.nodes.new("ShaderNodeUVMap")
+        secondary.uv_map = "UV1"
+        ao = tree.nodes.new("ShaderNodeTexImage")
+        ao.image = image_for("ao", manifest["ao_texture_id"], "sRGB")
+        channels = tree.nodes.new("ShaderNodeSeparateColor")
+        channels.mode, channels.label = "RGB", "_AO · R"
+        power = tree.nodes.new("ShaderNodeMath")
+        power.operation, power.label = "POWER", "_AOIntensity"
+        power.inputs[1].default_value = manifest["ao_intensity"]
+        blend = tree.nodes.new("ShaderNodeMixRGB")
+        blend.label, blend.blend_type = "Base × AO", "MULTIPLY"
+        blend.inputs[0].default_value = 1
+        for node in (uv, tex, multiply):
+            node.location.x -= 450
+        for node, location in ((secondary, (-1450, -800)), (ao, (-1150, -800)),
+                               (channels, (-800, -800)), (power, (-595, -800)), (blend, (-355, 0))):
+            node.location = location
+        _connect(tree, secondary, ao, manifest["ao"], "_AO")
+        tree.links.new(ao.outputs["Color"], channels.inputs[0])
+        tree.links.new(channels.outputs[0], power.inputs[0])
+        tree.links.new(base, blend.inputs[1])
+        tree.links.new(power.outputs[0], blend.inputs[2])
+        base = blend.outputs[0]
+    tree.links.new(base, shader.inputs["Base Color"])
     tree.links.new(facing.outputs["Backfacing"], mix.inputs[0])
     tree.links.new(shader.outputs["BSDF"], mix.inputs[1])
     tree.links.new(back.outputs[0], mix.inputs[2])
@@ -114,20 +212,76 @@ def apply(obj, manifest, root):
     if strength:
         glow = tree.nodes.new("ShaderNodeTexImage")
         glow.label = EMISSION_PROPERTY
-        glow.location = (-700, -390)
-        glow.image = _image(root, manifest, "emission.png", manifest["emission_texture_id"], "sRGB")
-        tree.links.new(uv.outputs["UV"], glow.inputs["Vector"])
+        glow.location = (tex.location.x, -390)
+        glow.image = image_for("emission", manifest["emission_texture_id"], "sRGB")
+        _connect(tree, uv, glow, manifest["emission"], EMISSION_PROPERTY)
         tree.links.new(glow.outputs["Color"], shader.inputs["Emission Color"])
         shader.inputs["Emission Strength"].default_value = strength
     tree.nodes.active = tex
-    obj.data.materials.append(mat)
-    return verify(obj, manifest, root)
+    cache[key] = mat
+    return mat
 
 
-def _samples(mesh, uv, image, tint):
+def _indices(mesh, count):
+    groups = mesh.attributes.get("unity_submesh")
+    require(groups and groups.domain == "FACE" and groups.data_type == "INT" and mesh.polygons,
+            "missing submesh attribute")
+    indices = [groups.data[p.index].value for p in mesh.polygons]
+    require(set(indices) == set(range(count)), "empty or unbound submesh")
+    return indices
+
+
+def _secondary_uv(mesh, manifest, *, create=False):
+    """An existing UV1 on a shared mesh must agree. Never replace or repair it."""
+    row = manifest.get("mesh", {}).get("uv1")
+    if not row:
+        return
+    require(len(mesh.vertices) == row["vertices"], "UV1 vertex count")
+    expected = array("f", (v for loop in mesh.loops for v in row["uv"][loop.vertex_index]))
+    layer = mesh.uv_layers.get("UV1")
+    if create and layer is None:
+        layer = mesh.uv_layers.new(name="UV1", do_init=False)
+        layer.data.foreach_set("uv", expected)
+        mesh.uv_layers.active = mesh.uv_layers["UV0"]
+        mesh.uv_layers["UV0"].active_render = True
+    require(layer and len(layer.data) == len(mesh.loops), "missing UV1")
+    actual = array("f", [0]) * len(expected)
+    layer.data.foreach_get("uv", actual)
+    require(actual == expected, "altered secondary UV coordinates")
+
+
+def apply_slots(obj, manifest, root, *, object_link=False, cache=None):
+    """Build all verified slots. A caller-owned cache is valid for one Blender file only."""
+    bindings = _bindings(manifest, root)
+    cache = {} if cache is None else cache
+    indices = _indices(obj.data, len(bindings))
+    existing = len(obj.material_slots)
+    if existing:
+        require(object_link and existing == len(bindings), "refusing to replace mesh materials")
+        require(all(p.material_index == i for p, i in zip(obj.data.polygons, indices, strict=True)),
+                "shared mesh slot layout")
+    _secondary_uv(obj.data, manifest, create=True)
+    materials = [_material(root, *binding, cache) for binding in bindings]
+    for i, mat in enumerate(materials):
+        if not existing:
+            obj.data.materials.append(None if object_link else mat)
+        if object_link:
+            obj.material_slots[i].link = "OBJECT"
+            obj.material_slots[i].material = mat
+    if not existing:
+        for polygon, index in zip(obj.data.polygons, indices, strict=True):
+            polygon.material_index = index
+    return verify_slots(obj, manifest, root, object_link=object_link)
+
+
+apply = apply_slots
+
+
+def _samples(mesh, uv, image, tint, slot, info):
     """Bounded diagnostic, NOT a rendered pixel or a GPU-sampler comparison."""
     w, h = image.size
-    step = max(1, math.ceil(len(mesh.polygons) / 1024))
+    faces = [p for p in mesh.polygons if p.material_index == slot]
+    step = max(1, math.ceil(len(faces) / 1024))
     chromatic = count = 0
     # Blender can expand the whole image on every pixel read. Read the
     # buffer once, within the same 16 MP budget as the CPU color check.
@@ -135,12 +289,17 @@ def _samples(mesh, uv, image, tint):
     if w * h <= 16_777_216:
         pixels = array("f", [0.0]) * (4 * w * h)
         image.pixels.foreach_get(pixels)
-    for i in range(0, len(mesh.polygons), step):
-        corners = [uv.data[j].uv for j in mesh.polygons[i].loop_indices]
+    for face in faces[::step]:
+        corners = [uv.data[j].uv for j in face.loop_indices]
         require(len(corners) == 3, "triangle topology")
         u, v = [sum(c[axis] for c in corners) / 3 for axis in (0, 1)]
         require(math.isfinite(u) and math.isfinite(v), "finite UVs")
-        x, y = int((u % 1) * w) % w, int((v % 1) * h) % h
+        u, v = mapped_uv((u, v), info.get("scale", [1, 1]), info.get("offset", [0, 0]),
+                         info.get("orientation", "identity"))
+        if info.get("sampler") == "clamp":
+            x, y = max(0, min(w-1, int(u*w))), max(0, min(h-1, int(v*h)))
+        else:
+            x, y = int((u % 1) * w) % w, int((v % 1) * h) % h
         index = 4 * (y * w + x)
         rgba = pixels[index:index + 4]
         require(len(rgba) == 4 and all(map(math.isfinite, rgba)), "image pixel data")
@@ -158,38 +317,61 @@ def _same(left, right):
     return all(abs(x - y) < 1e-6 for x, y in zip(left, right, strict=True))
 
 
-def verify(obj, manifest, root):
-    """Check the saved datablocks and their exact links, not just node existence."""
-    tags, tint, color_space, strength = _binding(manifest, root)
-    mesh = obj.data
-    require(len(obj.material_slots) == 1 and obj.material_slots[0].link == "DATA", "one mesh slot")
-    mat = obj.active_material
-    require(mat and mat == mesh.materials[0] and mat.node_tree, "missing material")
+def verify_slots(obj, manifest, root, *, object_link=False):
+    bindings = _bindings(manifest, root)
+    indices = _indices(obj.data, len(bindings))
+    require(len(obj.material_slots) == len(bindings)
+            and all(p.material_index == i for p, i in zip(obj.data.polygons, indices, strict=True)),
+            "face to material slot mismatch")
+    _secondary_uv(obj.data, manifest)
+    results = []
+    for i, binding in enumerate(bindings):
+        slot = obj.material_slots[i]
+        require(slot.link == ("OBJECT" if object_link else "DATA"), "material link mode")
+        require(object_link or slot.material == obj.data.materials[i], "mesh material")
+        results.append(_verify_material(obj.data, slot.material, i, *binding))
+    if manifest.get("profile") != SLOT_PROFILE:
+        return results[0]
+    return dict(mapping=SLOT_PROFILE, slots=results,
+                centroid_samples=sum(r["centroid_samples"] for r in results),
+                chromatic_samples=sum(r["chromatic_samples"] for r in results))
+
+
+verify = verify_slots
+
+
+def _verify_material(mesh, mat, slot, manifest, tags, tint, color_space, strength):
+    require(mat and mat.node_tree, "missing material")
     require(all(mat.get(k) == v for k, v in tags.items()), "material identity")
     require(_same(mat.diffuse_color, tint) and mat.surface_render_method == "DITHERED",
             "diffuse tint or surface settings")
-    groups = mesh.attributes.get("unity_submesh")
-    require(groups and groups.domain == "FACE" and groups.data_type == "INT" and mesh.polygons
-            and all(p.material_index == groups.data[p.index].value == 0 for p in mesh.polygons),
-            "material index or submesh mismatch")
     layer = mesh.uv_layers.get("UV0")
     require(layer and layer.active_render and layer == mesh.uv_layers.active, "active UV0")
     tree = mat.node_tree
     nodes = {n.type: n for n in tree.nodes}
-    require(len(tree.nodes) == (9 if strength else 8) and set(nodes) == {
+    ambient = "ao" in manifest
+    changes = sum(len(list(_transforms(manifest[r]))) for r in ("texture", "emission", "ao") if r in manifest)
+    extra = {"SEPARATE_COLOR", "MATH"} if ambient else set()
+    require(len(tree.nodes) == (14 if ambient else 9 if strength else 8) + changes
+            and set(nodes) - {"VECT_MATH"} - extra == {
         "UVMAP", "TEX_IMAGE", "BSDF_PRINCIPLED", "OUTPUT_MATERIAL",
         "MIX_RGB", "NEW_GEOMETRY", "BSDF_TRANSPARENT", "MIX_SHADER"
     } and not any(n.mute for n in tree.nodes), "missing, muted or extra nodes")
     textures = [n for n in tree.nodes if n.type == "TEX_IMAGE"]
-    uv, tex = nodes["UVMAP"], tree.nodes.active
-    require(tex in textures and len(textures) == (2 if strength else 1), "active base map")
+    uv_maps = {n.uv_map: n for n in tree.nodes if n.type == "UVMAP"}
+    require(set(uv_maps) == ({"UV0", "UV1"} if ambient else {"UV0"}), "UV inputs")
+    uv, tex = uv_maps["UV0"], tree.nodes.active
+    require(tex in textures and len(textures) == (3 if ambient else 2 if strength else 1), "active base map")
     shader, out = nodes["BSDF_PRINCIPLED"], nodes["OUTPUT_MATERIAL"]
     require(out.is_active_output and out.target == "ALL" and tree.nodes.active == tex,
             "active output or texture")
     require(uv.uv_map == "UV0" and not uv.from_instancer and all(
-        t.projection == "FLAT" and t.extension == "REPEAT" and t.interpolation == "Linear"
+        t.projection == "FLAT" and t.interpolation == "Linear"
         for t in textures), "texture mapping")
-    multiply, facing = nodes["MIX_RGB"], nodes["NEW_GEOMETRY"]
+    factors = [node for node in tree.nodes if node.type == "MIX_RGB"]
+    multiply = next((n for n in factors if n.inputs[1].links and n.inputs[1].links[0].from_node == tex), None)
+    require(multiply and len(factors) == (2 if ambient else 1), "base tint binding")
+    facing = nodes["NEW_GEOMETRY"]
     mix, back = nodes["MIX_SHADER"], nodes["BSDF_TRANSPARENT"]
     require(multiply.blend_type == "MULTIPLY" and not multiply.use_alpha and not multiply.use_clamp
             and multiply.inputs[0].default_value == 1
@@ -200,36 +382,64 @@ def verify(obj, manifest, root):
             and _same(back.inputs["Color"].default_value, (1, 1, 1, 1)),
             "shader defaults")
     links = [
-        (uv.outputs["UV"], tex.inputs["Vector"]),
         (tex.outputs["Color"], multiply.inputs[1]),
-        (multiply.outputs[0], shader.inputs["Base Color"]),
+
         (facing.outputs["Backfacing"], mix.inputs[0]),
         (shader.outputs["BSDF"], mix.inputs[1]),
         (back.outputs[0], mix.inputs[2]),
         (mix.outputs[0], out.inputs["Surface"]),
     ]
+    _check_path(links, uv, tex, manifest["texture"])
+    ao = None
+    base = multiply.outputs[0]
+    if ambient:
+        ao = next((t for t in textures if t.image and t.image.get("gdatb_texture_id") ==
+                   manifest["ao_texture_id"]), None)
+        power, channels = nodes["MATH"], nodes["SEPARATE_COLOR"]
+        blend = next(n for n in factors if n != multiply)
+        require(ao and not uv_maps["UV1"].from_instancer and channels.mode == "RGB"
+                and power.operation == "POWER" and not power.use_clamp
+                and power.inputs[1].default_value == manifest["ao_intensity"]
+                and blend.blend_type == "MULTIPLY" and not blend.use_alpha and not blend.use_clamp
+                and blend.inputs[0].default_value == 1, "AO input or exponent")
+        _check_path(links, uv_maps["UV1"], ao, manifest["ao"])
+        links.extend([(ao.outputs["Color"], channels.inputs[0]), (channels.outputs[0], power.inputs[0]),
+                      (base, blend.inputs[1]), (power.outputs[0], blend.inputs[2])])
+        base = blend.outputs[0]
+    links.append((base, shader.inputs["Base Color"]))
     if strength:
-        glow = next(t for t in textures if t != tex)
-        links.extend([(uv.outputs["UV"], glow.inputs["Vector"]),
-                      (glow.outputs["Color"], shader.inputs["Emission Color"])])
+        glow = next(t for t in textures if t != tex and t != ao)
+        _check_path(links, uv, glow, manifest["emission"])
+        links.append((glow.outputs["Color"], shader.inputs["Emission Color"]))
     require(len(tree.links) == len(links), "unexpected shader links")
     for src, dst in links:
         require(len(dst.links) == 1 and dst.links[0].from_socket == src
                 and dst.links[0].is_valid and not dst.links[0].is_muted, "disconnected shader")
     sha = _verify_image(tex.image, manifest["texture"], manifest["texture_id"],
-                        manifest["files"]["texture.png"], color_space)
+                        manifest["files"][manifest.get("texture_file", "texture.png")], color_space)
     info = manifest["texture"]
     result = dict(material_id=tags["gdatb_material_id"], texture_id=manifest["texture_id"],
                   packed_sha256=sha, color_space=color_space, property=tags["gdatb_property"],
                   width=info["width"], height=info["height"], mapping=tags["gdatb_mapping"],
                   shader_sha256=tags["gdatb_shader_sha256"], tint_property="_StandaloneColor",
-                  tint=tint, cull="Back", **_samples(mesh, layer, tex.image, tint))
+                  tint=tint, cull="Back", **_samples(mesh, layer, tex.image, tint, slot, info))
     if strength:
         identity = manifest["emission_texture_id"]
         sha = _verify_image(glow.image, manifest["emission"], identity,
-                            manifest["files"]["emission.png"], "sRGB")
+                            manifest["files"][manifest.get("emission_file", "emission.png")], "sRGB")
         result["emission"] = dict(property=EMISSION_PROPERTY, texture_id=identity,
                                   color_space="sRGB", packed_sha256=sha, strength=strength)
+    if ambient:
+        identity = manifest["ao_texture_id"]
+        sha = _verify_image(ao.image, manifest["ao"], identity, manifest["files"][manifest["ao_file"]], "sRGB")
+        result["ao"] = dict(property="_AO", texture_id=identity, channel="R", uv_set=1, color_space="sRGB",
+                            packed_sha256=sha, power=manifest["ao_intensity"], uv_sha256=manifest["uv1_sha256"])
+    if "slot" in manifest:
+        result["slot"] = slot
+        for role in ("texture", "emission", "ao"):
+            if role in manifest:
+                entry = result if role == "texture" else result[role]
+                entry.update({k: manifest[role][k] for k in ("sampler", "orientation", "scale", "offset")})
     return result
 
 

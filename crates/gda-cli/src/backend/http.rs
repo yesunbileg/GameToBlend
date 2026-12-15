@@ -39,7 +39,7 @@ pub(super) fn local_request<'a>(
     !origin && hosts.into_iter().eq([host])
 }
 
-fn search(lib: &Library, query: &str) -> Result<Value> {
+pub(super) fn search(lib: &Library, query: &str) -> Result<Value> {
     let (mut q, mut kind) = (String::new(), String::new());
     let (mut offset, mut limit) = (0usize, 50usize);
     for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {

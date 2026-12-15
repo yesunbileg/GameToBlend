@@ -3,12 +3,91 @@
 Use the already authorized, locally pinned Source folder, the checked native
 Rust binary and Blender 5.3. No stock player or Unity Editor is needed. The
 inventory includes all indexed placement owners and separate catalog assets;
-only exact reviewed one-texture WzDiffuse object-local variants are routed to
-the Blender worker. A successful PREVIEW retains source geometry, UV0,
+only proven single-slot WzDiffuse and reviewed WzCoreWar+emission
+object-local variants are routed to the Blender worker. A successful PREVIEW retains source geometry, UV0,
 verified packed Base Color and editable Blender data. Nothing here marks an
 asset as fully READY or reconstructs runtime, whole maps, rigs or Actions.
 
-## Replay
+## One command (DOTS, no HTTP)
+
+From the repository root, use a new private output directory outside the
+source and any older runs. Each directory must have its parent already in
+place. The Rust binary must support the [stdio census](../../docs/static-worker.md).
+The default profile covers WzDiffuse across all scenes and the reviewed
+dual-texture cohort in TrainStation. `--profile expanded` additionally tries
+that dual profile across all scenes; `--profile diffuse` and
+`--profile trainstation` narrow the trial. The entire owner and catalog
+inventories are still classified in every case. Other shader and multi-slot
+profiles stay on HOLD. All files are private working evidence, not release media.
+
+```bash
+python3 -B examples/auto_export/export_batch.py --binary "$GDATB" --blender "$BLENDER" \
+  --source "$SOURCE_ROOT" --output "$RUN" --blender-workers 3
+python3 -B examples/auto_export/export_batch.py --verify "$RUN"
+
+# New run only. The old root and its files remain read-only.
+python3 -B examples/auto_export/export_batch.py --binary "$GDATB" --blender "$BLENDER" \
+  --source "$SOURCE_ROOT" --output "$NEW_RUN" --resume "$RUN"
+```
+
+- `--max-jobs`, `--max-mib` (retained preview bytes), and `--max-seconds`
+  (execution, not final independent readback) are positive admission limits.
+  Budgeted-out jobs and failing, unsupported, and accepted jobs are distinct.
+  `progress.json` is advisory: phase, speed, first verified file, ETA, counts,
+  cache hits and retries. ETA uses observed job throughput after indexing.
+- `census/` retains every original owner and catalog record, including signed
+  decimal PathID and content hashes. Deduplication is by build and ordered slot,
+  mesh, material, shader, Base Color and optional emission dependencies with
+  source/record hashes. `placements.jsonl` preserves each candidate's source
+  transform chain and representative reference; the .blend itself is object-local.
+- `jobs.jsonl`, `records.jsonl` and `receipts.jsonl` use DOTS v1 in the same
+  ordinal order. `batch/outcome.jsonl` and `batch/PREVIEW/<variant>/` retain
+  the complete local proof, including textures packed in the only .blend.
+  A valid root `summary.json` comes last. A successful `--verify` certifies
+  evidence integrity, **not** that every job succeeded. Inspect `statuses`,
+  `metadata_holds`, `files_verified` and per-job reasons. Missing summary,
+  changed artifact, wrong identity/recipe or extra stream row fails verification.
+- Resume may use an incomplete ledger only as a read-only hint. A torn final
+  row cannot be a hit. Each unique candidate must match the current source,
+  build, owner/renderer, native manifest, dependency key, recipe, executable
+  and recipe digests, Blender version and PNG encoding. The digest covers the
+  flat Blender adapter and exporter Python modules (including newly added
+  shader helpers), privacy checker, DOTS contract and executable bytes. A
+  changed toolchain invalidates old entries and blocks mid-run sealing.
+  Individual manifest/dependency misses rebuild only affected variants in
+  the same pinned build; a different game build is not a supported resume.
+  A hit copies the
+  saved file to a new inode and still requires separate Blender scripts-off
+  reopen, fresh Append, independent RGB/emission swatches and byte scan.
+  A changed or corrupt input cannot authorize other files or replace user edits.
+- A retry means an attempted job had previously failed, been held or run up
+  against a budget, or that a corrupt cache file had to be rebuilt. An
+  unstarted, budget-deferred job is a first attempt when resumed. A retry
+  is counted even when it fails again; it is not a cache hit.
+- Optional bounded performance panel, run separately from the full pipeline:
+
+```bash
+python3 -B examples/auto_export/benchmark_batch.py --binary "$GDATB" --blender "$BLENDER" \
+  --source "$SOURCE_ROOT" --run "$RUN" --output "$FRESH_BENCH_DIR"
+```
+
+  The panel freezes two confirmed packets per profile from the same source,
+  then times 1, 3 and 4 isolated workers for one application-cache cold and ten
+  warm trials each. Full packet verification, cache read, Blender verification,
+  Append and RGB checks, and byte scans are timed. Native indexing and census
+  are separate, not charged per packet. The JSON includes raw trial data,
+  nearest-rank p95, medians, output bytes and sampled RSS. The benchmark fails
+  closed on unequal semantic proofs, warm misses or missing concurrency.
+  Native indexing must exit successfully first. With no resident index
+  the isolated panel reserves 1 GiB for the host rather than the combined
+  2 GiB host/index allowance in production. Both paths still reserve 768 MiB
+  per Blender slot. The panel reserves all four slots (4 GiB free RAM and
+  1 GiB free disk) even for the serial run, applies a common stricter 3 GiB
+  sampled aggregate RSS cap and rotates trial order. Thread, child, sampling
+  and watchdog limits stay in force. A partial panel is not a speed comparison.
+  [Measured evidence and limitations](MEASUREMENTS.md).
+
+## Legacy WzDiffuse-only replay
 
 1. Start the GDATB backend for the pinned source with a local ephemeral port.
 2. Run the census against that one loopback session, then stop it. This records

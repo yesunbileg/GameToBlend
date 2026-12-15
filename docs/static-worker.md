@@ -25,3 +25,23 @@ multiple processes at the same directory.
 The existing single-asset `static-packet` command has the same successful
 receipt and source gates. The resident mode eliminates repeated indexing;
 it neither broadens supported materials nor bypasses Blender reopens.
+
+### Optional offline census phase
+
+Append '--census' to 'static-worker SOURCE_ROOT PRIVATE_WORK' to reuse one
+verified native index for both metadata and export. Wait for CENSUS_READY
+with the pinned build and verified_sources. Send newline-delimited JSON:
+
+    {"endpoint":"/v1/status","query":""}
+    {"endpoint":"/v1/scenes","query":""}
+    {"endpoint":"/v1/instances","query":"offset=0&limit=32"}
+    {"endpoint":"/v1/assets","query":"offset=0&limit=200"}
+    {"finish":true}
+
+Read one flushed reply before the next request. Page replies carry code
+and data matching the local GET metadata shapes. A 400 or 422 response
+has null data; retry a failed page with smaller ranges. Replies are capped
+at 32 MiB, requests at 8 KiB, query at 2,048 bytes; the phase permits 200,000
+requests including finish. No network or live event provider is used.
+Finish returns the ordinary INDEX_READY message. The original job protocol
+then starts at seq=0 on the same process, with no second index load.

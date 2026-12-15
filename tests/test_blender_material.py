@@ -105,3 +105,73 @@ if __name__ == "__main__":
         mat.node_tree.links.remove(tex.outputs["Color"].links[0])
         must_fail("white disconnected Base Color")
         print("MATERIAL_ROUND_TRIP_PASS", result)
+
+    # A real Blender graph must reject every mutation separately.
+    from test_static_proof import make_emission_packet
+    from preview_mesh import build_geometry, parse_obj
+    from proof_static import check_packet
+    with tempfile.TemporaryDirectory() as tmp:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        root = Path(tmp)
+        m, _, _ = make_emission_packet(root)
+        packet = check_packet(root)
+        obj = build_geometry(packet["geometry"], parse_obj(root / "mesh.obj", m["files"]["mesh.obj"]))
+        cache = {}
+        result = apply(obj, m, root, cache=cache)
+        other = obj.copy()
+        bpy.context.collection.objects.link(other)
+        assert apply(other, m, root, object_link=True, cache=cache) == result
+        assert other.active_material == obj.active_material and len(bpy.data.images) == 2
+        assert verify(other, m, root, object_link=True) == result
+        assert verify(obj, m, root) == result
+        tree = obj.active_material.node_tree
+        shader = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+        base = tree.nodes.active
+        glow = next(n for n in tree.nodes if n.type == "TEX_IMAGE" and n != base)
+        base.image, glow.image = glow.image, base.image
+        must_fail("base and emission swapped")
+        base.image, glow.image = glow.image, base.image
+        strength = shader.inputs["Emission Strength"]
+        strength.default_value = .5
+        must_fail("wrong emission strength")
+        strength.default_value = result["emission"]["strength"]
+        glow.image.alpha_mode = "STRAIGHT"
+        must_fail("wrong emission alpha")
+        glow.image.alpha_mode = "NONE"
+        glow.image.colorspace_settings.name = "Non-Color"
+        must_fail("wrong emission color space")
+        glow.image.colorspace_settings.name = "sRGB"
+        glow.extension = "EXTEND"
+        must_fail("wrong emission sampler")
+        glow.extension = "REPEAT"
+        assert verify(obj, m, root) == result
+        tree.links.remove(shader.inputs["Emission Color"].links[0])
+        must_fail("disconnected emission")
+        print("MATERIAL_DUAL_NEGATIVE_PASS")
+
+    sys.path.insert(0, str(here.parent))
+    from test_material_rules import make_typed_packet
+    with tempfile.TemporaryDirectory() as tmp:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        root = Path(tmp)
+        make_typed_packet(root)
+        packet = check_packet(root)
+        m = packet["manifest"]
+        obj = build_geometry(packet["geometry"], parse_obj(root / "mesh.obj", m["files"]["mesh.obj"]))
+        result = apply(obj, m, root)
+        assert [p.material_index for p in obj.data.polygons] == [0, 1]
+        assert len(bpy.data.materials) == 2 and len(bpy.data.images) == 1
+        assert verify(obj, m, root) == result
+        obj.data.polygons[0].material_index = 1
+        must_fail("wrong material index")
+        obj.data.polygons[0].material_index = 0
+        tree = obj.material_slots[1].material.node_tree
+        st = next(n for n in tree.nodes if n.type == "VECT_MATH")
+        st.inputs[1].default_value[1] = 1
+        must_fail("wrong UV scale")
+        st.inputs[1].default_value[1] = 2
+        st.inputs[2].default_value[0] = 1
+        must_fail("wrong UV offset")
+        st.inputs[2].default_value[0] = .25
+        assert verify(obj, m, root) == result
+        print("MATERIAL_TYPED_SLOTS_PASS")
