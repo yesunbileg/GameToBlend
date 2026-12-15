@@ -13,7 +13,25 @@ pub fn resolve<'a>(
     files: &'a [FileIdentity],
 ) -> Result<&'a FileIdentity, String> {
     if guid != [0u8; 16] {
-        return Err("unsupported GUID".to_string());
+        let (marker, name) = match external_path {
+            "Library/unity default resources" => (14, "unity default resources"),
+            "Resources/unity_builtin_extra" => (15, "unity_builtin_extra"),
+            _ => return Err("unsupported GUID".into()),
+        };
+        let mut expected = [0u8; 16];
+        expected[8] = marker;
+        if guid != expected || !current.source.starts_with("mognol/") {
+            return Err("unsupported GUID".into());
+        }
+        let source = format!("mognol/Resources/{name}");
+        let mut found = files
+            .iter()
+            .filter(|f| f.source == source && f.container == name);
+        let file = found.next().ok_or("missing player resource")?;
+        if found.next().is_some() {
+            return Err("ambiguous player resource".into());
+        }
+        return Ok(file);
     }
 
     if external_path.is_empty() || external_path.contains('\\') || external_path.contains('\0') {
@@ -199,6 +217,42 @@ mod tests {
         assert_eq!(result.unwrap_err(), "ambiguous sibling file identity");
     }
 
+    #[test]
+    fn builtin_requires_both_guid_and_exact_player_resource() {
+        let current = identity("mognol/level0", "level0");
+        let default = identity(
+            "mognol/Resources/unity default resources",
+            "unity default resources",
+        );
+        let extra = identity(
+            "mognol/Resources/unity_builtin_extra",
+            "unity_builtin_extra",
+        );
+        let files = [default.clone(), extra.clone()];
+        let mut guid = ZERO_GUID;
+        guid[8] = 14;
+        let path = "Library/unity default resources";
+        assert_eq!(resolve(&current, path, guid, &files).unwrap(), &default);
+        assert!(resolve(&current, path, guid, &[default.clone(), default]).is_err());
+        assert!(resolve(
+            &current,
+            path,
+            guid,
+            &[identity(
+                "other/Resources/unity default resources",
+                "unity default resources"
+            )]
+        )
+        .is_err());
+        guid[8] = 15;
+        assert!(resolve(&current, path, guid, &files).is_err());
+        assert_eq!(
+            resolve(&current, "Resources/unity_builtin_extra", guid, &files).unwrap(),
+            &extra
+        );
+        guid[9] = 1;
+        assert!(resolve(&current, "Resources/unity_builtin_extra", guid, &files).is_err());
+    }
     #[test]
     fn rejects_nonzero_guid() {
         let files = vec![identity("CAB-X", "CAB-X")];

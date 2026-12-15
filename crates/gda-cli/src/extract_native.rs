@@ -21,7 +21,27 @@ pub(crate) fn validate_player_layout(data: &[u8]) -> Result<()> {
     );
     Ok(())
 }
-fn category(class: i32, prefab: bool) -> Option<&'static str> {
+// These player resources have their own layouts. Only use the v21 object table.
+pub(crate) fn builtin(source: &str) -> bool {
+    matches!(
+        source,
+        "mognol/Resources/unity default resources" | "mognol/Resources/unity_builtin_extra"
+    )
+}
+pub(crate) fn validate_builtin(source: &str, sha: &str) -> Result<()> {
+    let baseline: Value = serde_json::from_str(include_str!("../../../docs/baseline.json"))?;
+    ensure!(
+        builtin(source)
+            && baseline["files"]
+                .as_array()
+                .context("files")?
+                .iter()
+                .any(|f| f["path"] == source && f["sha256"] == sha),
+        "unknown player resource"
+    );
+    Ok(())
+}
+pub(crate) fn category(class: i32, prefab: bool) -> Option<&'static str> {
     match class {
         1 if prefab => Some("prefab"),
         21 => Some("material"),
@@ -185,7 +205,14 @@ fn process(job: &Job, output: &Path) -> Result<Part> {
             .context("filename")?
             .to_str()
             .context("UTF8 filename")?;
-        serialized(&data, job, name, &folder, output, &mut part)?;
+        if builtin(&job.rel) {
+            validate_builtin(&job.rel, &job.sha)?;
+            gda_unity::serialized::objects(&data)?;
+            gda_unity::raw::write_new(&folder.join("serialized.assets"), &data)?;
+            part.serialized += 1;
+        } else {
+            serialized(&data, job, name, &folder, output, &mut part)?;
+        }
         nodes.push(standalone_node(name, folder.strip_prefix(output)?, &data));
     }
     gda_unity::raw::write_new(
@@ -216,6 +243,7 @@ pub fn extract(source: &Path, baseline: &Value, output: &Path) -> Result<Value> 
         }
         let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
         if !h.starts_with(b"UnityFS\0")
+            && !builtin(rel)
             && !rel.ends_with(".assets")
             && !rel.ends_with(".resS")
             && !rel.ends_with(".resource")

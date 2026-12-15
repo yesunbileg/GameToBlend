@@ -61,7 +61,17 @@ fn read_node(root: &Path, source: &str, sha: &str, entry: &Value) -> Result<Node
     let path = safe(root, field(entry, "folder")?)?.join("serialized.assets");
     let node_sha = field(entry, "sha256")?.to_owned();
     let data = checked_bytes(&path, &node_sha)?;
-    crate::extract_native::validate_player_layout(&data)?;
+    if crate::extract_native::builtin(source) {
+        crate::extract_native::validate_builtin(source, sha)?;
+        ensure!(
+            sha == node_sha
+                && Path::new(source).file_name().and_then(|n| n.to_str())
+                    == Some(field(entry, "node")?),
+            "player resource identity mismatch"
+        );
+    } else {
+        crate::extract_native::validate_player_layout(&data)?;
+    }
     let (objects, end, offset, be) = serialized::object_table(&data)?;
     let externals = external::externals(&data, end, offset, be)?;
     let ids = objects.iter().map(|o| (o.path_id, o.class_id)).collect();
@@ -122,10 +132,10 @@ fn load(root: &Path) -> Result<Vec<Node>> {
     );
     Ok(nodes)
 }
-fn supported(id: i32) -> bool {
+pub(crate) fn supported(id: i32) -> bool {
     matches!(id, 1 | 4 | 21 | 23 | 33 | 95 | 114 | 137 | 221)
 }
-fn metadata(class: i32, data: &[u8]) -> Result<Value> {
+pub(crate) fn metadata(class: i32, data: &[u8]) -> Result<Value> {
     match class {
         4 => transform::parse(data),
         21 => material::parse(data),
@@ -140,7 +150,11 @@ fn metadata(class: i32, data: &[u8]) -> Result<Value> {
         _ => anyhow::bail!("unsupported class"),
     }
 }
-fn collect_refs(v: &Value, path: &str, refs: &mut Vec<(String, i32, i64)>) -> Result<()> {
+pub(crate) fn collect_refs(
+    v: &Value,
+    path: &str,
+    refs: &mut Vec<(String, i32, i64)>,
+) -> Result<()> {
     match v {
         Value::Object(m) => {
             if m.contains_key("file_id") && m.contains_key("path_id") {
@@ -247,6 +261,9 @@ pub fn build(root: &Path, out: &Path) -> Result<Value> {
     let mut byclass = BTreeMap::<i32, [u64; 2]>::new();
     let mut reasons = BTreeMap::<String, u64>::new();
     for (i, n) in nodes.iter().enumerate() {
+        if crate::extract_native::builtin(&n.identity.source) {
+            continue;
+        }
         let bytes = checked_bytes(&n.path, &n.node_sha)?;
         for o in &n.objects {
             if !supported(o.class_id) {
