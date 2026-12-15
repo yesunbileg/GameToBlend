@@ -1,0 +1,14 @@
+[workspace]
+members = ["crates/gda-core", "crates/gda-catalog", "crates/gda-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.150"
+sha2 = "=0.10.9"
+rusqlite = "=0.32.1"
+anyhow = "=1.0.103"

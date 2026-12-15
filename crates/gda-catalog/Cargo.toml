@@ -1,0 +1,9 @@
+[package]
+name = "gda-catalog"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+gda-core = { path = "../gda-core" }
+rusqlite.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

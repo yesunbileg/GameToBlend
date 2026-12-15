@@ -1,0 +1,60 @@
+use anyhow::{bail, ensure, Context, Result};
+use gda_catalog::Catalog;
+use gda_core::{inspect_bank, sha256_file};
+use serde_json::{json, Value};
+use std::{
+    env,
+    fs::{self, File},
+    io::BufReader,
+    path::Path,
+};
+fn read_json(p: &str) -> Result<Value> {
+    Ok(serde_json::from_reader(BufReader::new(File::open(p)?))?)
+}
+fn run() -> Result<()> {
+    let a: Vec<String> = env::args().skip(1).collect();
+    match a.first().map(String::as_str) {
+        Some("bank") if a.len()==2=>{
+            let r=inspect_bank(&fs::read(&a[1])?)?;
+            println!("{}",serde_json::to_string_pretty(&r)?);
+        }
+        Some("verify-audio") if a.len() == 3 => {
+            let manifest=read_json(&a[1])?;
+            println!("{}",serde_json::to_string_pretty(&gda_core::verify_audio_manifest(Path::new(&a[2]),&manifest)?)?);
+        }
+        Some("hash") if a.len()==2=>println!("{}",sha256_file(Path::new(&a[1]))?),
+        Some("baseline") if a.len()==3=>{
+            let m=read_json(&a[1])?;
+            let root=Path::new(&a[2]).canonicalize()?;
+            let mut n=0;
+            for f in m["files"].as_array().context("missing files")?{
+                let p=f["path"].as_str().context("missing path")?;
+                let full=root.join(p).canonicalize()?;
+                ensure!(full.starts_with(&root),"path escape");
+                ensure!(full.metadata()?.len()==f["size"].as_u64().context("size")?,"size mismatch: {p}");
+                ensure!(sha256_file(&full)?==f["sha256"].as_str().context("digest")?,"hash mismatch: {p}");
+                n+=1;
+            }
+            println!("{}",json!({"files_verified":n,"failed":0}));
+        }
+        Some("import-inventory") if a.len()==7=>{
+            let baseline=read_json(&a[1])?;
+            let mut c=Catalog::open(Path::new(&a[3]))?;
+            let n=c.import_inventory(&baseline,BufReader::new(File::open(&a[2])?),&a[4],&a[5],&a[6])?;
+            println!("{}",json!({"rows_imported":n,"unique_asset_keys":c.count()?,"types":c.summary()?}));
+        }
+        Some("catalog") if a.len()==2=>{
+            let c=Catalog::open(Path::new(&a[1]))?;
+            println!("{}",json!({"unique_asset_keys":c.count()?,"types":c.summary()?}));
+        }
+        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
+        _=>bail!("invalid command; use --help"),
+    }
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e:#}");
+        std::process::exit(2);
+    }
+}

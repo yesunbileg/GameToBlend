@@ -1,0 +1,12 @@
+[package]
+name = "gda-cli"
+version.workspace = true
+edition.workspace = true
+[[bin]]
+name = "game-direct-api"
+path = "src/main.rs"
+[dependencies]
+gda-core = { path = "../gda-core" }
+gda-catalog = { path = "../gda-catalog" }
+serde_json.workspace = true
+anyhow.workspace = true
