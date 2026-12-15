@@ -1,4 +1,4 @@
-"""Optional Blender CPU proof for the reviewed WzDiffuse texture × tint.
+"""Optional Blender CPU check for the reviewed base and emission paths.
 
 blender -b --factory-startup --disable-autoexec --python-exit-code 1 \
   --python verify_swatches.py -- PACKET_DIR PREVIEW.blend
@@ -17,7 +17,7 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from preview_static import digest, parse_obj, validate
-from proof_static import check_packet
+from proof_static import CORE_SCHEMA, CORE_SHADER, check_packet, emission_strength
 from verify_geometry import require
 
 WZ_DIFFUSE = "75fb554d3eddaff21fc48493db5992d8dedcaab8c6386c660384d002ccdb8143"
@@ -27,7 +27,8 @@ TOLERANCE = 1e-5
 def recipe(packet):
     slot = packet["authored"]["slots"][0]
     shader = next(a for a in packet["selection"]["linked"] if a["id"] == slot["shader_id"])
-    require(shader["sha256"] == WZ_DIFFUSE, "unreviewed color recipe")
+    core = packet["manifest"]["schema"] == CORE_SCHEMA
+    require(shader["sha256"] == (CORE_SHADER if core else WZ_DIFFUSE), "unreviewed color recipe")
     return next(c["rgba"][:3] for c in slot["colors"] if c["property"] == "_StandaloneColor")
 
 
@@ -66,6 +67,7 @@ def emission(material):
     emit = tree.nodes.new("ShaderNodeEmission")
     tree.links.new(src, emit.inputs["Color"])
     tree.links.new(emit.outputs[0], surface)
+    return shader, emit
 
 
 def grid(obj, centers, n):
@@ -87,7 +89,6 @@ def grid(obj, centers, n):
     bpy.context.collection.objects.link(target)
     mesh.materials.append(obj.active_material)
     obj.hide_render = True
-    emission(target.active_material)
     return [layer.data[p.loop_start].uv.copy() for p in mesh.polygons]
 
 
@@ -113,11 +114,14 @@ def sample(n, count):
         require("FINISHED" in bpy.ops.render.render(write_still=True), "CPU color check")
         image = bpy.data.images.load(scene.render.filepath, check_existing=False)
         require(tuple(image.size) == (8 * n, 8 * n), "swatch grid")
+        pixels = array("f", [0.0]) * (4 * (8 * n) ** 2)
+        image.pixels.foreach_get(pixels)
+        bpy.data.images.remove(image)
         out = []
         for i in range(count):
             x, y = (i % n) * 8 + 4, (i // n) * 8 + 4
             offset = 4 * (y * 8 * n + x)
-            out.append(tuple(image.pixels[offset:offset + 4]))
+            out.append(tuple(pixels[offset:offset + 4]))
         return out
 
 
@@ -140,17 +144,57 @@ def main():
     obj = bpy.context.scene.objects[0]
     centers = [tuple(sum(geometry[1][v][axis] for v in face) / 3 for axis in (0, 1))
                for face in geometry[3]]
-    n = ceil(sqrt(len(centers) + 1))
-    samples = grid(obj, centers, n)
-    source = bpy.data.images.load(str(root / "texture.png"), check_existing=False)
+    srgb = m["texture"]["color_space"] == 1
+    probes = list(centers)
+    if "emission" in m:
+        # UV centroids may all sample black. Also exercise the brightest
+        # texel without counting this control as an actual mesh sample.
+        import numpy as np
+        glow = read_pixels(root / "emission.png")
+        pixels, w, h = glow
+        peak = int(np.frombuffer(pixels, dtype=np.float32).reshape(-1, 4)[:, :3].max(axis=1).argmax())
+        probes.append(((peak % w + .5) / w, (peak // w + .5) / h))
+    n = ceil(sqrt(len(probes) + 1))
+    samples = grid(obj, probes, n)
+    shader, emit = emission(obj.active_material)
+    actual, error, sensitivity = check_channel(n, samples, read_pixels(root / "texture.png"), srgb, tint)
+    report = {
+        "blend_sha256": before, "uv_centroids": len(centers), "max_linear_rgb_error": error,
+        "backface_culled": True, "tint": tint,
+        "sampling": "bilinear_repeat_then_srgb_decode" if srgb else "bilinear_repeat_linear",
+        "max_delta_if_decoded_before_filtering": sensitivity,
+        "chromatic": sum(max(a[:3]) - min(a[:3]) > TOLERANCE for a in actual[:len(centers)]),
+        "scope": "Base color and culling only; not gameplay, lighting or shader parity.",
+    }
+    if "emission" in m:
+        color = shader.inputs["Emission Color"].links[0].from_socket
+        obj.active_material.node_tree.links.new(color, emit.inputs["Color"])
+        emit.inputs["Strength"].default_value = shader.inputs["Emission Strength"].default_value
+        strength = emission_strength(packet["authored"]["slots"][0])
+        values, delta, _ = check_channel(n, samples, glow, True, [strength] * 3)
+        brightest = max(values[-2][:3])
+        require(brightest > TOLERANCE, "emission control")
+        report["emission"] = dict(max_linear_rgb_error=delta, control_peak=brightest,
+                                  nonzero_centroids=sum(max(a[:3]) > TOLERANCE for a in values[:-2]))
+        report["scope"] = "Base color, emission inputs and backface culling sampled independently."
+    require(before == digest(path), "unmodified preview")
+    print("CPU_SWATCH_PASS", json.dumps(report))
+
+
+def read_pixels(path):
+    source = bpy.data.images.load(str(path), check_existing=False)
     source.alpha_mode = "NONE"
     w, h = source.size
     require(not source.is_float and 0 < w * h <= 16_777_216, "8-bit source within swatch budget")
-    srgb = m["texture"]["color_space"] == 1
     pixels = array("f", [0.0]) * (4 * w * h)
     source.pixels.foreach_get(pixels)
+    bpy.data.images.remove(source)
+    return pixels, w, h
+
+
+def check_channel(n, samples, source, srgb, tint):
+    pixels, w, h = source
     expected_rgb, sensitivities = zip(*(expected(pixels, w, h, srgb, uv, tint) for uv in samples))
-    del pixels
     actual = sample(n, len(samples))
     require(all(isfinite(c) for color in actual for c in color), "finite swatches")
     require(all(abs(a[3] - 1) < 1e-5 for a in actual[:-1]), "opaque front-facing samples")
@@ -158,15 +202,7 @@ def main():
     error = max(abs(a[j] - b[j]) for a, b in zip(actual[:-1], expected_rgb[:-1], strict=True)
                 for j in range(3))
     require(error < TOLERANCE, f"RGB error {error:.8g}")
-    require(before == digest(path), "unmodified preview")
-    print("CPU_SWATCH_PASS", json.dumps({
-        "blend_sha256": before, "uv_centroids": len(centers), "max_linear_rgb_error": error,
-        "backface_culled": True, "tint": tint,
-        "sampling": "bilinear_repeat_then_srgb_decode" if srgb else "bilinear_repeat_linear",
-        "max_delta_if_decoded_before_filtering": max(sensitivities),
-        "chromatic": sum(max(a[:3]) - min(a[:3]) > TOLERANCE for a in actual[:-1]),
-        "scope": "Base color and culling only; not gameplay, lighting or shader parity.",
-    }))
+    return actual, error, max(sensitivities)
 
 
 if __name__ == "__main__":

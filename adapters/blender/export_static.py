@@ -15,9 +15,9 @@ import sys
 import tempfile
 
 if __package__:
-    from .proof_static import check_packet
+    from .proof_static import CORE_SCHEMA, EMISSION_PROPERTY, check_packet, emission_strength
 else:
-    from proof_static import check_packet
+    from proof_static import CORE_SCHEMA, EMISSION_PROPERTY, check_packet, emission_strength
 
 
 def require(condition, label):
@@ -55,11 +55,19 @@ def check_shader_proof(packet, material):
     slot = packet["authored"]["slots"][0]
     shader = next(n for n in packet["selection"]["linked"] if n["id"] == slot["shader_id"])
     tint = next(c["rgba"] for c in slot["colors"] if c["property"] == "_StandaloneColor")
+    doc = packet["manifest"]
+    core = doc["schema"] == CORE_SCHEMA
     expected = {
-        "material_id": slot["material_id"], "texture_id": packet["manifest"]["texture_id"],
-        "shader_sha256": shader["sha256"], "mapping": "wzdiffuse-v1", "property": "_MainTex",
+        "material_id": slot["material_id"], "texture_id": doc["texture_id"],
+        "shader_sha256": shader["sha256"], "property": "_MainTex",
+        "mapping": "wzcorewar-forward-v1" if core else "wzdiffuse-v1",
         "tint_property": "_StandaloneColor", "tint": tint[:3] + [1.0], "cull": "Back",
     }
+    require(("emission" in material) == core, "unexpected emission proof")
+    if core:
+        expected["emission"] = dict(
+            texture_id=doc["emission_texture_id"], packed_sha256=doc["files"]["emission.png"],
+            property=EMISSION_PROPERTY, color_space="sRGB", strength=emission_strength(slot))
     require(all(material.get(k) == v for k, v in expected.items()),
             "inconsistent shader proof")
 
@@ -91,7 +99,9 @@ def export_static(binary, blender, source, owner, renderer, output):
         checked = check_packet(packet)
         doc = checked["manifest"]
         ids = ("owner_id", "renderer_id", "mesh_id", "texture_id")
-        require(doc["schema"] == "gdatb.static.v1" and doc["owner_id"] == owner
+        if doc["schema"] == CORE_SCHEMA:
+            ids += ("emission_texture_id",)
+        require(doc["owner_id"] == owner
                 and doc["renderer_id"] == renderer
                 and all(native[k] == doc[k] for k in ids), "native identity mismatch")
 

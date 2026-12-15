@@ -9,9 +9,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .test_static_proof import make_packet
+    from .test_static_proof import make_emission_packet, make_packet
 else:
-    from test_static_proof import make_packet
+    from test_static_proof import make_emission_packet, make_packet
 
 
 BLENDER = shutil.which(os.environ.get("BLENDER", "blender"))
@@ -86,6 +86,37 @@ bpy.ops.wm.save_as_mainfile(filepath=file)
         error = self.verify(ok=False)
         self.assertFalse(self.receipt.exists())
         return error
+
+    def test_emission_survives_reopen_append_and_rejects_rewiring(self):
+        self.manifest, _, _ = make_emission_packet(self.packet)
+        self.asset = self.directory / "emission.blend"
+        self.run_blender("--python", DRIVER, "--", "export", self.packet, self.asset)
+        self.verify()
+        data = json.loads(self.receipt.read_bytes())
+        from adapters.blender.export_static import check_packet, check_shader_proof
+        checked = check_packet(self.packet)
+        check_shader_proof(checked, data["material"])
+        branch = data["material"]["emission"]
+        self.assertEqual(branch["texture_id"], self.manifest["emission_texture_id"])
+        self.assertEqual(branch["packed_sha256"], self.manifest["files"]["emission.png"])
+        self.assertAlmostEqual(branch["strength"], 1.8)
+        for wrong in ({"strength": 0.0}, {"packed_sha256": self.manifest["files"]["texture.png"]}):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                check_shader_proof(checked, dict(data["material"], emission=branch | wrong))
+        result = self.run_blender("--python", DRIVER.with_name("verify_swatches.py"),
+                                  "--", self.packet, self.asset)
+        line = next(s for s in result.splitlines() if s.startswith("CPU_SWATCH_PASS "))
+        glow = json.loads(line.partition(" ")[2])["emission"]
+        self.assertAlmostEqual(glow["control_peak"], 1.8, places=5)
+        self.assertLess(glow["max_linear_rgb_error"], 1e-5)
+        self.assertEqual(glow["nonzero_centroids"], 1)
+        self.receipt.unlink()
+        error = self.mutate("""
+tree = obj.active_material.node_tree
+shader = next(n for n in tree.nodes if n.type == 'BSDF_PRINCIPLED')
+tree.links.new(tree.nodes.active.outputs["Color"], shader.inputs["Emission Color"])
+""")
+        self.assertIn("ValueError", error)
 
     def test_inactive_layer_override_rejected(self):
         error = self.mutate("""

@@ -13,6 +13,14 @@ from pathlib import Path
 import re
 import struct
 
+# Serialized identities of the two-map material independently checked in
+# examples/scene_pilot. Other shaders and material variants stay out of scope.
+CORE_SHADER = "16fe9617da4d53deab56f7e0afc60afe4dc7e066e10298f3796af8a0f9dc202a"
+CORE_MATERIAL = "f963d05d9a240204b6af50234fffb15111f291fa88dd3a9ec327008169658473"
+CORE_SCHEMA = "gdatb.static.emission.v1"
+EMISSION_PROPERTY = "_EmissivieTexture"
+_CORE_KEYWORDS = ("_DISSOLVEINVERT_OFF _DISSOLVE_OFF _EMISSION _FOG _RIM_OFF "
+                  "_SPECULAR_OFF _TRIPLANARFROMTOP_OFF _VIEWPORT_RIM")
 _WZ_DIFFUSE = "75fb554d3eddaff21fc48493db5992d8dedcaab8c6386c660384d002ccdb8143"
 _FILES = {"selection.json", "authored.json", "mesh.obj", "texture.png"}
 
@@ -107,7 +115,7 @@ def _properties(mat, slot):
                     _require(_number(value), "float property")
 
 
-def _graph(m, s):
+def _graph(m, s, *, allow_emission=False):
     """Only checks information present in the serialized scene selection."""
     _require(m["game"] == "wz2" and _digest(m["build"]), "scope")
     _require(s["evidence"] == "SERIALIZED_REFERENCES" and s["truncated"] is False
@@ -129,8 +137,14 @@ def _graph(m, s):
     _require(s["root"]["id"] == owner["id"], "owner identity")
     _require(assets[mesh["id"]]["type"] == "mesh" and assets[material["id"]]["type"] == "material"
              and assets[shader["id"]]["type"] == "shader", "typed assets")
-    texture = one(28)
-    _require(set(assets) == {v["id"] for v in (owner, mesh, texture, material, shader)},
+    shader_sha = assets[shader["id"]]["sha256"]
+    core = allow_emission and shader_sha == CORE_SHADER and assets[material["id"]]["sha256"] == CORE_MATERIAL
+    if core:
+        textures = [n for n in nodes.values() if n["class_id"] == 28]
+        _require(len(textures) == 2, "expected two distinct texture assets")
+    else:
+        textures = [one(28)]
+    _require(set(assets) == {v["id"] for v in (owner, mesh, *textures, material, shader)},
              "unexpected linked asset")
     _require(all(n["class_id"] in (1, 4, 21, 23, 28, 33, 43, 48, 64, 65)
                  for n in nodes.values()), "unsupported component")
@@ -167,39 +181,62 @@ def _graph(m, s):
     mat = material["metadata"]
     edge(material, "shader", shader, mat["shader"])
     names = _table(mat["textures"], "texture")
-    _require(assets[shader["id"]]["sha256"] == _WZ_DIFFUSE
-             and mat["keywords"] == "" and mat["render_queue"] == -1 and mat["disabled_passes"] == []
+    _require((core or shader_sha == _WZ_DIFFUSE)
+             and mat["keywords"] == (_CORE_KEYWORDS if core else "")
+             and mat["render_queue"] == -1 and mat["disabled_passes"] == []
              and "_StandaloneColor" in mat["colors"], "unsupported shader variant or missing tint")
     tint = mat["colors"]["_StandaloneColor"]
     _require(isinstance(tint, list) and len(tint) == 4
              and all(_number(c) and 0 <= c <= 1 for c in tint), "invalid _StandaloneColor")
-    _require("_MainTex" in names and "_texcoord" in names
-             and assets[texture["id"]]["type"] == "texture", "expected _MainTex and _texcoord")
+    roles = {"_MainTex"}
+    if core:
+        roles.add(EMISSION_PROPERTY)
+        # A direct RGB link is exact only for the reviewed unit emission tint.
+        _require(mat["colors"]["_EmisColor"] == [1, 1, 1, 1]
+                 and mat["floats"]["_EmissiveIntensity"] == 1.7999999523162842,
+                 "unreviewed emission parameters")
+    _require((roles | {"_texcoord"}) <= names.keys()
+             and all(assets[t["id"]]["type"] == "texture" for t in textures), "texture slots")
+    bound = {}
     for index, prop in enumerate(mat["textures"]):
         name = prop["property"]
-        if name in ("_MainTex", "_texcoord"):
+        if name in roles or name == "_texcoord":
             _require(prop["scale"] == [1, 1] and prop["offset"] == [0, 0]
                      and all(map(_number, [*prop["scale"], *prop["offset"]])),
                      "unsupported texture transform")
-        if name != "_MainTex":
+        if name not in roles:
             _pointer(prop["texture"], material, None)
             continue
-        edge(material, f"textures[{index}].texture", texture, prop["texture"])
+        ptr = prop["texture"]
+        targets = [t for t in textures if t["path_id"] == ptr["path_id"]]
+        _require(len(targets) == 1 and (not core or ptr["file_id"] == 0), "texture pointer")
+        edge(material, f"textures[{index}].texture", targets[0], ptr)
+        bound[name] = targets[0]["id"]
+    _require(len(set(bound.values())) == len(roles), "aliased texture slots")
     actual = Counter((e["from"], e["relation"], e["to"]) for e in s["links"])
     _require(actual == expected, "serialized reference graph")
     ids = dict(owner_id=owner["id"], renderer_id=renderer["id"],
-               mesh_id=mesh["id"], texture_id=texture["id"])
+               mesh_id=mesh["id"], texture_id=bound["_MainTex"])
+    if core:
+        ids["emission_texture_id"] = bound[EMISSION_PROPERTY]
     return ids, assets[mesh["id"]], material, shader
 
 
 def candidate_ids(status, selection):
     """Pre-filter only: geometry, pixel payloads and Blender remain unverified."""
-    return _graph(status, selection)[0]
+    return _graph(status, selection, allow_emission=True)[0]
 
 
-def _validate(m, s, a):
-    _require(m["schema"] == "gdatb.static.v1" and m["main_property"] == "_MainTex", "scope")
-    ids, mesh, material, shader = _graph(m, s)
+def emission_strength(slot):
+    return next(f["value"] for f in slot["floats"] if f["property"] == "_EmissiveIntensity")
+
+
+def validate_bindings(m, s, a):
+    core = m["schema"] == CORE_SCHEMA
+    _require((core or m["schema"] == "gdatb.static.v1") and m["main_property"] == "_MainTex", "scope")
+    ids, mesh, material, shader = _graph(m, s, allow_emission=core)
+    _require(("emission_texture_id" in ids) == core and ("emission_texture_id" in m) == core
+             and ("emission" in m) == core, "emission schema mismatch")
     _require(all(m[k] == v for k, v in ids.items()), "manifest identity")
     _require(all(a[k] == m[k] for k in ("game", "build", "renderer_id"))
              and len(a["slots"]) == 1, "authored scope")
@@ -209,8 +246,10 @@ def _validate(m, s, a):
              "authored material or shader")
     mat = material["metadata"]
     _properties(mat, slot)
-    expected = {row["property"]: m["texture_id"] if row["property"] == "_MainTex" else "unbound"
-                for row in mat["textures"]}
+    expected = {row["property"]: "unbound" for row in mat["textures"]}
+    expected["_MainTex"] = m["texture_id"]
+    if core:
+        expected[EMISSION_PROPERTY] = m["emission_texture_id"]
     _require(_table(slot["textures"], "texture_id") == expected, "authored texture bindings")
     return mesh
 
@@ -224,13 +263,19 @@ def _packet(directory):
     _require(not root.is_symlink() and root.is_dir(), "packet directory")
     m = _read(root, "manifest.json")
     files = m["files"]
-    _require(set(files) == _FILES, "manifest file set")
+    core = m["schema"] == CORE_SCHEMA
+    _require(set(files) == (_FILES | {"emission.png"} if core else _FILES), "manifest file set")
     for digest in files.values():
         _digest(digest)
     s = _read(root, "selection.json", files["selection.json"])
     a = _read(root, "authored.json", files["authored.json"])
-    mesh = _validate(m, s, a)
-    for block in (m["mesh"], m["texture"]):
+    mesh = validate_bindings(m, s, a)
+    images = {"texture.png": m["texture"]}
+    if core:
+        images["emission.png"] = m["emission"]
+        _require(m["emission"]["payload_sha256"] != m["texture"]["payload_sha256"]
+                 and files["emission.png"] != files["texture.png"], "duplicate emission payload")
+    for block in (m["mesh"], *images.values()):
         _digest(block["payload_sha256"])
         source = block["source"]
         _require(source.startswith("mognol/") and not set(source.split("/")) & {"", ".", ".."}
@@ -239,13 +284,15 @@ def _packet(directory):
     _require(_integer(g["vertices"]) and _integer(g["triangles"]) and _integer(g["submeshes"])
              and g["submeshes"] == 1 and g["uv0"] is True and g["normals"] is True, "geometry")
     _read(root, "mesh.obj", files["mesh.obj"])
-    t = m["texture"]
-    _require(type(t["format"]) is int and t["format"] in (3, 4, 10, 12, 25)
-             and type(t["color_space"]) is int and t["color_space"] in (0, 1), "unsupported RGB texture")
-    header = _read(root, "texture.png", files["texture.png"])[:24]
-    _require(_integer(t["width"]) and _integer(t["height"])
-             and header[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
-             and header[16:] == struct.pack(">II", t["width"], t["height"]), "texture dimensions")
+    for filename, t in images.items():
+        if core:
+            _require(t["format"] == 25 and t["color_space"] == 1, "expected sRGB BC7")
+        _require(type(t["format"]) is int and t["format"] in (3, 4, 10, 12, 25)
+                 and type(t["color_space"]) is int and t["color_space"] in (0, 1), "unsupported RGB texture")
+        header = _read(root, filename, files[filename])[:24]
+        _require(_integer(t["width"]) and _integer(t["height"])
+                 and header[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+                 and header[16:] == struct.pack(">II", t["width"], t["height"]), "texture dimensions")
     row = dict(name=mesh["name"], source=g["source"], source_sha256=mesh["source_sha256"],
                container=mesh["member"], path_id=mesh["path_id"],
                result=dict(g, file="mesh.obj", sha256=files["mesh.obj"]))

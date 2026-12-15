@@ -21,7 +21,7 @@ The CLI expects the parent directory of `mognol/`. This example selects the
 TrainStation padlock on the pinned build. To select another object, take
 `root.id` and the corresponding `objects[].id` for class 23 from the same
 `GET /v1/instances` selection. The backend does not have to stay open during
-the export. The separate Blender adapter was exercised with 5.3.0.
+the export. The static adapter was tested with Blender 5.3.1.
 
 ```sh
 OWNER_ID=0112b2e8fcee75fcdd4c4c379c64221b11711e71fa600075f3108bf895672dee
@@ -66,8 +66,9 @@ Alternatively, run each step in its own process. All outputs must be new.
 
 1. Rust resolves typed serialized references, verifies the source catalog,
    and writes a new packet with `selection.json`, `authored.json`, `mesh.obj`,
-   `texture.png` and, last, `manifest.json` containing four SHA-256 digests.
-   `STATIC_INPUT` means packet written, not a valid Blender asset.
+   `texture.png` and, for the reviewed two-map material, `emission.png`.
+   It writes `manifest.json` last with the SHA-256 of each file.
+   `STATIC_INPUT` confirms packet creation. Blender checks follow separately.
 2. The Blender adapter rejects unsupported connections and checks hash-derived IDs
    and exact packet bytes before constructing geometry and the material.
    Trust only local packets from this build. A self-consistent manifest alone
@@ -85,16 +86,40 @@ Optional CPU check with the retained packet:
   --python adapters/blender/verify_swatches.py -- packet preview.blend
 ```
 
-This independently samples the base-color path at triangle UV centroids in
-an in-memory diagnostic scene, with a reversed quad as a backface control.
-It does not change the saved file or prove matching Unity lighting.
+This checks base color and any reviewed emission at each triangle's UV
+centroid in memory. A reversed quad checks backface culling. For emission,
+a separate probe samples the brightest texel so a mesh that samples only
+black cannot hide a disconnected input. The probe is excluded from the
+mesh statistics. The saved file stays unchanged.
 
-**Scope:** one active, unbatched, single-submesh MeshRenderer, normals, UV0,
-one linked RGB base texture and one reviewed opaque shader. Unsupported
-shaders, missing references, extra texture maps, skinned geometry, animations,
-dynamic runtime changes and missing evidence must be handled separately;
-never substitute another asset by name or fill a missing channel with white.
-A static result does not prove absence of script overrides in an ancestor.
+### Two packed textures on a single object
+
+The direct exporter supports the reviewed opaque WzDiffuse pass and the
+exact WzCoreWar material and shader pair verified in
+[the scene pilot](../examples/scene_pilot/README.md). The Rust exporter
+resolves both authored references directly. This path requires neither
+the legacy worker nor UnityPy. To try the TrainStation desk light, run
+
+```sh
+OWNER_ID=26c87d9e0218bf4d90d99005ea575f8321e5e23de8cc2c7941908a86ed64324a
+RENDERER_ID=600b086b067f5c55cf80e3c2f9b320fdbf4c38f3bcf83265c68abc1cabd0f686
+python3 adapters/blender/export_static.py --binary "$GDA" --blender "$BLENDER" \
+  "$SOURCE_ROOT" "$OWNER_ID" "$RENDERER_ID" ./new-desk-light
+```
+
+The `gdatb.static.emission.v1` packet uses the authored spelling
+`_EmissivieTexture`. Both sRGB BC7 images use UV0 with identity transforms.
+`_MainTex` is multiplied by `_StandaloneColor`. With the verified white
+`_EmisColor`, the second image drives Emission Color directly and
+`_EmissiveIntensity` supplies Emission Strength. Reopen and Append check
+each packed image digest, link and parameter. The receipt records both IDs.
+
+`static_candidates.py` includes `emission_texture_id` for eligible pairs.
+The [bulk exporter](../examples/auto_export/README.md) retains its single-map
+WzDiffuse scope. Neither path accepts arbitrary extra maps. Both require
+one active, unbatched MeshRenderer with one submesh, UV0 and normals.
+Scene placement, full shader behavior, runtime overrides, rigs and Actions
+are outside this check.
 
 ### BC7 texture verification
 

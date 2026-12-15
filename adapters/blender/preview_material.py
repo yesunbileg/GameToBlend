@@ -1,8 +1,9 @@
-"""Prove one opaque RGB base-map link for the static preview, not shader parity.
+"""Check the reviewed opaque RGB paths on a static Blender preview.
 
 Only call after proof_static.check_packet has established exact serialized links
 and UV transform. Native PNG output already converts Unity row order.
 """
+from array import array
 import hashlib
 import json
 import math
@@ -10,8 +11,10 @@ from pathlib import Path
 
 import bpy
 
-# Reviewed WzDiffuse serialized shader, not its display name, object ID, or bundle hash.
-WZ_DIFFUSE = "75fb554d3eddaff21fc48493db5992d8dedcaab8c6386c660384d002ccdb8143"
+if __package__:
+    from .proof_static import CORE_SCHEMA, EMISSION_PROPERTY, emission_strength, validate_bindings
+else:
+    from proof_static import CORE_SCHEMA, EMISSION_PROPERTY, emission_strength, validate_bindings
 
 
 def require(test, label):
@@ -27,20 +30,13 @@ def _binding(m, root):
     raw = (Path(root) / "authored.json").read_bytes()
     require(digest(raw) == m["files"]["authored.json"], "authored SHA")
     doc = json.loads(raw)
-    require(all(doc[k] == m[k] for k in ("game", "build", "renderer_id")), "authored identity")
-    require(len(doc["slots"]) == 1 and doc["slots"][0]["slot"] == 0, "single source slot")
-    slot = doc["slots"][0]
     selection = (Path(root) / "selection.json").read_bytes()
     require(digest(selection) == m["files"]["selection.json"], "selection SHA")
-    shaders = [n for n in json.loads(selection)["linked"] if n["id"] == slot["shader_id"]]
-    require(len(shaders) == 1 and shaders[0]["type"] == "shader"
-            and shaders[0]["sha256"] == WZ_DIFFUSE, "unreviewed shader digest")
-    prop = m["main_property"]
-    bound = [t for t in slot["textures"] if t["texture_id"] != "unbound"]
-    require(prop == "_MainTex" and bound == [{"property": prop, "texture_id": m["texture_id"]}],
-            "one resolved base map only")
-    # Other serialized colors may be stale. The reviewed opaque pass uses RGB
-    # from _StandaloneColor only, and outputs alpha 1 independently of MainTex.
+    graph = json.loads(selection)
+    validate_bindings(m, graph, doc)
+    slot = doc["slots"][0]
+    shader = next(n for n in graph["linked"] if n["id"] == slot["shader_id"])
+    core = m["schema"] == CORE_SCHEMA
     tints = [c["rgba"] for c in slot["colors"] if c["property"] == "_StandaloneColor"]
     require(len(tints) == 1 and len(tints[0]) == 4 and all(0 <= c <= 1 for c in tints[0]),
             "missing or unsupported _StandaloneColor")
@@ -50,29 +46,37 @@ def _binding(m, root):
     # UnityCsReference GraphicsEnums.cs: TextureColorSpace.Linear=0, sRGB=1.
     require(type(tex["color_space"]) is int and tex["color_space"] in (0, 1), "unknown texture color space")
     tags = {"gdatb_material_id": slot["material_id"], "gdatb_shader_id": slot["shader_id"],
-            "gdatb_property": prop, "gdatb_texture_id": m["texture_id"]}
-    tags["gdatb_shader_sha256"] = WZ_DIFFUSE
-    tags["gdatb_mapping"] = "wzdiffuse-v1"
+            "gdatb_property": m["main_property"], "gdatb_texture_id": m["texture_id"]}
+    tags["gdatb_shader_sha256"] = shader["sha256"]
+    tags["gdatb_mapping"] = "wzcorewar-forward-v1" if core else "wzdiffuse-v1"
+    if core:
+        tags["gdatb_emission_texture_id"] = m["emission_texture_id"]
     tags["gdatb_serialized_slot"] = json.dumps(slot, sort_keys=True, separators=(",", ":"))
-    return tags, tint, "sRGB" if tex["color_space"] else "Non-Color"
+    color_space = "sRGB" if tex["color_space"] else "Non-Color"
+    return tags, tint, color_space, emission_strength(slot) if core else 0.0
+
+
+def _image(root, manifest, filename, identity, color_space):
+    raw = (Path(root) / filename).read_bytes()
+    require(digest(raw) == manifest["files"][filename], "PNG SHA")
+    image = bpy.data.images.load(str(Path(root) / filename), check_existing=False)
+    image.name = "RGB " + identity[:16]
+    image["gdatb_texture_id"] = identity
+    image.colorspace_settings.name = color_space
+    # Both reviewed paths sample RGB even when stored alpha is zero.
+    image.alpha_mode = "NONE"
+    image.filepath_raw = "//" + identity + ".png"
+    image.pack(data=raw, data_len=len(raw))
+    return image
 
 
 def apply(obj, manifest, root):
-    """Build the supported UV0 → image → Base Color → Surface path once."""
-    tags, tint, color_space = _binding(manifest, root)
+    """Build the UV0 base map and the optional reviewed emissive branch."""
+    tags, tint, color_space, strength = _binding(manifest, root)
     require(not obj.material_slots, "refusing to replace materials")
-    png = Path(root) / "texture.png"
-    raw = png.read_bytes()
-    require(digest(raw) == manifest["files"]["texture.png"], "PNG SHA")
-    image = bpy.data.images.load(str(png), check_existing=False)
-    image.name = "RGB " + manifest["texture_id"][:16]
-    image["gdatb_texture_id"] = manifest["texture_id"]
-    image.colorspace_settings.name = color_space
-    # The opaque shader samples RGB even at texels whose stored alpha is zero.
-    image.alpha_mode = "NONE"
-    image.filepath_raw = "//" + manifest["texture_id"] + ".png"
-    image.pack(data=raw, data_len=len(raw))
-    mat = bpy.data.materials.new("Base map " + tags["gdatb_material_id"][:16])
+    image = _image(root, manifest, "texture.png", manifest["texture_id"], color_space)
+    label = "Base + emission " if strength else "Base map "
+    mat = bpy.data.materials.new(label + tags["gdatb_material_id"][:16])
     for key, value in tags.items():
         mat[key] = value
     mat.diffuse_color = tint
@@ -107,6 +111,14 @@ def apply(obj, manifest, root):
     tree.links.new(shader.outputs["BSDF"], mix.inputs[1])
     tree.links.new(back.outputs[0], mix.inputs[2])
     tree.links.new(mix.outputs[0], out.inputs["Surface"])
+    if strength:
+        glow = tree.nodes.new("ShaderNodeTexImage")
+        glow.label = EMISSION_PROPERTY
+        glow.location = (-700, -390)
+        glow.image = _image(root, manifest, "emission.png", manifest["emission_texture_id"], "sRGB")
+        tree.links.new(uv.outputs["UV"], glow.inputs["Vector"])
+        tree.links.new(glow.outputs["Color"], shader.inputs["Emission Color"])
+        shader.inputs["Emission Strength"].default_value = strength
     tree.nodes.active = tex
     obj.data.materials.append(mat)
     return verify(obj, manifest, root)
@@ -117,6 +129,12 @@ def _samples(mesh, uv, image, tint):
     w, h = image.size
     step = max(1, math.ceil(len(mesh.polygons) / 1024))
     chromatic = count = 0
+    # Blender can expand the whole image on every pixel read. Read the
+    # buffer once, within the same 16 MP budget as the CPU color check.
+    pixels = image.pixels
+    if w * h <= 16_777_216:
+        pixels = array("f", [0.0]) * (4 * w * h)
+        image.pixels.foreach_get(pixels)
     for i in range(0, len(mesh.polygons), step):
         corners = [uv.data[j].uv for j in mesh.polygons[i].loop_indices]
         require(len(corners) == 3, "triangle topology")
@@ -124,7 +142,7 @@ def _samples(mesh, uv, image, tint):
         require(math.isfinite(u) and math.isfinite(v), "finite UVs")
         x, y = int((u % 1) * w) % w, int((v % 1) * h) % h
         index = 4 * (y * w + x)
-        rgba = image.pixels[index:index + 4]
+        rgba = pixels[index:index + 4]
         require(len(rgba) == 4 and all(map(math.isfinite, rgba)), "image pixel data")
         # Blender exposes 8-bit PNG pixels as normalized storage values here.
         rgb = rgba[:3]
@@ -142,7 +160,7 @@ def _same(left, right):
 
 def verify(obj, manifest, root):
     """Check the saved datablocks and their exact links, not just node existence."""
-    tags, tint, color_space = _binding(manifest, root)
+    tags, tint, color_space, strength = _binding(manifest, root)
     mesh = obj.data
     require(len(obj.material_slots) == 1 and obj.material_slots[0].link == "DATA", "one mesh slot")
     mat = obj.active_material
@@ -158,16 +176,19 @@ def verify(obj, manifest, root):
     require(layer and layer.active_render and layer == mesh.uv_layers.active, "active UV0")
     tree = mat.node_tree
     nodes = {n.type: n for n in tree.nodes}
-    require(len(tree.nodes) == 8 and set(nodes) == {
+    require(len(tree.nodes) == (9 if strength else 8) and set(nodes) == {
         "UVMAP", "TEX_IMAGE", "BSDF_PRINCIPLED", "OUTPUT_MATERIAL",
         "MIX_RGB", "NEW_GEOMETRY", "BSDF_TRANSPARENT", "MIX_SHADER"
     } and not any(n.mute for n in tree.nodes), "missing, muted or extra nodes")
-    uv, tex = nodes["UVMAP"], nodes["TEX_IMAGE"]
+    textures = [n for n in tree.nodes if n.type == "TEX_IMAGE"]
+    uv, tex = nodes["UVMAP"], tree.nodes.active
+    require(tex in textures and len(textures) == (2 if strength else 1), "active base map")
     shader, out = nodes["BSDF_PRINCIPLED"], nodes["OUTPUT_MATERIAL"]
     require(out.is_active_output and out.target == "ALL" and tree.nodes.active == tex,
             "active output or texture")
-    require(uv.uv_map == "UV0" and not uv.from_instancer and tex.projection == "FLAT"
-            and tex.extension == "REPEAT" and tex.interpolation == "Linear", "texture mapping")
+    require(uv.uv_map == "UV0" and not uv.from_instancer and all(
+        t.projection == "FLAT" and t.extension == "REPEAT" and t.interpolation == "Linear"
+        for t in textures), "texture mapping")
     multiply, facing = nodes["MIX_RGB"], nodes["NEW_GEOMETRY"]
     mix, back = nodes["MIX_SHADER"], nodes["BSDF_TRANSPARENT"]
     require(multiply.blend_type == "MULTIPLY" and not multiply.use_alpha and not multiply.use_clamp
@@ -175,32 +196,51 @@ def verify(obj, manifest, root):
             and _same(multiply.inputs[2].default_value, tint), "disconnected tint or factor")
     require(_same(shader.inputs["Base Color"].default_value, tint)
             and shader.inputs["Alpha"].default_value == 1
-            and shader.inputs["Emission Strength"].default_value == 0
+            and shader.inputs["Emission Strength"].default_value == strength
             and _same(back.inputs["Color"].default_value, (1, 1, 1, 1)),
             "shader defaults")
-    require(len(tree.links) == 7, "unexpected shader links")
-    for src, dst in ((uv.outputs["UV"], tex.inputs["Vector"]),
-                     (tex.outputs["Color"], multiply.inputs[1]),
-                     (multiply.outputs[0], shader.inputs["Base Color"]),
-                     (facing.outputs["Backfacing"], mix.inputs[0]),
-                     (shader.outputs["BSDF"], mix.inputs[1]),
-                     (back.outputs[0], mix.inputs[2]),
-                     (mix.outputs[0], out.inputs["Surface"])):
+    links = [
+        (uv.outputs["UV"], tex.inputs["Vector"]),
+        (tex.outputs["Color"], multiply.inputs[1]),
+        (multiply.outputs[0], shader.inputs["Base Color"]),
+        (facing.outputs["Backfacing"], mix.inputs[0]),
+        (shader.outputs["BSDF"], mix.inputs[1]),
+        (back.outputs[0], mix.inputs[2]),
+        (mix.outputs[0], out.inputs["Surface"]),
+    ]
+    if strength:
+        glow = next(t for t in textures if t != tex)
+        links.extend([(uv.outputs["UV"], glow.inputs["Vector"]),
+                      (glow.outputs["Color"], shader.inputs["Emission Color"])])
+    require(len(tree.links) == len(links), "unexpected shader links")
+    for src, dst in links:
         require(len(dst.links) == 1 and dst.links[0].from_socket == src
                 and dst.links[0].is_valid and not dst.links[0].is_muted, "disconnected shader")
-    image = tex.image
-    require(image and image.source == "FILE" and image.get("gdatb_texture_id") == manifest["texture_id"]
+    sha = _verify_image(tex.image, manifest["texture"], manifest["texture_id"],
+                        manifest["files"]["texture.png"], color_space)
+    info = manifest["texture"]
+    result = dict(material_id=tags["gdatb_material_id"], texture_id=manifest["texture_id"],
+                  packed_sha256=sha, color_space=color_space, property=tags["gdatb_property"],
+                  width=info["width"], height=info["height"], mapping=tags["gdatb_mapping"],
+                  shader_sha256=tags["gdatb_shader_sha256"], tint_property="_StandaloneColor",
+                  tint=tint, cull="Back", **_samples(mesh, layer, tex.image, tint))
+    if strength:
+        identity = manifest["emission_texture_id"]
+        sha = _verify_image(glow.image, manifest["emission"], identity,
+                            manifest["files"]["emission.png"], "sRGB")
+        result["emission"] = dict(property=EMISSION_PROPERTY, texture_id=identity,
+                                  color_space="sRGB", packed_sha256=sha, strength=strength)
+    return result
+
+
+def _verify_image(image, info, identity, expected_sha, color_space):
+    require(image and image.source == "FILE" and image.get("gdatb_texture_id") == identity
             and not image.is_dirty and len(image.packed_files) == 1, "unpacked or edited image")
     sha = digest(image.packed_file.data)
-    require(sha == manifest["files"]["texture.png"], "packed image SHA")
+    require(sha == expected_sha, "packed image SHA")
     require(image.colorspace_settings.name == color_space and image.alpha_mode == "NONE",
             "texture color settings")
-    info = manifest["texture"]
     require(tuple(image.size) == (info["width"], info["height"]) and image.channels == 4
             and image.has_data and len(image.pixels) == info["width"] * info["height"] * 4,
             "texture decode or dimensions")
-    return dict(material_id=tags["gdatb_material_id"], texture_id=manifest["texture_id"],
-                packed_sha256=sha, color_space=color_space, property=tags["gdatb_property"],
-                width=info["width"], height=info["height"], mapping=tags["gdatb_mapping"],
-                shader_sha256=WZ_DIFFUSE, tint_property="_StandaloneColor", tint=tint,
-                cull="Back", **_samples(mesh, layer, image, tint))
+    return sha

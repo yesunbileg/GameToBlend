@@ -18,10 +18,12 @@ def key(i, build="b"*64):
     return sha(json.dumps([identity, None], separators=(",", ":")).encode())
 
 
-def png():
+def png(*, emission=False):
     def chunk(name, data):
         return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
     data = b"\0\xff\0\0\xff\0\xff\0\xff\0\0\0\xff\xff\xff\xff\0\xff"
+    if emission:
+        data = b"\0\xff\x80\x00\x00" + data[5:]
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(data)) + chunk(b"IEND", b""))
 
@@ -103,11 +105,41 @@ def make_packet(directory):
     return manifest, selection, authored
 
 
+def make_emission_packet(root):
+    m, s, a = make_packet(root)
+    material = s["objects"][5]["metadata"]
+    # Synthetic stand-ins for the reviewed two-map material and shader.
+    assets = {v["type"]: v for v in s["linked"]}
+    assets["material"]["sha256"] = "f963d05d9a240204b6af50234fffb15111f291fa88dd3a9ec327008169658473"
+    assets["shader"]["sha256"] = "16fe9617da4d53deab56f7e0afc60afe4dc7e066e10298f3796af8a0f9dc202a"
+    material.update(keywords="_DISSOLVEINVERT_OFF _DISSOLVE_OFF _EMISSION _FOG _RIM_OFF "
+                             "_SPECULAR_OFF _TRIPLANARFROMTOP_OFF _VIEWPORT_RIM")
+    material["colors"]["_EmisColor"] = [1, 1, 1, 1]
+    material["floats"]["_EmissiveIntensity"] = 1.7999999523162842
+    material["textures"].append(dict(property="_EmissivieTexture", texture=dict(file_id=0, path_id="8"),
+                                     scale=[1, 1], offset=[0, 0]))
+    s["objects"].append(dict(s["objects"][-1], id=key(8), path_id="8"))
+    s["linked"].append(dict(assets["texture"], id=key(8), path_id="8", sha256="7"*64))
+    s["links"].append({"from": key(5), "relation": "textures[2].texture", "to": key(8)})
+    slot = a["slots"][0]
+    slot["colors"].append(dict(property="_EmisColor", rgba=[1, 1, 1, 1]))
+    slot["floats"].append(dict(property="_EmissiveIntensity", value=1.7999999523162842))
+    slot["textures"].append(dict(property="_EmissivieTexture", texture_id=key(8)))
+    m["texture"]["format"] = 25
+    m.update(schema="gdatb.static.emission.v1", emission_texture_id=key(8),
+             emission=dict(m["texture"], payload_sha256="7"*64))
+    (root/"emission.png").write_bytes(png(emission=True))
+    pack(root, m, s, a)
+    return m, s, a
+
+
 def pack(root, manifest, selection, authored):
     for name, obj in (("selection.json", selection), ("authored.json", authored)):
         (root/name).write_text(json.dumps(obj), encoding="utf-8")
     manifest["files"] = {name: sha((root/name).read_bytes()) for name in
                          ("selection.json", "authored.json", "mesh.obj", "texture.png")}
+    if "emission" in manifest:
+        manifest["files"]["emission.png"] = sha((root/"emission.png").read_bytes())
     (root/"manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
@@ -124,6 +156,26 @@ class StaticProof(unittest.TestCase):
         pack(self.root, self.m, self.s, self.a)
         with self.assertRaises(ValueError):
             self.check(self.root)
+
+    def test_reviewed_emission_binds_both_distinct_source_edges(self):
+        from adapters.blender.proof_static import candidate_ids
+        self.m, self.s, self.a = make_emission_packet(self.root)
+        self.assertEqual(candidate_ids(self.m, self.s)["emission_texture_id"], key(8))
+        self.assertEqual(self.check(self.root)["manifest"]["texture_id"], key(7))
+        self.a["slots"][0]["textures"][-1]["texture_id"] = key(7)
+        self.rejected()
+
+    def test_emission_refuses_wrong_material_transform_or_tampered_png(self):
+        self.m, self.s, self.a = make_emission_packet(self.root)
+        (self.root/"emission.png").write_bytes(png())
+        with self.assertRaises(ValueError):
+            self.check(self.root)
+        self.m, self.s, self.a = make_emission_packet(self.root)
+        self.s["objects"][5]["metadata"]["textures"][-1]["offset"] = [0.1, 0]
+        self.rejected()
+        self.m, self.s, self.a = make_emission_packet(self.root)
+        next(n for n in self.s["linked"] if n["type"] == "material")["sha256"] = "3"*64
+        self.rejected()
 
     def test_exact_signed_identity(self):
         row = self.check(self.root)["geometry"]

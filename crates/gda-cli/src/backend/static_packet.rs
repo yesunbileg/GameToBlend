@@ -73,21 +73,52 @@ fn mesh_id(selection: &Value) -> Result<&str> {
     target.as_str().context("no mesh ID")
 }
 
-fn main_texture(slot: &Value) -> Result<&str> {
-    let mut bound = slot["textures"]
+// The reviewed WzCoreWar material has an RGB emission map in addition to
+// _MainTex. Match the serialized material and shader, never a display name.
+const CORE_MATERIAL: &str = "f963d05d9a240204b6af50234fffb15111f291fa88dd3a9ec327008169658473";
+const CORE_SHADER: &str = "16fe9617da4d53deab56f7e0afc60afe4dc7e066e10298f3796af8a0f9dc202a";
+
+fn texture_ids(slot: &Value, core: bool) -> Result<(&str, Option<&str>)> {
+    let mut main = None;
+    let mut emission = None;
+    for t in slot["textures"]
         .as_array()
         .context("missing texture table")?
-        .iter()
-        .filter(|t| t["texture_id"] != "unbound");
-    let t = bound.next().context("no bound texture")?;
+    {
+        let id = t["texture_id"].as_str().context("missing texture ID")?;
+        if id == "unbound" {
+            continue;
+        }
+        ensure!(valid_sha(id), "invalid texture ID");
+        match t["property"].as_str() {
+            Some("_MainTex") if main.is_none() => main = Some(id),
+            // This spelling is part of the authored shader interface.
+            Some("_EmissivieTexture") if core && emission.is_none() => emission = Some(id),
+            _ => anyhow::bail!("unsupported or duplicate texture binding"),
+        }
+    }
+    let main = main.context("missing _MainTex")?;
     ensure!(
-        bound.next().is_none() && t["property"] == "_MainTex",
-        "expected one bound _MainTex"
+        emission.is_some() == core && emission != Some(main),
+        "missing or aliased emission"
     );
-    t["texture_id"]
-        .as_str()
-        .filter(|s| valid_sha(s))
-        .context("invalid texture ID")
+    Ok((main, emission))
+}
+
+fn texture_png(lib: &Library, id: &str) -> Result<(Value, Vec<u8>)> {
+    let tex = lib.asset(id).context("unknown texture")?;
+    ensure!(tex.category == "texture", "expected Texture2D");
+    let t = texture::parse(lib.raw(tex)?)?;
+    ensure!(
+        rgb_format(t.format) && matches!(t.color_space, 0 | 1),
+        "unsupported RGB texture"
+    );
+    let payload = lib.payload(tex)?;
+    let rgba = decode::texture_rgba(&t, payload)?;
+    let png = crate::convert_preview::png_bytes(t.width, t.height, rgba)?;
+    let info = json!({"width":t.width,"height":t.height,"format":t.format,"color_space":t.color_space,
+        "source":lib.files[tex.member].identity.source,"payload_sha256":sha256_bytes(payload)});
+    Ok((info, png))
 }
 
 fn rgb_format(format: i32) -> bool {
@@ -155,14 +186,19 @@ pub(super) fn prepare(lib: &Library, owner: &str, renderer: &str) -> Result<Pack
         slots.len() == 1 && slots[0]["slot"] == 0,
         "requires one material slot"
     );
-    let tid = main_texture(&slots[0])?;
+    let slot = &slots[0];
+    let linked_sha = |key: &str| lib.asset(slot[key].as_str()?).map(|a| a.sha256.as_str());
+    let core = linked_sha("material_id") == Some(CORE_MATERIAL);
+    if core {
+        ensure!(
+            linked_sha("shader_id") == Some(CORE_SHADER),
+            "unreviewed emission shader"
+        );
+    }
+    let (tid, emission) = texture_ids(slot, core)?;
     let mid = mesh_id(&selection)?;
     let geo = lib.asset(mid).context("unknown mesh")?;
-    let tex = lib.asset(tid).context("unknown texture")?;
-    ensure!(
-        geo.category == "mesh" && tex.category == "texture",
-        "expected an authored Mesh and Texture2D"
-    );
+    ensure!(geo.category == "mesh", "expected an authored Mesh");
     let m = mesh::parse(lib.raw(geo)?)?;
     let tail = mesh_tail::parse(lib.raw(geo)?, m.tail_offset)?;
     ensure!(
@@ -177,24 +213,13 @@ pub(super) fn prepare(lib: &Library, owner: &str, renderer: &str) -> Result<Pack
     );
     let mut obj = Vec::new();
     geometry::obj(&geometry, &mut obj)?;
-    let t = texture::parse(lib.raw(tex)?)?;
-    ensure!(
-        t.image_count == 1
-            && t.dimension == 2
-            && rgb_format(t.format)
-            && matches!(t.color_space, 0 | 1),
-        "unsupported base color texture"
-    );
-    let payload = lib.payload(tex)?;
-    let rgba = decode::texture_rgba(&t, payload)?;
-    let png = crate::convert_preview::png_bytes(t.width, t.height, rgba)?;
+    let (texture, png) = texture_png(lib, tid)?;
     let mut manifest = json!({
         "schema":"gdatb.static.v1","game":GAME,"build":lib.build,
         "owner_id":owner,"renderer_id":renderer,"mesh_id":mid,"texture_id":tid,"main_property":"_MainTex",
         "mesh":{"vertices":geometry.positions.len(),"triangles":geometry.groups[0].len(),"submeshes":1,
             "uv0":true,"normals":true,"source":lib.files[geo.member].identity.source,"payload_sha256":sha256_bytes(vertices)},
-        "texture":{"width":t.width,"height":t.height,"format":t.format,"color_space":t.color_space,
-            "source":lib.files[tex.member].identity.source,"payload_sha256":sha256_bytes(payload)},
+        "texture":texture,
         "files":{}
     });
     let selection = serde_json::to_vec(&selection)?;
@@ -205,12 +230,22 @@ pub(super) fn prepare(lib: &Library, owner: &str, renderer: &str) -> Result<Pack
         ("selection.json", selection),
         ("authored.json", authored),
     ];
+    if let Some(id) = emission {
+        let (info, bytes) = texture_png(lib, id)?;
+        manifest["schema"] = json!("gdatb.static.emission.v1");
+        manifest["emission_texture_id"] = json!(id);
+        manifest["emission"] = info;
+        files.push(("emission.png", bytes));
+    }
     for (filename, bytes) in &files {
         manifest["files"][*filename] = json!(sha256_bytes(bytes));
     }
     let report = serde_json::to_vec_pretty(&manifest)?;
-    let receipt = json!({"status":"STATIC_INPUT","manifest_sha256":sha256_bytes(&report),
+    let mut receipt = json!({"status":"STATIC_INPUT","manifest_sha256":sha256_bytes(&report),
         "owner_id":owner,"renderer_id":renderer,"mesh_id":mid,"texture_id":tid,"runtime_verified":false});
+    if let Some(id) = emission {
+        receipt["emission_texture_id"] = json!(id);
+    }
     // The manifest is always the last write.
     files.push(("manifest.json", report));
     Ok(Packet { files, receipt })
@@ -248,23 +283,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn emission_requires_both_distinct_maps_in_the_reviewed_material() {
+        let base = "a".repeat(64);
+        let emission = "b".repeat(64);
+        let mut slot = json!({"textures":[
+            {"property":"_EmissivieTexture","texture_id":emission},
+            {"property":"_MainTex","texture_id":base},
+            {"property":"_texcoord","texture_id":"unbound"}
+        ]});
+        assert_eq!(
+            texture_ids(&slot, true).unwrap(),
+            (base.as_str(), Some(emission.as_str()))
+        );
+        assert!(texture_ids(&slot, false).is_err());
+        for bad in [json!("unbound"), json!(null), json!(base)] {
+            slot["textures"][0]["texture_id"] = bad;
+            assert!(texture_ids(&slot, true).is_err());
+        }
+        slot["textures"][0]["texture_id"] = json!(emission);
+        slot["textures"][0]["property"] = json!("_EmissionMap");
+        assert!(texture_ids(&slot, true).is_err());
+    }
+
+    #[test]
     fn no_texture_guesses_or_default_white() {
         let id = "b".repeat(64);
         let slot = json!({"textures":[
           {"property":"_MainTex","texture_id":id},
           {"property":"_AO","texture_id":"unbound"}]});
-        assert_eq!(main_texture(&slot).unwrap(), id);
+        assert_eq!(texture_ids(&slot, false).unwrap(), (id.as_str(), None));
         for field in [json!(null), json!("unbound"), json!("white"), json!("")] {
             let mut x = slot.clone();
             x["textures"][0]["texture_id"] = field;
-            assert!(main_texture(&x).is_err());
+            assert!(texture_ids(&x, false).is_err());
         }
         let mut extra = slot.clone();
         extra["textures"][1]["texture_id"] = json!("c".repeat(64));
-        assert!(main_texture(&extra).is_err());
+        assert!(texture_ids(&extra, false).is_err());
         let mut other = slot.clone();
         other["textures"][0]["property"] = json!("_LightMap");
-        assert!(main_texture(&other).is_err());
+        assert!(texture_ids(&other, false).is_err());
     }
 
     #[test]

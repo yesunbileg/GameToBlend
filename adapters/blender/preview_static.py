@@ -1,4 +1,4 @@
-"""Static model-local, base-color PREVIEW only. Run each mode in a fresh Blender.
+"""Object-local, static material PREVIEW only. Run each mode in a fresh Blender.
 
 blender -b --factory-startup --disable-autoexec --python-exit-code 1 \
   --python preview_static.py -- export PACKET_DIR NEW_ASSET.blend
@@ -28,11 +28,15 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def identity_keys(manifest):
+    keys = ("game", "build", "owner_id", "renderer_id", "mesh_id", "texture_id")
+    return (*keys, "emission_texture_id") if "emission" in manifest else keys
+
+
 def tags(manifest, packet_sha):
     return {
         "gda_state": "STATIC_PREVIEW", "gdatb_manifest_sha256": packet_sha,
-        **{"gdatb_" + key: manifest[key] for key in
-           ("game", "build", "owner_id", "renderer_id", "mesh_id", "texture_id")},
+        **{"gdatb_" + key: manifest[key] for key in identity_keys(manifest)},
     }
 
 
@@ -97,7 +101,9 @@ def validate(packet, root, packet_sha, geometry, append_source=None):
             and all(Path(p).resolve() in allowed for p in paths)
             and all(Path(lib.filepath).resolve() in allowed for lib in bpy.data.libraries)
             and all(data.library is None for data in bpy.data.user_map()), "standalone dependencies")
-    require(len(bpy.data.materials) == 1 and len(bpy.data.images) == 1, "single packed material")
+    image_count = 2 if "emission" in packet["manifest"] else 1
+    require(len(bpy.data.materials) == 1 and len(bpy.data.images) == image_count,
+            "expected one material and its packed textures")
     material = bpy.data.materials[0]
     require(all(not data.animation_data for data in
                 (scene, obj, obj.data, material, material.node_tree)), "unanimated preview")
@@ -153,9 +159,11 @@ def verify(root, asset, receipt, packet, packet_sha, geometry):
         "material": material, "vertices": len(geometry[0]), "triangles": len(geometry[3]),
         "scope": "One mesh in local coordinates, UV0 and packed base color. "
                  "No scene placement, shader parity, animation or gameplay claim.",
-        **{key: manifest[key] for key in
-           ("game", "build", "owner_id", "renderer_id", "mesh_id", "texture_id")},
+        **{key: manifest[key] for key in identity_keys(manifest)},
     }
+    if "emission" in manifest:
+        report["scope"] = ("One local mesh with UV0, packed base color and RGB emission. "
+                           "No placement, lighting, runtime or shader parity claim.")
     encoded = json.dumps(report, indent=2, allow_nan=False) + "\n"
     with receipt.open("x", encoding="utf-8") as file:
         file.write(encoded)
