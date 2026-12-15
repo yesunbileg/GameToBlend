@@ -1,0 +1,15 @@
+[project]
+name = "game-direct-api-engine"
+version = "0.1.0"
+requires-python = ">=3.11"
+description = "Evidence-based authorized game asset discovery"
+[project.optional-dependencies]
+unity = ["UnityPy==1.25.4"]
+
+[project.scripts]
+game-direct-api = "game_direct_api.cli:main"
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[tool.setuptools.packages.find]
+include = ["game_direct_api*"]

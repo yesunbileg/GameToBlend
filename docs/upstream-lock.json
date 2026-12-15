@@ -1,0 +1,82 @@
+[
+  {
+    "folder": "upstream/cdn/Haruki-Sekai-Asset-Updater",
+    "url": "https://github.com/Team-Haruki/Haruki-Sekai-Asset-Updater.git",
+    "commit": "c25563cf0d3058fa1cd9ea0d5841f7819d39d9a7",
+    "license_files": [
+      "LICENSE"
+    ],
+    "clean_checkout": true,
+    "license_status": "MIT"
+  },
+  {
+    "folder": "upstream/extraction/UnityPy",
+    "url": "https://github.com/K0lb3/UnityPy.git",
+    "commit": "5ede011be3a9e2613085690995ff529ff2a96e9f",
+    "license_files": [
+      "LICENSE"
+    ],
+    "clean_checkout": true,
+    "checkout_limit": "Git LFS executable missing; lzma.tpk remains a pointer. Runtime tested via installed UnityPy 1.25.4.",
+    "license_status": "MIT"
+  },
+  {
+    "folder": "upstream/extraction/vgmstream",
+    "url": "https://github.com/vgmstream/vgmstream.git",
+    "commit": "cd98dc3337de202a7bf641a3e6e718546f1ecb99",
+    "license_files": [
+      "COPYING"
+    ],
+    "clean_checkout": true,
+    "license_status": "See COPYING, mixed component notices"
+  },
+  {
+    "folder": "upstream/extraction/wwiser",
+    "url": "https://github.com/bnnm/wwiser.git",
+    "commit": "9412b38be555cc16c37e455f8393539de4013548",
+    "license_files": [],
+    "clean_checkout": true,
+    "license_status": "No root license file found; reference only"
+  },
+  {
+    "folder": "upstream/runtime/BepInEx",
+    "url": "https://github.com/BepInEx/BepInEx.git",
+    "commit": "dbc82f05b8ea34833de5b6a723eb60dd8398e0b1",
+    "license_files": [
+      "LICENSE"
+    ],
+    "clean_checkout": true,
+    "license_status": "LGPL-2.1 (separate reference)"
+  },
+  {
+    "folder": "upstream/runtime/Harmony",
+    "url": "https://github.com/pardeike/Harmony.git",
+    "commit": "77d29f71fcc6196027879702b83e9449224ffc1a",
+    "license_files": [
+      "LICENSE"
+    ],
+    "clean_checkout": true,
+    "license_status": "MIT"
+  },
+  {
+    "folder": "upstream/runtime/UnityExplorer",
+    "url": "https://github.com/sinai-dev/UnityExplorer.git",
+    "commit": "1e1fb0e27bff9ab0212b4e61ef1ecb38a502b290",
+    "license_files": [
+      "LICENSE",
+      "THIRDPARTY_LICENSES.md"
+    ],
+    "clean_checkout": true,
+    "license_status": "GPL-3.0 (separate reference)"
+  },
+  {
+    "folder": "upstream/runtime/XUnity.AutoTranslator",
+    "url": "https://github.com/bbepis/XUnity.AutoTranslator.git",
+    "commit": "bf294dcb991dbad8b6ca69165be2ffc5f32483d2",
+    "license_files": [
+      "LICENSE"
+    ],
+    "clean_checkout": true,
+    "license_status": "MIT"
+  }
+]

@@ -1,0 +1,1 @@
+"""Independent adapter package."""
