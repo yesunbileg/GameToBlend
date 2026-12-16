@@ -1,4 +1,4 @@
-//! Exact authored standalone rigid Actions for two independently reviewed local props.
+//! Exact authored standalone rigid Actions for independently reviewed local props.
 use super::*;
 
 pub(super) struct Profile {
@@ -8,6 +8,8 @@ pub(super) struct Profile {
     animator: &'static str,
     root: &'static str,
     target: &'static str,
+    sibling: Option<&'static str>,
+    occurrences: usize,
     renderer: &'static str,
     mesh: &'static str,
     clip: &'static str,
@@ -24,6 +26,8 @@ const GATE: Profile = Profile {
     animator: "8065f5fae0270f524057db6358da99d0373901d7d3395852009e3e29588f8fba",
     root: "bb168e17d8badb3b0d4a1f79a98368274f83a363d25ec0a3c40c9b8d20434c34",
     target: "2f803faf8077d2387b483586a793cf164a6174246990c84411e575dd238b49c1",
+    sibling: None,
+    occurrences: 1,
     renderer: "cffb67fe0d97fdc9f9027e4a5fc9f953cf8b5c036974ebbe7cd1edff13a5e630",
     mesh: "5827c5ce39016eab460f73ee4b401c47078f82f153ab72da64aaacb2d071c487",
     clip: "a0b45c58c097027b6413fe7ef0bb90ca9a28de9408e639df91587d36e65a053d",
@@ -40,6 +44,8 @@ const DESERT: Profile = Profile {
     animator: "f709c30dd0b8200f8fa2dbe8a47e6e871edab30046d06221c31208bca0159322",
     root: "5e2e74192df6908906c91f67ed5da3f4c24d2f9b31e6e2758236d5896ab96b8c",
     target: "f8665150f873bf1859c0a3dee9c9422616f8b2b8e5741a33910203a10cf1d9bb",
+    sibling: None,
+    occurrences: 1,
     renderer: "10228820d3731f2aff3fdd1fd97ed6aff354e95c843f7c096bd5112a0eeaad35",
     mesh: "7449676a724843cc767be00f4a1ac9a53521b61d5ac40dcb32ee651bfc11c1a0",
     clip: "9a9531cada23fddd0d120e98f5f5b8299d9b5861bf020144388a0bee89413afe",
@@ -49,8 +55,29 @@ const DESERT: Profile = Profile {
     stop: 1.5,
 };
 
+const TRAIN: Profile = Profile {
+    name: "train-wagon-door-v2",
+    member: "BuildPlayer-TrainStation",
+    animator_path: 15395,
+    animator: "a4ef763738724bd8567c6f2d23fc4f61b09d5c6c954f3561e1c97aae594ebc76",
+    root: "287ebf62c699926d7a91f8d56de7a9d1852213480f824482bcefc4d265c5972d",
+    target: "b1b740a61f8daf43c61f292869aeef448a5af1d38b98b9d1fbff746c527218bd",
+    // Preserve the non-rendering portal Transform, not its runtime behavior.
+    sibling: Some("989ff76524a840245972de49978c8cd4f295f20e88ea81f4c0330b389501941a"),
+    occurrences: 2,
+    renderer: "9cceef88a0d282138e98a31147449b03cdf85b97d195ec6745862ae2deecccfc",
+    mesh: "cf127681e1af2e66236b08d7f65080a9fa9a3c8721e362b067c797f02a4f049f",
+    clip: "5bcf8955a4d5f69f30d3956393e3857d46829b8ad77de6c4df7f9e67fec9ef27",
+    controller: "9a5fc8d5c08e1e085dad6cc7eaf00566f6965f421453625c6ed2730073477c65",
+    crc: 718797587,
+    attrs: &[1],
+    stop: 1.,
+};
+
 pub(super) fn profile(name: &str) -> Option<&'static Profile> {
-    [&GATE, &DESERT].into_iter().find(|p| p.name == name)
+    [&GATE, &DESERT, &TRAIN]
+        .into_iter()
+        .find(|p| p.name == name)
 }
 
 impl Source<'_> {
@@ -65,26 +92,28 @@ impl Source<'_> {
         );
         let nodes = self.animator_tree(anim, &a)?;
         ensure!(
-            nodes.len() == 2
+            nodes.len() == 2 + usize::from(p.sibling.is_some())
                 && nodes[0].1["id"] == p.root
                 && nodes[1].1["id"] == p.target
+                && nodes.get(2).and_then(|(_, n)| n["id"].as_str()) == p.sibling
+                && nodes.iter().skip(1).all(|(_, n)| n["parent_id"] == p.root)
                 && nodes.iter().all(|(_, n)| n["active"] == true),
             "rigid prop hierarchy"
         );
         let root = nodes[0].0;
-        let root_owner = self.ptr(
-            root,
-            &transform::parse(self.raw(root, 4)?)?["game_object"],
-            &[1],
-        )?;
-        let target = nodes[1].0;
-        let target_owner = self.ptr(
-            target,
-            &transform::parse(self.raw(target, 4)?)?["game_object"],
-            &[1],
-        )?;
+        let owners = nodes
+            .iter()
+            .map(|(key, _)| {
+                self.ptr(
+                    *key,
+                    &transform::parse(self.raw(*key, 4)?)?["game_object"],
+                    &[1],
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (root_owner, target_owner) = (owners[0], owners[1]);
         let mut surfaces = vec![];
-        for go in [root_owner, target_owner] {
+        for go in owners {
             for component in self.components(go)? {
                 let cl = self.row(component)?.class_id;
                 ensure!(
@@ -111,18 +140,21 @@ impl Source<'_> {
         );
         let (clips, controller) = self.controller_clips(anim, &a)?;
         ensure!(
-            clips.len() == 1
+            !clips.is_empty()
+                && clips.len() == p.occurrences
+                && clips.iter().all(|&k| k == clips[0])
                 && controller["source"]["id"] == p.controller
                 && controller["override"].is_null()
                 && self.id(clips[0])? == p.clip,
             "rigid prop controller table"
         );
-        let prefix = format!("{}/", nodes[0].1["path"].as_str().context("root path")?);
-        let path = nodes[1].1["path"]
-            .as_str()
-            .and_then(|p| p.strip_prefix(&prefix))
-            .context("relative path")?;
-        ensure!(crc32(path) == p.crc, "rigid prop binding path");
+        for (_, n) in nodes.iter().skip(1) {
+            let path = n["name"].as_str().context("rigid child path")?;
+            ensure!(
+                (crc32(path) == p.crc) == (n["id"] == p.target),
+                "ambiguous rigid prop binding path"
+            );
+        }
         let mut clip =
             clip::Clip::read(self.raw(clips[0], 74)?)?.extra(&[(p.crc, p.target.to_owned())])?;
         let binds = array(&clip["bindings"])?;
@@ -138,7 +170,8 @@ impl Source<'_> {
             "rigid prop Action scope"
         );
         clip["source"] = self.reference(clips[0])?;
-        clip["controller_positions"] = json!([0]);
+        // Two controller references to one source take still yield one Action.
+        clip["controller_positions"] = json!((0..clips.len()).collect::<Vec<_>>());
         let ancestry = self
             .0
             .ancestors(root.0, &transform::parse(self.raw(root, 4)?)?)?;
@@ -155,7 +188,7 @@ impl Source<'_> {
             "owner_id":self.id(target_owner)?,"renderer_owner":self.reference(target_owner)?,
             "animator":self.reference(anim)?,"animator_owner_id":self.id(root_owner)?,
             "animator_transform_id":p.root,"transform_id":p.target,
-            "controller":controller,"clip_ids":[p.clip],"clip":clip,"ancestors":ancestry,
+            "controller":controller,"clip_ids":vec![p.clip; clips.len()],"clip":clip,"ancestors":ancestry,
             "nodes":nodes.iter().map(|(_,n)|n.clone()).collect::<Vec<_>>()
         });
         self.selected_surfaces(root, &nodes, surfaces, true, &mut report)?;

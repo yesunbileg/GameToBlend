@@ -43,6 +43,8 @@ class PropProfile:
     filename: str
     label: str
     part_label: str
+    sibling: str | None = None
+    occurrences: int = 1
 
 
 PROFILES = {
@@ -76,7 +78,40 @@ PROFILES = {
         "Destroyed wagon door | Local Action",
         "door",
     ),
+    "train-wagon-door-v2": PropProfile(
+        "287ebf62c699926d7a91f8d56de7a9d1852213480f824482bcefc4d265c5972d",
+        "b1b740a61f8daf43c61f292869aeef448a5af1d38b98b9d1fbff746c527218bd",
+        "9cceef88a0d282138e98a31147449b03cdf85b97d195ec6745862ae2deecccfc",
+        "a4ef763738724bd8567c6f2d23fc4f61b09d5c6c954f3561e1c97aae594ebc76",
+        "9a5fc8d5c08e1e085dad6cc7eaf00566f6965f421453625c6ed2730073477c65",
+        "5bcf8955a4d5f69f30d3956393e3857d46829b8ad77de6c4df7f9e67fec9ef27",
+        "cf127681e1af2e66236b08d7f65080a9fa9a3c8721e362b067c797f02a4f049f",
+        1,
+        718797587,
+        (1,),
+        "train-wagon-door.blend",
+        "Wagon door (TrainStation) | Local Action",
+        "door",
+        sibling="989ff76524a840245972de49978c8cd4f295f20e88ea81f4c0330b389501941a",
+        occurrences=2,
+    ),
 }
+
+
+def prop_tree(row, p):
+    """Exact local tree and authored controller references, one distinct take."""
+    nodes = hierarchy(row["nodes"])
+    children = [p.target] if p.sibling is None else [p.target, p.sibling]
+    require(
+        list(nodes) == [p.root, *children]
+        and all(nodes[key]["parent_id"] == p.root for key in children)
+        and all(n["active"] is True for n in nodes.values())
+        and row["clip_ids"] == row["controller"]["originals"] == [p.clip] * p.occurrences
+        and row["controller"]["override"] is None
+        and "additional_clips" not in row,
+        "broken local prop hierarchy or controller table",
+    )
+    return nodes
 
 
 def require_prop_clip(clip, p=PROFILES[PROFILE]):
@@ -87,7 +122,8 @@ def require_prop_clip(clip, p=PROFILES[PROFILE]):
         and clip["start"] == 0
         and clip["stop"] == p.stop
         and clip["times"] == [i / 120 for i in range(int(p.stop * 120) + 1)]
-        and clip["controller_positions"] == [0]
+        and clip["controller_positions"] == list(range(p.occurrences))
+        and all(type(i) is int for i in clip["controller_positions"])
         and clip["opaque_count"] == 0
         and clip["loop_time"] is False
         and clip["loop_replayed"] is False
@@ -136,17 +172,12 @@ def read_prop(path, expected):
         and row["apply_root_motion"] is False,
         "not a reviewed local rigid prop",
     )
-    nodes = hierarchy(row["nodes"])
+    nodes = prop_tree(row, p)
     require(
-        list(nodes) == [p.root, p.target]
-        and nodes[p.target]["parent_id"] == p.root
-        and nodes[p.root]["owner_id"] == row["root"]["id"] == row["animator_owner_id"]
+        nodes[p.root]["owner_id"] == row["root"]["id"] == row["animator_owner_id"]
         and nodes[p.target]["owner_id"]
         == row["renderer_owner"]["id"]
         == row["owner_id"]
-        and all(n["active"] is True for n in nodes.values())
-        and row["clip_ids"] == row["controller"]["originals"] == [p.clip]
-        and row["controller"]["override"] is None
         and row["animator_transform_id"] == p.root
         and row["transform_id"] == p.target,
         "broken local prop identity or hierarchy",

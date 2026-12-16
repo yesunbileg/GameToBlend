@@ -94,3 +94,69 @@ class RigidPropClip(unittest.TestCase):
                 require_prop_clip(damaged, p)
         with self.assertRaises(ValueError):
             require_prop_clip(clip)
+
+    def test_train_door_controller_duplicates_are_not_invented_motion(self):
+        profile = "train-wagon-door-v2"
+        self.assertIn(profile, contract.PROFILES)
+        p = contract.PROFILES[profile]
+        clip = {
+            "source": {
+                "id": "5bcf8955a4d5f69f30d3956393e3857d46829b8ad77de6c4df7f9e67fec9ef27"
+            },
+            "controller_positions": [0, 1],
+            "sample_rate": 60,
+            "start": 0,
+            "stop": 1,
+            "times": [i / 120 for i in range(121)],
+            "bindings": [
+                {
+                    "node": "b1b740a61f8daf43c61f292869aeef448a5af1d38b98b9d1fbff746c527218bd",
+                    "attribute": 1,
+                    "width": 3,
+                    "offset": 0,
+                    "crc32": 718797587,
+                }
+            ],
+            "loop_time": False,
+            "loop_replayed": False,
+            "opaque_count": 0,
+            "dense": {"curves": 0},
+            "constants": [],
+            "streamed": [{"keys": [[0.0, 0.0, 0.0, 0.0, 0.0]]} for _ in range(3)],
+        }
+        self.assertIs(require_prop_clip(clip, p), clip)
+        for damaged in (
+            dict(clip, source={"id": contract.PROFILES["desert-wagon-door-v2"].clip}),
+            dict(clip, controller_positions=[0]),
+            dict(clip, controller_positions=[1, 0]),
+            dict(clip, controller_positions=[False, True]),
+            dict(clip, loop_time=True),
+            dict(clip, bindings=[dict(clip["bindings"][0], node=p.sibling)]),
+        ):
+            with self.assertRaisesRegex(ValueError, "source clip"):
+                require_prop_clip(damaged, p)
+
+    def test_train_door_exact_sibling_and_table(self):
+        profile = "train-wagon-door-v2"
+        self.assertIn(profile, contract.PROFILES)
+        p = contract.PROFILES[profile]
+        portal = "989ff76524a840245972de49978c8cd4f295f20e88ea81f4c0330b389501941a"
+        nodes = [
+            {"id": k, "parent_id": parent, "active": True}
+            for k, parent in ((p.root, None), (p.target, p.root), (portal, p.root))
+        ]
+        ids = [p.clip, p.clip]
+        row = {"nodes": nodes, "clip_ids": ids, "controller": {"originals": ids, "override": None}}
+        self.assertEqual(list(contract.prop_tree(row, p)), [p.root, p.target, portal])
+        for damaged in (
+            dict(row, nodes=nodes[:2]),
+            dict(row, nodes=nodes[:2] + [dict(nodes[2], id="f" * 64)]),
+            dict(row, nodes=nodes[:2] + [dict(nodes[2], parent_id=p.target)]),
+            dict(row, nodes=nodes[:2] + [dict(nodes[2], active=False)]),
+            dict(row, clip_ids=[p.clip]),
+            dict(row, controller={"originals": [p.clip, CLIP], "override": None}),
+            dict(row, controller={"originals": ids, "override": {}}),
+            dict(row, additional_clips=[{"source": {"id": CLIP}}]),
+        ):
+            with self.assertRaisesRegex(ValueError, "prop hierarchy"):
+                contract.prop_tree(damaged, p)

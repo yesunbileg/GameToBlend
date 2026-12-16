@@ -130,7 +130,7 @@ def read_scene(row, append_source=None):
         and col["status"] == "PREVIEW"
         and not col["runtime_verified"]
         and loads(col["direct_source_ids"]) == props
-        and len(col.all_objects) == 3
+        and len(col.all_objects) == 1 + len(row["nodes"])
         and not bpy.data.texts
         and not bpy.data.sounds
         and not bpy.data.armatures
@@ -157,9 +157,11 @@ def read_scene(row, append_source=None):
     (obj,) = [o for o in col.all_objects if o.type == "MESH"]
     nodes = {o["source_id"]: o for o in col.all_objects if o.type == "EMPTY"}
     require(
-        set(nodes) == {p.root, p.target}
-        and nodes[p.root].parent is None
-        and nodes[p.target].parent == nodes[p.root]
+        set(nodes) == {n["id"] for n in row["nodes"]}
+        and all(
+            nodes[n["id"]].parent == nodes.get(n["parent_id"])
+            for n in row["nodes"]
+        )
         and obj.parent == nodes[p.target]
         and obj["source_renderer"] == p.renderer
         and all(o.is_editable and not o.hide_render for o in col.all_objects)
