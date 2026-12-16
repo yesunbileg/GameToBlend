@@ -81,18 +81,18 @@ pub(crate) fn inspect(root: &Path, name: &str) -> Result<Value> {
             "expected full Animator source ID"
         );
     }
+    let rigid_prop = prop::profile(name);
     ensure!(
-        matches!(
-            name,
-            "all" | "census" | "takes-v2" | "discovery-v2" | prop::PROP_PROFILE
-        ) || selected_actor.is_some()
+        matches!(name, "all" | "census" | "takes-v2" | "discovery-v2")
+            || rigid_prop.is_some()
+            || selected_actor.is_some()
             || PROFILES.iter().any(|p| p.name == name),
         "unsupported rig-source profile"
     );
     let library = Library::open(root).context("verified rig-source player")?;
     let ctx = Source(&library);
-    if name == prop::PROP_PROFILE {
-        return ctx.garage_slider();
+    if let Some(p) = rigid_prop {
+        return ctx.rigid_prop(p);
     }
     if let Some(id) = selected_actor {
         let rows = ctx.additional_actors(Some(id))?;

@@ -319,7 +319,7 @@ def scene_evidence(root,row,proof):
 
 def prop_evidence(root,row,proof):
     """Check the reviewed rigid source packet and actual authored motion receipts."""
-    from adapters.blender.rigid_contract import ROOT, TARGET, read_prop
+    from adapters.blender.rigid_contract import read_prop
     from .dots_v2 import digest
 
     scope = _json(_relative(root,row["motion_scope"]),row["motion_scope_sha256"])
@@ -328,7 +328,8 @@ def prop_evidence(root,row,proof):
     clip = native["clip"]
     views = native["surfaces"]
     ids = {
-        "owner":[native["root"]["id"]], "root":[ROOT], "target":[TARGET],
+        "owner":[native["root"]["id"]], "root":[native["placement_root"]["id"]],
+        "target":[native["transform_id"]],
         "animator":[native["animator"]["id"]], "controller":[native["controller"]["source"]["id"]],
         "clip":[clip["source"]["id"]], "renderer":[native["renderer_id"]], "mesh":[native["mesh_id"]],
         "material":list(native["materials"]), "shader":[m["shader"]["id"] for m in native["materials"].values()],
@@ -348,19 +349,20 @@ def prop_evidence(root,row,proof):
             and maps == proof["material_maps"] == row["packed"]
             and proof["source_asset_browser"] is True, "wrong animated prop source or artifact")
     instants, vertices = len(clip["times"]),len(views[0]["positions"])
-    require(proof["source_report"] == witness and witness.get("schema") == "gdatb.rigid-prop-source-witness.v1"
+    channels = sum(b["width"] for b in clip["bindings"])
+    require(channels > 0 and proof["source_report"] == witness and witness.get("schema") == "gdatb.rigid-prop-source-witness.v1"
             and witness.get("runtime_verified") is False and witness["source_files"] == 77
             and witness["packet_sha256"] == proof["source_packet_sha256"]
             and witness["animator_id"] == ids["animator"][0] and witness["renderer_id"] == row["renderer_id"]
             and witness["clip_id"] == row["clip_id"] and witness["source_instants"] == instants
-            and witness["vertices"] == vertices and witness["scalar_comparisons"] == 6*instants
+            and witness["vertices"] == vertices and witness["scalar_comparisons"] == channels*instants
             and witness["hierarchy_sha256"] == digest(native["nodes"])
             and witness["binding_sha256"] == digest(clip["bindings"])
             and witness["packed_map_deltas"] == {k:[0,0,0,0] for k in maps}, "source prop witness changed")
     for stage in ("reopen","append"):
         o = proof["checks"][stage]
-        require(o["source_frames"] == instants and o["scalar_checks"] == 6*instants
-                and o["vertex_checks"] == vertices*instants and o["slots"] == 1 and o["curves"] == 6
+        require(o["source_frames"] == instants and o["scalar_checks"] == channels*instants
+                and o["vertex_checks"] == vertices*instants and o["slots"] == 1 and o["curves"] == channels
                 and o["authored_keys"] > 0 and 1 < o["distinct_evaluated_states"] <= instants
                 and o["source_action"]["source_clip"] == row["clip_id"]
                 and o["packed"] == len(maps) and 0 <= o["max_world"] < 2e-5

@@ -1,4 +1,4 @@
-"""Build or independently replay the bounded offline rigid garage-shutter Action."""
+"""Build or independently replay a reviewed bounded offline rigid prop Action."""
 
 import json
 import math
@@ -21,25 +21,26 @@ from rig_source import create_action, mesh_object, transform
 from verify_geometry import NORMAL_TOLERANCE
 from verify_rig import check_action, check_maps
 
-from adapters.blender.rigid_contract import PROFILE, RENDERER, ROOT, TARGET, read_prop
+from adapters.blender.rigid_contract import PROFILE, PROFILES, read_prop
 from examples.rig_source.check_color import probe, reference
 from examples.worm_pilot.qa_privacy import matches, plaintext
 from game_direct_api.dots import loads, require
 from game_direct_api.library_blender import catalog
 
-FILENAME = "garage-slider-gate.blend"
-LABEL = "Garage slider gate | Local Action"
+FILENAME = PROFILES[PROFILE].filename
+LABEL = PROFILES[PROFILE].label
 
 
 def source_ids(row):
+    p = PROFILES[row["profile"]]
     return {
         "owner": [row["root"]["id"]],
-        "root": [ROOT],
-        "target": [TARGET],
+        "root": [p.root],
+        "target": [p.target],
         "animator": [row["animator"]["id"]],
         "controller": [row["controller"]["source"]["id"]],
         "clip": [row["clip"]["source"]["id"]],
-        "renderer": [RENDERER],
+        "renderer": [p.renderer],
         "mesh": [row["mesh_id"]],
         "material": list(row["materials"]),
         "shader": [m["shader"]["id"] for m in row["materials"].values()],
@@ -48,16 +49,20 @@ def source_ids(row):
 
 
 def build(row, out):
-    require(not out.exists() and not out.is_symlink(), "expected new private prop stage")
+    p = PROFILES[row["profile"]]
+    rate = row["clip"]["sample_rate"]
+    require(
+        not out.exists() and not out.is_symlink(), "expected new private prop stage"
+    )
     out.mkdir()
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
-    col = bpy.data.collections.new(LABEL)
+    col = bpy.data.collections.new(p.label)
     scene.collection.children.link(col)
-    scene.render.fps = 60
+    scene.render.fps = int(rate)
     scene.render.fps_base = 1
     scene.frame_start = 1
-    scene.frame_end = 181
+    scene.frame_end = int(1 + p.stop * rate)
     scene.render.filepath = "x" * 1023
     scene.render.filepath = "//"
     bpy.context.preferences.filepaths.save_version = 0
@@ -65,9 +70,8 @@ def build(row, out):
     col.asset_data.catalog_id = catalog("Props")
     for tag in ("Animated", "PREVIEW", "Props"):
         col.asset_data.tags.new(tag)
-    col.asset_data.description = (
-        "One source-local, single-pass rigid gate Action. Not a map or runtime controller."
-    )
+    part = "gate" if row["profile"] == PROFILE else p.part_label
+    col.asset_data.description = f"One source-local, single-pass rigid {part} Action. Not a map or runtime controller."
     col["build_id"] = row["build_id"]
     col["status"] = "PREVIEW"
     col["runtime_verified"] = False
@@ -75,9 +79,9 @@ def build(row, out):
     targets = {}
     for n in row["nodes"]:
         targets[n["id"]] = transform(col, n, targets)
-    xy = standalone_origin(PROFILE, True, row["nodes"][0])
+    xy = standalone_origin(row["profile"], True, row["nodes"][0])
     col["standalone_origin"] = xy
-    targets[ROOT].delta_location = tuple(-n for n in xy)
+    targets[p.root].delta_location = tuple(-n for n in xy)
     images = {k: image_from_packet(i) for k, i in row["images"].items()}
     mats = {k: make_material(m, images) for k, m in row["materials"].items()}
     (part,) = row["surfaces"]
@@ -89,7 +93,7 @@ def build(row, out):
     points = [obj.matrix_world @ Vector(p) for p in obj.bound_box]
     center = sum(points, Vector()) / len(points)
     extent = max((p - center).length for p in points)
-    require(extent > 0, "empty gate mesh")
+    require(extent > 0, "empty prop mesh")
     for screen in bpy.data.screens:
         for area in screen.areas:
             for slot in area.spaces:
@@ -104,13 +108,17 @@ def build(row, out):
     bpy.context.view_layer.objects.active = obj
     obj.select_set(True)
     require(
-        "FINISHED" in bpy.ops.wm.save_as_mainfile(filepath=str(out / FILENAME), compress=True),
+        "FINISHED"
+        in bpy.ops.wm.save_as_mainfile(filepath=str(out / p.filename), compress=True),
         "cannot save prop",
     )
 
 
 def read_scene(row, append_source=None):
-    col = bpy.data.collections[LABEL]
+    p = PROFILES[row["profile"]]
+    rate = row["clip"]["sample_rate"]
+    lanes = 3 * len(p.attrs)
+    col = bpy.data.collections[p.label]
     props = source_ids(row)
     allowed = set() if append_source is None else {append_source}
     scene = bpy.context.scene
@@ -128,7 +136,8 @@ def read_scene(row, append_source=None):
         and not bpy.data.armatures
         and all(not x.library for x in bpy.data.user_map())
         and all(
-            Path(p).resolve() in allowed for p in bpy.utils.blend_paths(absolute=True, packed=False)
+            Path(p).resolve() in allowed
+            for p in bpy.utils.blend_paths(absolute=True, packed=False)
         )
         and all(Path(x.filepath).resolve() in allowed for x in bpy.data.libraries),
         "wrong portable rigid prop asset scope",
@@ -142,17 +151,17 @@ def read_scene(row, append_source=None):
                 scene.frame_end,
                 scene.frame_current,
             )
-            == (60, 1, 1, 181, 1),
+            == (rate, 1, 1, 1 + p.stop * rate, 1),
             "wrong authored prop timeline",
         )
     (obj,) = [o for o in col.all_objects if o.type == "MESH"]
     nodes = {o["source_id"]: o for o in col.all_objects if o.type == "EMPTY"}
     require(
-        set(nodes) == {ROOT, TARGET}
-        and nodes[ROOT].parent is None
-        and nodes[TARGET].parent == nodes[ROOT]
-        and obj.parent == nodes[TARGET]
-        and obj["source_renderer"] == RENDERER
+        set(nodes) == {p.root, p.target}
+        and nodes[p.root].parent is None
+        and nodes[p.target].parent == nodes[p.root]
+        and obj.parent == nodes[p.target]
+        and obj["source_renderer"] == p.renderer
         and all(o.is_editable and not o.hide_render for o in col.all_objects)
         and all(o.matrix_parent_inverse == Matrix.Identity(4) for o in col.all_objects)
         and not obj.modifiers
@@ -163,9 +172,14 @@ def read_scene(row, append_source=None):
     (part,) = row["surfaces"]
     native = Vertices(row, part)
     mesh = obj.data
-    error([list(v.co) for v in mesh.vertices], native.base[:, [0, 2, 1]], "authored prop vertices")
+    error(
+        [list(v.co) for v in mesh.vertices],
+        native.base[:, [0, 2, 1]],
+        "authored prop vertices",
+    )
     require(
-        [list(p.vertices) for p in mesh.polygons] == [[a, c, b] for a, b, c in part["faces"]],
+        [list(p.vertices) for p in mesh.polygons]
+        == [[a, c, b] for a, b, c in part["faces"]],
         "authored prop triangles",
     )
     indices = np.asarray([q.vertex_index for q in mesh.loops])
@@ -190,13 +204,15 @@ def read_scene(row, append_source=None):
         ),
         "prop hidden or overridden",
     )
-    graph = check_maps(row, {RENDERER: obj}, append_source)
+    graph = check_maps(row, {p.renderer: obj}, append_source)
     assets, key_counts = check_action(row, nodes)
     require(
-        len(assets) == 1 and len(bpy.data.actions[0].slots) == 1 and len(key_counts) == 1,
+        len(assets) == 1
+        and len(bpy.data.actions[0].slots) == 1
+        and len(key_counts) == 1,
         "wrong prop Action scope",
     )
-    origin = standalone_origin(PROFILE, True, row["nodes"][0])
+    origin = standalone_origin(row["profile"], True, row["nodes"][0])
     require(list(col["standalone_origin"]) == origin, "wrong prop origin ledger")
     clip = row["clip"]
     times = clip["times"]
@@ -205,24 +221,25 @@ def read_scene(row, append_source=None):
     max_local = max_world = max_transform = 0.0
     var = set()
     for t, sample in zip(times, scalar_samples(clip), strict=True):
-        f = 1 + t * 60
+        f = 1 + t * rate
         scene.frame_set(math.floor(f), subframe=f - math.floor(f))
         _, world = world_pose(row, sample)
         for key, node in nodes.items():
             mat = np.asarray(node.evaluated_get(dg).matrix_world, dtype=float)
             mat[:3, 3] += origin
             max_transform = max(
-                max_transform, error(mat, sw @ world[key] @ sw, "source prop Transform", 2e-5)
+                max_transform,
+                error(mat, sw @ world[key] @ sw, "source prop Transform", 2e-5),
             )
-        solved = nodes[TARGET].evaluated_get(dg)
+        solved = nodes[p.target].evaluated_get(dg)
         var.add(tuple(solved.location) + tuple(solved.scale))
         near, far = verify_vertices(obj, native, world, dg, origin=origin)
         max_local, max_world = max(max_local, near), max(max_world, far)
-    require(len(var) > 1, "authored gate motion did not play")
+    require(len(var) > 1, "authored prop motion did not play")
     scene.frame_set(1)
     return {
         "source_frames": len(times),
-        "scalar_checks": len(times) * 6,
+        "scalar_checks": len(times) * lanes,
         "vertex_checks": len(native.base) * len(times),
         "max_local": max_local,
         "max_world": max_world,
@@ -230,7 +247,7 @@ def read_scene(row, append_source=None):
         "distinct_evaluated_states": len(var),
         "authored_keys": next(iter(key_counts.values())),
         "slots": 1,
-        "curves": 6,
+        "curves": lanes,
         "source_action": assets[0],
         "source_normals": len(indices),
         "max_corner_normal": normal_error,
@@ -240,36 +257,43 @@ def read_scene(row, append_source=None):
 
 
 def verify(row, packet_sha, artifact, witness, report):
+    p = PROFILES[row["profile"]]
     source = loads(witness.read_bytes())
     require(
         source["packet_sha256"] == packet_sha
         and source["runtime_verified"] is False
         and source["animator_id"] == row["animator"]["id"]
         and source["clip_id"] == row["clip"]["source"]["id"]
-        and source["renderer_id"] == RENDERER
+        and source["renderer_id"] == p.renderer
         and source["source_files"] == 77,
         "missing independent prop source witness",
     )
     raw_sha = digest(artifact.read_bytes())
-    require(not any(matches(plaintext(artifact)).values()), "private path in prop artifact")
-    with bpy.data.libraries.load(str(artifact), link=False, assets_only=True) as (visible, _):
+    require(
+        not any(matches(plaintext(artifact)).values()), "private path in prop artifact"
+    )
+    with bpy.data.libraries.load(str(artifact), link=False, assets_only=True) as (
+        visible,
+        _,
+    ):
         require(
-            visible.collections == [LABEL] and visible.actions == [row["clip"]["name"]],
+            visible.collections == [p.label]
+            and visible.actions == [row["clip"]["name"]],
             "prop Action or Collection not discoverable",
         )
     bpy.ops.wm.open_mainfile(filepath=str(artifact), load_ui=True, use_scripts=False)
     reopen = read_scene(row)
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    bpy.context.scene.render.fps = 60
+    bpy.context.scene.render.fps = int(row["clip"]["sample_rate"])
     with tempfile.TemporaryDirectory(prefix="rigid-prop-reopen-") as private:
-        copy = (Path(private) / FILENAME).resolve()
+        copy = (Path(private) / p.filename).resolve()
         shutil.copyfile(artifact, copy)
         require(digest(copy.read_bytes()) == raw_sha, "wrong Append copy")
         require(
             "FINISHED"
             in bpy.ops.wm.append(
                 directory=str(copy / "Collection") + os.sep,
-                filename=LABEL,
+                filename=p.label,
                 link=False,
                 do_reuse_local_id=False,
                 use_recursive=True,
@@ -286,12 +310,14 @@ def verify(row, packet_sha, artifact, witness, report):
         "prop playback changed across independent passes",
     )
     bpy.ops.wm.open_mainfile(filepath=str(artifact), load_ui=False, use_scripts=False)
-    col = bpy.data.collections[LABEL]
+    col = bpy.data.collections[p.label]
     (obj,) = [x for x in col.all_objects if x.type == "MESH"]
     obj.hide_render = True
     (part,) = row["surfaces"]
     native_mat = row["materials"][part["material_id"]]
-    color = probe(obj, part, native_mat, {k: reference(i) for k, i in row["images"].items()})
+    color = probe(
+        obj, part, native_mat, {k: reference(i) for k, i in row["images"].items()}
+    )
     require(
         color["backface_culled"] and digest(artifact.read_bytes()) == raw_sha,
         "saved artifact/color witness changed",
@@ -302,11 +328,11 @@ def verify(row, packet_sha, artifact, witness, report):
         "status": "PREVIEW",
         "ready": False,
         "runtime_verified": False,
-        "scope": "one authored local rigid shutter Action; scene context and runtime excluded",
+        "scope": f"one authored local rigid {p.part_label} Action; scene context and runtime excluded",
         "game_id": "wz2",
         "build_id": BUILD,
-        "file": FILENAME,
-        "collection": LABEL,
+        "file": p.filename,
+        "collection": p.label,
         "source_asset_browser": True,
         "sha256": raw_sha,
         "size_bytes": artifact.stat().st_size,
@@ -314,7 +340,10 @@ def verify(row, packet_sha, artifact, witness, report):
         "source_report": source,
         "direct_ids": source_ids(row),
         "source_packet_sha256": packet_sha,
-        "checks": {"reopen": reopen, "append": dict(appended, removed_source_before_playback=True)},
+        "checks": {
+            "reopen": reopen,
+            "append": dict(appended, removed_source_before_playback=True),
+        },
         "swatches": color,
         "material_maps": {k: i["output_sha256"] for k, i in row["images"].items()},
     }
