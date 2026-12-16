@@ -232,6 +232,20 @@ pub(crate) fn export_prefab(
     prepare_selection(&lib, placement, renderer, typed)?.publish(&out)
 }
 
+fn check_geometry_slots(geometry: &geometry::Geometry, material_slots: usize) -> Result<()> {
+    ensure!(
+        geometry.groups.len() == material_slots,
+        "submesh_material_slot_count_mismatch: submeshes={} material_slots={material_slots}",
+        geometry.groups.len()
+    );
+    if let Some(index) = geometry.groups.iter().position(Vec::is_empty) {
+        anyhow::bail!("empty_submesh: index={index}");
+    }
+    ensure!(geometry.normals.is_some(), "missing_mesh_normals");
+    ensure!(geometry.uv.is_some(), "missing_mesh_uv0");
+    Ok(())
+}
+
 fn prepare_selection(
     lib: &Library,
     placement: &super::Asset,
@@ -298,13 +312,7 @@ fn prepare_selection(
     );
     let vertices = lib.payload(geo)?;
     let geometry = geometry::decode(&m, vertices)?;
-    ensure!(
-        geometry.groups.len() == slots.len()
-            && geometry.groups.iter().all(|g| !g.is_empty())
-            && geometry.normals.is_some()
-            && geometry.uv.is_some(),
-        "one nonempty submesh per slot, normals and UV0 required"
-    );
+    check_geometry_slots(&geometry, slots.len())?;
     let mut obj = Vec::new();
     geometry::obj(&geometry, &mut obj)?;
     if typed {
@@ -404,6 +412,36 @@ impl Packet {
 mod tests {
     use super::ordered::{reviewed_roles, sampler, DIFFUSE_SHADER, NOFOG_MATERIAL, NOFOG_SHADER};
     use super::*;
+
+    #[test]
+    fn geometry_holds_report_the_failing_condition_without_changing_acceptance() {
+        let mut mesh = geometry::Geometry {
+            positions: vec![[0.0; 3]; 3],
+            normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
+            uv: Some(vec![[0.0; 2]; 3]),
+            groups: vec![vec![[0, 1, 2]], vec![[0, 2, 1]]],
+        };
+        let reason = |mesh: &geometry::Geometry, slots| {
+            check_geometry_slots(mesh, slots).unwrap_err().to_string()
+        };
+        check_geometry_slots(&mesh, 2).unwrap();
+        assert_eq!(
+            reason(&mesh, 1),
+            "submesh_material_slot_count_mismatch: submeshes=2 material_slots=1"
+        );
+        assert_eq!(
+            reason(&mesh, 3),
+            "submesh_material_slot_count_mismatch: submeshes=2 material_slots=3"
+        );
+        mesh.groups[1].clear();
+        assert_eq!(reason(&mesh, 2), "empty_submesh: index=1");
+        mesh.groups.pop();
+        check_geometry_slots(&mesh, 1).unwrap();
+        mesh.uv = None;
+        assert_eq!(reason(&mesh, 1), "missing_mesh_uv0");
+        mesh.normals = None;
+        assert_eq!(reason(&mesh, 1), "missing_mesh_normals");
+    }
 
     #[test]
     fn prefab_selector_rejects_bad_ids_and_wrong_scope() {
