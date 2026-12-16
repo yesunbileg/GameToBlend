@@ -20,8 +20,18 @@ const AO_SHADER: &str = "6d92cac9f8b3fa9f858957353e10d3b364b9b6db166c49a9e3bb1d9
 const AO_BASE: &str = "8768005333b66c73a654b1e9d02b3dc663c6bf4557e04bb674cb9634ea325830";
 const AO_GLOW: &str = "680b67cadb10d7378b680f98a3bf2962536fe1b74e1320e644183bccf28e6bf2";
 
-// Only two BC7 variants passed all CPU controls. Three more BC7 and four
-// BC4 variants stay on hold pending independent evidence.
+const TINT_MATERIAL: &str = "6c644215e4393f3e1196d274b1770e49ddd6ab1ec949675922a9a089c9c86390";
+const TINT_ID: &str = "500ec7dbfdada8f10420d4fb018b8d3a56f66c3a9692490352dae94b30dc5b17";
+const TINT_MAIN: &str = "878d9b7c31f2130357cae9c4232e1f611dead23aebec9050270d0ff6ac970653";
+const PREFAB_MATERIAL: &str = "df7035d8e5049f27007f374b7ff495a736aba4b7cc818a6c710b2aa72a152855";
+const PREFAB_OWNER_ID: &str = "3d291e28bde3ba6db449e989603d5aba37a35b5bbcfdfa0f0673e4399898cd3e";
+const PREFAB_RENDERER_ID: &str = "ffae5b568446843f52744b9f3bb3e400136ec1040a056a8ca64e0f5b7413ce24";
+const PREFAB_MESH_ID: &str = "7bc29967fad3c4b1251509471bdca2da3c4fe45076dbc4e101c7f399b62bcfaa";
+const PREFAB_MATERIAL_ID: &str = "fb4dd766b7702a9fe25f27cd1568d29aae763ccf1fc16cd49a21d031741ee868";
+const PREFAB_SHADER_ID: &str = "2934d1a6e711463f73e0f41c124525c927da0ddbfe23cd72e527f4a825981a1d";
+const PREFAB_TEXTURE_ID: &str = "4e3d698b26ae23b0c4b7b25cf0f2eb3994f89de573d939a8990e00fe435d4ce5";
+
+// Five BC7 maps passed at fixed 16 spp. Four BC4 variants remain unverified.
 fn ao_recipe(material: &str) -> Result<(f64, &'static str)> {
     Ok(match material {
         "b788008bb8bd2d759be005bc773fcdaf0763453976a5bf6418389f9f9cfec6bb" => (
@@ -31,6 +41,18 @@ fn ao_recipe(material: &str) -> Result<(f64, &'static str)> {
         "ceeac95e8941ec070184af5028a47176d9b3354dc0af8b7d278e3f63805f515a" => (
             1.0,
             "9165092ebacb0a06ea24435ad9f397ed811fc59c3720e33b6c60e7664cb770d7",
+        ),
+        "2f2eeb5271b950f144e27af6b0104bbd2eef27813cd969d099c6bb4235b91267" => (
+            1.0,
+            "b4214c6e5651ba30c6f452566057029a1afc240ede14acd2a9a674debe48db4d",
+        ),
+        "7cdfddb44e96b72243f0fb2e0af23098476f143b4c1b33c35f7ee14b187250bc" => (
+            1.149999976158142,
+            "eece45c96db52a1351b50354eed495b3ac7dd920b396121d1631dc307250d49e",
+        ),
+        "83bf372a27b1deeadcf78eb61c7d91ec30775c38dd477eb09c2ca3e7f0e49e06" => (
+            1.149999976158142,
+            "e78f12208be5a53a0bc8ef727454f99c2b6afc1b77285dfa325a4c280ecf8b47",
         ),
         _ => bail!("unreviewed AO material"),
     })
@@ -51,7 +73,10 @@ pub(super) fn sampler(mode: i32, u: i32, v: i32) -> Result<&'static str> {
 pub(super) fn reviewed_roles(shader: &str, material: &str) -> Result<(&'static str, Option<f64>)> {
     match (shader, material) {
         (AO_SHADER, id) if ao_recipe(id).is_ok() => Ok(("", Some(1.0))),
+        // Only the exact non-scene closure below can use this exception.
+        (DIFFUSE_SHADER, PREFAB_MATERIAL) => Ok((CORE_KEYWORDS, None)),
         (DIFFUSE_SHADER, _) => Ok(("", None)),
+        (CORE_SHADER, TINT_MATERIAL) => Ok((CORE_KEYWORDS, Some(1.2000000476837158))),
         (CORE_SHADER, CORE_MATERIAL) => Ok((CORE_KEYWORDS, Some(1.7999999523162842))),
         (NOFOG_SHADER, NOFOG_MATERIAL) => Ok((NOFOG_KEYWORDS, Some(6.0))),
         _ => bail!("unreviewed shader and material pair"),
@@ -74,9 +99,17 @@ pub(super) fn review(meta: &Value, shader: &str, material: &str) -> Result<bool>
         "unsupported shader variant, pass or tint"
     );
     if let Some(strength) = strength {
+        let tint = if material == TINT_MATERIAL {
+            [1., 0.7556890249252319, 0.20392155647277832, 1.]
+        } else {
+            [1.; 4]
+        };
         ensure!(
             meta["colors"]["_EmisColor"].as_array().is_some_and(|v| {
-                v.len() == 4 && v.iter().all(|channel| channel.as_f64() == Some(1.0))
+                v.len() == 4
+                    && v.iter()
+                        .zip(tint)
+                        .all(|(channel, expected)| channel.as_f64() == Some(expected))
             }) && meta["floats"]["_EmissiveIntensity"].as_f64() == Some(strength),
             "unsupported emission parameters"
         );
@@ -159,6 +192,24 @@ pub(super) fn packet(
             .find(|n| n["id"] == slot["material_id"] && n["class_id"] == 21)
             .context("material missing from selection")?;
         let meta = &node["metadata"];
+        let prefab = selection["root"]["type"] == "prefab";
+        if prefab || material.sha256 == PREFAB_MATERIAL {
+            // All 202 pinned WzDiffuse subprograms have disjoint keyword
+            // tables from the eight saved tokens. Never infer this elsewhere.
+            ensure!(
+                prefab
+                    && selection["root"]["id"] == PREFAB_OWNER_ID
+                    && renderer.as_str() == Some(PREFAB_RENDERER_ID)
+                    && slots.len() == 1
+                    && slot["material_id"] == PREFAB_MATERIAL_ID
+                    && slot["shader_id"] == PREFAB_SHADER_ID
+                    && shader.sha256 == DIFFUSE_SHADER
+                    && material.sha256 == PREFAB_MATERIAL
+                    && meta["floats"]["_EmissiveIntensity"].as_f64() == Some(0.)
+                    && texture_ids(slot, false)? == (PREFAB_TEXTURE_ID, None),
+                "unsupported prefab shader, owner or texture"
+            );
+        }
         let core = review(meta, &shader.sha256, &material.sha256)?;
         let ambient = shader.sha256 == AO_SHADER;
         material_ids.push(&slot["material_id"]);
@@ -181,6 +232,12 @@ pub(super) fn packet(
             roles
         } else {
             let (base, glow) = texture_ids(slot, core)?;
+            if material.sha256 == TINT_MATERIAL {
+                ensure!(
+                    slot["material_id"] == TINT_ID && base == TINT_MAIN && glow == Some(AO_GLOW),
+                    "wrong Core tinted maps"
+                );
+            }
             let mut roles = vec![("_MainTex", base, "Base Color")];
             if let Some(id) = glow {
                 roles.push((EMISSION, id, "Emission Color"));
@@ -258,12 +315,16 @@ pub(super) fn packet(
             "uv":uv, "uv_sha256":sha256_bytes(&packed)
         });
     }
-    let manifest = json!({
+    let mut manifest = json!({
         "schema":"gdatb.manifest.v1","profile":"gdatb.static.slots.v1",
         "game_id":GAME,"build_id":lib.build,"owner_id":owner,"renderer_id":renderer,
         "mesh_id":mesh_id,"mesh":mesh,"materials":materials,"textures":textures,
         "files":payloads,"runtime_verified":false
     });
+    if selection["root"]["type"] == "prefab" {
+        ensure!(mesh_id == PREFAB_MESH_ID, "unexpected prefab mesh");
+        manifest["source_scope"] = json!("prefab");
+    }
     let bytes = serde_json::to_vec_pretty(&manifest)?;
     ensure!(bytes.len() <= 8 << 20, "slot manifest budget");
     let receipt = json!({
@@ -321,6 +382,34 @@ fn pinned_slot_samples() -> Result<()> {
             AO_SHADER,
             3,
         ),
+        (
+            "ao-3d5e40",
+            "fe43b17b330166724592e845feb47b4f95e0af4132991dd600c7e9383e4e72e3",
+            "9ad4b8d26ac1f052d01297278ca1fe3581815544b923f23dfbf96cd0707a0316",
+            AO_SHADER,
+            3,
+        ),
+        (
+            "ao-5228d3",
+            "b82afaee92fa1e3ca94bdec033c4aa2a2d87edfe33369b80d892274fc06494a4",
+            "3af85c282c1e782648a5ce4de68e68e6d6bf4235173d8b6258cbff15954b14c3",
+            AO_SHADER,
+            3,
+        ),
+        (
+            "ao-b39771",
+            "02f10f13a26cf8ca09e7b65edbc30fe042a6a6e8561387cbb3531cdd77544fe6",
+            "f16145cc6db09011c8a4cec13f21e7f1ae40270f908ed65d5143b954d7a76a43",
+            AO_SHADER,
+            3,
+        ),
+        (
+            "core-tint",
+            "b6c2a405af0808470a75253ffca8f2a9e9a86d53bb2bcc50f569f8f8b2882326",
+            "048d0f459ff955e652dd9f0f6fa9b4744fd15964de250bef1d4ec5863b9cb1bc",
+            CORE_SHADER,
+            2,
+        ),
     ];
     for (tag, owner, renderer, shader, maps) in cases {
         let packet = super::prepare_profile(&lib, owner, renderer, true).context(tag)?;
@@ -363,4 +452,42 @@ fn ao_uses_its_own_pinned_material_and_exponent() {
     assert!(review(&meta, AO_SHADER, material).unwrap());
     meta["floats"]["_AOIntensity"] = json!(0.8);
     assert!(review(&meta, AO_SHADER, material).is_err());
+}
+
+#[test]
+fn ao_secondary_cases_keep_source_exponent() {
+    for (material, power, texture) in [
+        (
+            "2f2eeb5271b950f144e27af6b0104bbd2eef27813cd969d099c6bb4235b91267",
+            1.0,
+            "b4214c6e5651ba30c6f452566057029a1afc240ede14acd2a9a674debe48db4d",
+        ),
+        (
+            "7cdfddb44e96b72243f0fb2e0af23098476f143b4c1b33c35f7ee14b187250bc",
+            1.149999976158142,
+            "eece45c96db52a1351b50354eed495b3ac7dd920b396121d1631dc307250d49e",
+        ),
+        (
+            "83bf372a27b1deeadcf78eb61c7d91ec30775c38dd477eb09c2ca3e7f0e49e06",
+            1.149999976158142,
+            "e78f12208be5a53a0bc8ef727454f99c2b6afc1b77285dfa325a4c280ecf8b47",
+        ),
+    ] {
+        assert_eq!(ao_recipe(material).unwrap(), (power, texture));
+    }
+    assert!(ao_recipe(CORE_MATERIAL).is_err());
+}
+
+#[test]
+fn tinted_core_needs_its_exact_multiplier() {
+    let mut meta = json!({
+        "keywords":CORE_KEYWORDS, "disabled_passes":[], "render_queue":-1,
+        "colors":{"_StandaloneColor":[0.53,0.53,0.53,1.0],"_EmisColor":[1.,0.7556890249252319,0.20392155647277832,1.]},
+        "floats":{"_EmissiveIntensity":1.2000000476837158},
+    });
+    assert!(review(&meta, CORE_SHADER, TINT_MATERIAL).unwrap());
+    meta["colors"]["_EmisColor"] = json!([1., 1., 1., 1.]);
+    assert!(review(&meta, CORE_SHADER, TINT_MATERIAL).is_err());
+    assert!(review(&meta, CORE_SHADER, CORE_MATERIAL).is_err());
+    assert!(review(&meta, DIFFUSE_SHADER, CORE_MATERIAL).is_err());
 }

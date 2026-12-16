@@ -16,7 +16,17 @@ from mathutils import Matrix, Vector
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1])]
-from rig_contract import curve_points, digest, hierarchy, read_packet, tracks
+from preview_mesh import set_source_normals
+from rig_contract import (
+    collection_label,
+    curve_points,
+    digest,
+    hierarchy,
+    read_packet,
+    standalone_origin,
+    take_set,
+    tracks,
+)
 from rig_material import decorate, image_from_packet, make_material
 
 from game_direct_api.dots import require
@@ -58,8 +68,7 @@ def mesh_object(collection, surface, row, materials, targets):
         uv.data.foreach_set("uv", [x for loop in mesh.loops for x in data[loop.vertex_index]])
     mesh.uv_layers.active_index = 0
     mesh.uv_layers[0].active_render = True
-    mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
-    mesh.normals_split_custom_set_from_vertices([xyz(x) for x in surface["normals"]])
+    set_source_normals(mesh, [xyz(x) for x in surface["normals"]])
     mid = surface["material_id"]
     decorate(mesh, surface, row["materials"][mid])
     mesh.materials.append(materials[mid])
@@ -154,12 +163,17 @@ def create_skin(collection, body, row, targets):
     return rig
 
 
-def create_action(clip, targets):
+def create_action(clip, targets, index=0):
     action = bpy.data.actions.new(clip["name"])
     action["source_clip"] = clip["source"]["id"]
     action["stop_seconds"] = clip["stop"]
     action["source_fps"] = clip["sample_rate"]
     action["scope"] = "single_pass_local_transform"
+    action.asset_mark()
+    action.asset_data.catalog_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "urn:gdatb:preview:1:Animations"))
+    for tag in ("PREVIEW", "Animations"):
+        action.asset_data.tags.new(tag)
+    action.asset_data.description = "Local object slots; use with the matching source character."
     layer = action.layers.new(name="Source")
     strip = layer.strips.new(type="KEYFRAME")
     bags = {}
@@ -181,10 +195,15 @@ def create_action(clip, targets):
         curve.update()
     end = 1 + clip["stop"] * clip["sample_rate"]
     for key, (slot, _) in bags.items():
-        track = targets[key].animation_data_create().nla_tracks.new()
+        data = targets[key].animation_data_create()
+        track = (
+            data.nla_tracks.new(prev=data.nla_tracks[-1]) if data.nla_tracks else data.nla_tracks.new()
+        )
+        track.mute = index != 0
         track.name = clip["name"]
         nla = track.strips.new(clip["name"], 1, action)
         nla.action_slot = slot
+        nla.influence = 1.0
         nla.extrapolation = "NOTHING"
         nla.action_frame_start = 1.0
         nla.action_frame_end = end
@@ -198,11 +217,15 @@ def create_action(clip, targets):
 def build(row):
     """Called after strict packet validation. Does not reset or save a scene."""
     scene = bpy.context.scene
-    collection = bpy.data.collections.new(row["profile"] + " | Local Action")
+    collection = bpy.data.collections.new(collection_label(row))
     scene.collection.children.link(collection)
     collection["source_renderer"] = row["renderer_id"]
     collection["source_game_object"] = row["root"]["id"]
-    collection["controller_id"] = row["controller"]["source"]["id"]
+    control = row["controller"]
+    collection["controller_id"] = (control["override"] or control["source"])["id"]
+    collection["base_controller_id"] = control["source"]["id"]
+    collection["animator_id"] = row["animator"]["id"]
+    collection["avatar_id"] = row["avatar"]["id"]
     collection["build_id"] = row["build_id"]
     collection["runtime_verified"] = False
     collection["status"] = "PREVIEW"
@@ -223,7 +246,9 @@ def build(row):
     meshes = [mesh_object(collection, part, row, materials, targets) for part in row["surfaces"]]
     shape_keys(meshes[0], row)
     create_skin(collection, meshes[0], row, targets)
-    create_action(row["clip"], targets)
+    collection["source_root"] = row["nodes"][0]["id"]
+    for index, clip in enumerate(take_set(row)):
+        create_action(clip, targets, index)
     return collection, meshes
 
 
@@ -239,6 +264,12 @@ def compose(row, out):
     bpy.context.preferences.filepaths.save_version = 0
     scene.frame_end = 1 + math.floor(row["clip"]["stop"] * scene.render.fps)
     collection, meshes = build(row)
+    # Map builds call build() directly. Split out the translation only in
+    # dedicated actor files, where a distant map origin hurts float32 LBS.
+    origin = standalone_origin(row["profile"], row["scene"], row["nodes"][0])
+    (root,) = [o for o in collection.objects if o.get("source_id") == collection["source_root"]]
+    root.delta_location = tuple(-v for v in origin)
+    collection["standalone_origin"] = origin
     scene.frame_set(1)
     bpy.context.view_layer.update()
     points = [o.matrix_world @ Vector(x) for o in meshes for x in o.bound_box]

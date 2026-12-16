@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from parallel_limits import Audit, PACKET_BYTES, allocation, bounded_command
+from parallel_limits import Audit, PACKET_BYTES, allocation, bounded_command, live_slots
 
 ADAPTERS = Path(__file__).resolve().parents[2] / "adapters" / "blender"
 PRIVACY = Path(__file__).resolve().parents[1] / "worm_pilot"
@@ -26,7 +26,7 @@ DOTS_IDS = ("source_sha256", "dependency_sha256", "shader_id", "shader_sha256", 
 ROOT = ADAPTERS.parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from game_direct_api import dots
+from game_direct_api import dots, static_streams
 LIMIT_BYTES = 1 << 20
 
 
@@ -59,6 +59,19 @@ def _variant(row, build):
         ids += ("emission_texture_id",)
         roles.append("emission_texture_id")
         require(row["emission_texture_id"] != row["texture_id"], "aliased emission")
+    if row.get("typed_slots") is True:
+        require(row.get("cohort") == "supplemental" and "emission_texture_id" in row, "typed profile")
+        ids += ("typed_slots","cohort")
+        if "ao_texture_id" in row:
+            require(row["ao_texture_id"] not in (row["texture_id"],row["emission_texture_id"]), "aliased AO")
+            ids += ("ao_texture_id",)
+            roles.append("ao_texture_id")
+        if "supplemental_tint" in row:
+            require(row["supplemental_tint"] is True and "ao_texture_id" not in row, "tint profile")
+            ids += ("supplemental_tint",)
+    else:
+        require(not {"cohort","typed_slots","supplemental_tint","ao_texture_id"}.intersection(row),
+                "unexpected typed claims")
     require(type(row["slot"]) is int and row["slot"] == 0, "single slot required")
     refs = row["dependencies"]
     require([ref[0] for ref in refs] == roles and all(
@@ -141,6 +154,9 @@ def validate_outcome(case, row):
 
 
 def rows(path):
+    if path.name in static_streams.NAMES:
+        yield from static_streams.records(path.parent,path.name)
+        return
     require(path.is_file() and not path.is_symlink(), "regular census input")
     with path.open("rb") as src:
         while raw := src.readline(LIMIT_BYTES + 1):
@@ -213,7 +229,10 @@ class NativeWorker:
         return reply
 
     def job(self, case, timeout):
-        request = encode({k: case[k] for k in IDS[:2]})
+        fields = {k: case[k] for k in IDS[:2]}
+        if case.get("typed_slots") is True:
+            fields["slots"] = True
+        request = encode(fields)
         require(self.process.stdin.write(request) == len(request), "short native request")
         seq = self.seq
         self.seq += 1
@@ -293,20 +312,28 @@ def verify_build(blender, case, native_reply, packet, final, temp, log, deadline
     checked = check_packet(packet)
     doc = checked["manifest"]
     h = digest(packet / "manifest.json")
-    ids = tuple(k for k in IDS if k != "material_id")
+    typed = case.get("typed_slots") is True
     dual = "emission_texture_id" in case
-    require(("emission_texture_id" in doc) == dual == ("emission_texture_id" in native_reply),
-            "wrong texture profile in native packet")
-    if dual:
-        ids += ("emission_texture_id",)
+    require(typed == (doc.get("profile") == "gdatb.static.slots.v1"),"wrong material packet profile")
+    if typed:
+        ordered = [case[k] for k in ("texture_id","emission_texture_id","ao_texture_id") if k in case]
+        require(len(doc["slots"]) == 1 and doc["material_ids"] == [case["material_id"]]
+                and doc["texture_ids"] == ordered, "wrong ordered material or texture roles")
+        ids = ("owner_id","renderer_id","mesh_id","material_ids","texture_ids")
+        slot = doc["slots"][0]
+        texture = doc["files"][slot["texture_file"]]
+    else:
+        ids = tuple(k for k in IDS if k != "material_id")
+        require(("emission_texture_id" in doc) == dual == ("emission_texture_id" in native_reply),
+                "wrong texture profile in native packet")
+        if dual:
+            ids += ("emission_texture_id",)
+        texture = doc["files"]["texture.png"]
     if "dependency_sha256" in case:
-        from adapters.blender.batch_census import instance_row
-        selection = checked["selection"]
-        current = instance_row(doc, selection["root"]["member"], 0, selection, profile="expanded")
-        require(current["status"] == "CANDIDATE" and all(current[k] == case[k] for k in DOTS_IDS),
-                "source dependencies do not match census")
+        from game_direct_api.static_packets import binding
+        binding(checked,case)
     require(native_reply["runtime_verified"] is False and native_reply["manifest_sha256"] == h
-            and all(case[k] == doc[k] == native_reply[k] for k in ids)
+            and all(doc[k] == native_reply[k] and (k not in case or case[k] == doc[k]) for k in ids)
             and checked["authored"]["slots"][0]["material_id"] == case["material_id"],
             "packet provenance or exact material identity")
     asset, receipt, color = (final / k for k in ("asset.blend", "receipt.json", "rgb.json"))
@@ -328,7 +355,8 @@ def verify_build(blender, case, native_reply, packet, final, temp, log, deadline
             and proof["checks"] == ["scripts_off_reopen", "fresh_object_append"]
             and all(proof[k] == doc[k] for k in (*ids, "game", "build"))
             and proof["manifest_sha256"] == h == digest(packet / "manifest.json")
-            and proof["material"]["packed_sha256"] == doc["files"]["texture.png"]
+            and proof.get("source_scope") == case.get("source_scope")
+            and (proof["material"]["slots"][0] if typed else proof["material"])["packed_sha256"] == texture
             and proof["triangles"] == doc["mesh"]["triangles"] and proof["sha256"] == saved,
             "Blender proof identity")
     check_shader_proof(checked, proof["material"])
@@ -337,9 +365,18 @@ def verify_build(blender, case, native_reply, packet, final, temp, log, deadline
     require(len(matches) == 1, "independent CPU color evidence missing")
     from qa_auto_ledger import emission
     rgb = dots.loads(matches[0])
-    if dual:
-        extra["packed_emission_sha256"] = doc["files"]["emission.png"]
-    emission(dict(case, packed_texture_sha256=doc["files"]["texture.png"], **extra), proof, rgb)
+    if typed:
+        from export_static import check_color_proof
+        from adapters.blender.material_ready import verify_typed_receipt
+        extra["packed_emission_sha256"] = doc["files"][slot["emission_file"]]
+        if "ao_texture_id" in case:
+            extra["packed_ao_sha256"] = doc["files"][slot["ao_file"]]
+        check_color_proof(checked,rgb,saved)
+        verify_typed_receipt(dict(case,sha256=saved),proof,rgb)
+    else:
+        if dual:
+            extra["packed_emission_sha256"] = doc["files"]["emission.png"]
+        emission(dict(case, packed_texture_sha256=texture, **extra), proof, rgb)
     require(rgb.get("blend_sha256") == saved == digest(asset)
             and rgb.get("uv_centroids") == proof["triangles"] and rgb.get("backface_culled") is True
             and type(rgb.get("max_linear_rgb_error")) in (int, float)
@@ -354,7 +391,7 @@ def verify_build(blender, case, native_reply, packet, final, temp, log, deadline
     return dict(artifact_sha256=saved, receipt_sha256=digest(receipt), rgb_sha256=digest(color),
                 bytes=sum(p.stat().st_size for p in final.iterdir()), vertices=proof["vertices"],
                 triangles=proof["triangles"], name=checked["geometry"]["name"],
-                native_manifest_sha256=h, packed_texture_sha256=doc["files"]["texture.png"],
+                native_manifest_sha256=h, packed_texture_sha256=texture,
                 private_path_matches=private_path_matches, ready=False, runtime_verified=False, **extra)
 
 
@@ -395,7 +432,7 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
             and summary.get("runtime_verified") is False
             and type(status.get("verified_sources")) is int and status["verified_sources"] > 0,
             "complete pinned census required")
-    for name in ("status.json", "assets.jsonl", "instances.jsonl"):
+    for name in static_streams.names(census):
         full = census / name
         require(full.is_file() and not full.is_symlink(), "census file custody")
         with full.open("rb") as stream:
@@ -464,6 +501,7 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
             private = published / case["variant_id"]
             leaf = temp / "result"
             committed = False
+            retained = getattr(session,"store",None)
             try:
                 evidence = future.result()
                 if used + evidence["bytes"] > max_bytes:
@@ -478,6 +516,8 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
                             and all(final_digest(leaf/f) == result[k] for f,k in files.items())
                             and sum((leaf/f).stat().st_size for f in files) == result["bytes"],
                             "finished child proof changed before publication")
+                    if retained is not None:
+                        result.update(retained.keep(packet,case,result))
                     # The ordered row adds exact identity and ordinal itself.
                     result = {k: v for k,v in result.items() if k not in case}
             except Exception as exc:
@@ -505,6 +545,8 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
                     committed = True
                 except (OSError, ValueError) as exc:
                     result = rejected("ERROR", failure("preview publication",exc), True)
+            if not committed and retained is not None:
+                retained.discard(case)
             try:
                 journal(case, ordinal, result)
             except LedgerWriteError:
@@ -512,6 +554,8 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
                 # non-writable fundamental run ledger cannot be sealed.
                 if committed:
                     publish(private, leaf)
+                    if retained is not None:
+                        retained.discard(case)
                 raise
             finally:
                 try:
@@ -535,12 +579,20 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
                 for ordinal, case in enumerate(cases):
                     if len(pending) >= slots:
                         collect(pending.popleft())
+                    # Existing workers finish before the live budget shrinks.
+                    capacity = slots
+                    if session and audit.native_pid and not stopped and attempted < max_jobs:
+                        capacity = live_slots(slots)
+                        while pending and len(pending) >= capacity:
+                            collect(pending.popleft())
+                            capacity = live_slots(slots)
                     def ready_row(state, why, was_attempted=False):
                         pending.append((case, ordinal, rejected(state, why, was_attempted), None, None, None))
                     left = shutil.disk_usage(output).free
                     budget = ("job cap" if attempted >= max_jobs else
                               "wall-time cap" if time.monotonic() >= deadline else
                               "disk reserve" if left < limits["disk_reserve_bytes"] else
+                              "RAM reserve" if not capacity else
                               "retained size cap" if used >= max_bytes else None)
                     if stopped:
                         ready_row("ERROR", stopped)

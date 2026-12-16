@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from functools import lru_cache
 import hashlib
-import inspect
 import json
 import os
 from pathlib import Path
@@ -22,6 +21,7 @@ from game_direct_api import dots, scenes
 from game_direct_api.dots import require
 from blender_map import fit, thumbnail
 import preview_material as materials
+import scene_rig
 from preview_mesh import build_geometry, parse_obj
 from preview_static import digest, verify_views
 from proof_static import check_packet
@@ -47,7 +47,8 @@ def dependencies(plan, roots):
         path = roots[group] / leaf
         require(path.is_dir() and not path.is_symlink(), "packet directory")
         packet = check_packet(path)
-        require(key == scenes.packet_variant(packet) and
+        require(meta.get("scene_binding", key) == scenes.packet_variant(packet)
+                and ("scene_binding" not in meta or key == leaf) and
                 digest(path / "manifest.json") == meta["sha256"], "wrong variant")
         parsed = parse_obj(path / "mesh.obj", packet["manifest"]["files"]["mesh.obj"])
         if plan["uv1_requested"]:
@@ -73,28 +74,18 @@ PLACEMENT = ("instance_id", "owner_id", "renderer_id", "renderer_path_id", "mesh
 SCOPE = ("scene_id", "source_sha256", "build_id", "member", "status")
 
 
-def material(obj, packet, path, cache, by_id):
-    """One mesh datablock, with object-linked slots for actual authored overrides."""
-    manifest = packet["manifest"]
-    mid = packet["authored"]["slots"][0]["material_id"]
-    if obj.material_slots and obj.active_material.get("gdatb_material_id") == mid:
-        require(obj.active_material == by_id[mid], "duplicated material")
+def projection_tags(row):
+    return dict(gdatb_active=row["active"], gdatb_enabled=row["enabled"],
+                gdatb_lod=json.dumps(row["lod"], sort_keys=True, separators=(",", ":")),
+                gdatb_fixed_lod0=any(layer["enabled"] and layer["level"] == 0 for layer in row["lod"]))
+
+
+def material(obj, packet, path, cache):
+    """Bind authored slots in order; preserve shared mesh/data links."""
+    ids = [slot["material_id"] for slot in packet["authored"]["slots"]]
+    if obj.material_slots and [mat.get("gdatb_material_id") for mat in obj.data.materials] == ids:
         return
-    override = bool(obj.material_slots)
-    if mid in by_id:
-        if override:
-            obj.material_slots[0].link = "OBJECT"
-            obj.material_slots[0].material = by_id[mid]
-        else:
-            obj.data.materials.append(by_id[mid])
-    else:
-        params = inspect.signature(materials.apply).parameters
-        kwargs = {"cache": cache} if "cache" in params else {}
-        if override:
-            require("object_link" in params, "object override API unavailable")
-            kwargs["object_link"] = True
-        materials.apply(obj, manifest, path, **kwargs)
-        by_id[mid] = obj.active_material
+    materials.apply_slots(obj, packet["manifest"], path, cache=cache, object_link=bool(obj.material_slots))
 
 
 def make(plan, packets, asset, plan_sha):
@@ -107,9 +98,10 @@ def make(plan, packets, asset, plan_sha):
     set_tags(col, plan, *SCOPE)
     col["gdatb_plan_sha256"] = plan_sha
     col["gdatb_missing"] = len(plan["omitted"])
+    col["gdatb_fixed_lod0"] = plan["lod_level"] == 0
     col.asset_mark()
-    col.asset_data.description = (f"Static source projection: {len(plan['placements'])}/{plan['selected']} "
-                                  "renderer placements in scope. No gameplay or lightmaps.")
+    col.asset_data.description = (f"Partial source projection: {len(plan['placements'])}/{plan['selected']} "
+                                  "renderer placements. No gameplay, dynamic LOD or lightmaps.")
     col.asset_data.catalog_id = MAPS_CATALOG
     for label in TAGS:
         col.asset_data.tags.new(label)
@@ -126,6 +118,7 @@ def make(plan, packets, asset, plan_sha):
         col.objects.link(obj)
         nodes[key] = obj
         set_tags(obj, item, *TRANSFORM)
+        obj["gdatb_active_self"] = item["active_self"]
     for key, item in plan["nodes"].items():
         obj = nodes[key]
         obj.parent = nodes.get(item["parent_id"])
@@ -133,8 +126,10 @@ def make(plan, packets, asset, plan_sha):
         pos, q, scale = scenes.local_axes(item)
         obj.location, obj.rotation_quaternion, obj.scale = pos, Quaternion(q).normalized(), scale
 
-    mesh_by_id, cache, by_id = {}, {}, {}
+    mesh_by_id, cache = {}, {}
     for row in plan["placements"]:
+        if "rig_root_id" in row:
+            continue
         path, packet, parsed = packets[row["variant_id"]]
         mid = row["mesh_id"]
         if mid in mesh_by_id:
@@ -156,7 +151,14 @@ def make(plan, packets, asset, plan_sha):
         groups[row["category"]].objects.link(obj)
         obj.parent = nodes[row["instance_id"]]
         set_tags(obj, row, *PLACEMENT)
-        material(obj, packet, path, cache, by_id)
+        material(obj, packet, path, cache)
+    if plan.get("rigs"):
+        scene_rig.build(plan, nodes, groups["Characters"])
+    projected = {obj["gdatb_renderer_id"]:obj for obj in col.all_objects if obj.type == "MESH"}
+    for row in plan["placements"]:
+        obj = projected[row["renderer_id"]]
+        for k, value in projection_tags(row).items():
+            obj[k] = value
     bpy.context.view_layer.update()
     center, q, span, angle, diagonal = fit(col)
     for screen in bpy.data.screens:
@@ -208,10 +210,10 @@ def verified_delta(expected, actual, tolerance):
     return err
 
 
-def portability(asset):
+def portability(asset, plan, col):
+    scene_rig.verify_map_actions(plan, col)
     allowed = {asset.resolve()} if asset else set()
-    require(not bpy.data.texts and not bpy.data.actions and not bpy.data.cameras
-            and not bpy.data.lights and not bpy.data.armatures
+    require(not bpy.data.texts and not bpy.data.cameras and not bpy.data.lights
             and all(Path(p).resolve() in allowed for p in bpy.utils.blend_paths(absolute=True, packed=False))
             and all(Path(lib.filepath).resolve() in allowed for lib in bpy.data.libraries)
             and all(data.library is None for data in bpy.data.user_map()), "external scene dependency")
@@ -221,8 +223,8 @@ def portability(asset):
     require(all(layer.material_override is None for layer in bpy.context.scene.view_layers),
             "layer material override")
     for obj in bpy.data.objects:
-        require(not obj.modifiers and not obj.constraints and not obj.animation_data
-                and obj.matrix_parent_inverse == Matrix.Identity(4)
+        require((obj.get("gdatb_actor_root") or not obj.modifiers and not obj.animation_data)
+                and not obj.constraints and obj.matrix_parent_inverse == Matrix.Identity(4)
                 and not obj.hide_render and not obj.hide_viewport
                 and all(obj.visible_get(view_layer=layer) for layer in bpy.context.scene.view_layers),
                 "unexpected transform or hidden object")
@@ -233,6 +235,7 @@ def readback(plan, packets, plan_sha, asset=None):
     bpy.context.view_layer.update()
     col, = scene.collection.children
     require(len(bpy.data.scenes) == 1 and col.name == title(plan)
+            and col.get("gdatb_fixed_lod0") == (plan["lod_level"] == 0)
             and col.get("gdatb_plan_sha256") == plan_sha and col.asset_data
             and col.get("gdatb_missing") == len(plan["omitted"]), "source Collection")
     tags_ok(col, plan, *SCOPE)
@@ -242,29 +245,38 @@ def readback(plan, packets, plan_sha, asset=None):
     groups = {child.name: child for child in col.children}
     require(set(groups) == set(scenes.CATEGORIES) and len(bpy.data.collections) == len(groups) + 1,
             "categories")
-    nodes = {obj["gdatb_instance_id"]: obj for obj in col.all_objects if obj.type == "EMPTY"}
+    actor = [o for o in col.all_objects if o.get("gdatb_actor_root")]
+    nodes = {obj["gdatb_instance_id"]: obj for obj in col.all_objects
+             if obj.type == "EMPTY" and not obj.get("gdatb_actor_root")}
     placements = {obj["gdatb_renderer_id"]: obj for obj in col.all_objects if obj.type == "MESH"}
-    require(len(nodes) + len(placements) == len(col.all_objects) == len(scene.objects) == len(bpy.data.objects)
+    require(len(nodes) + len(placements) + sum(o.type != "MESH" for o in actor) == len(col.all_objects)
+            == len(scene.objects) == len(bpy.data.objects)
             and set(nodes) == set(plan["nodes"])
             and set(placements) == {p["renderer_id"] for p in plan["placements"]}, "missing or duplicate object")
-    portability(asset)
+    portability(asset, plan, col)
     source = unity_world(plan["nodes"])
     basis = np.eye(4)[[0, 2, 1, 3]]
     me = ve = 0.
     for key, obj in nodes.items():
         node = plan["nodes"][key]
         tags_ok(obj, node, *TRANSFORM)
-        require(obj.parent == nodes.get(node["parent_id"]) and tuple(obj.users_collection) == (col,)
+        require(obj.get("gdatb_active_self") == node["active_self"]
+                and obj.parent == nodes.get(node["parent_id"]) and tuple(obj.users_collection) == (col,)
                 and obj.rotation_mode == "QUATERNION", "parent or pivot")
         expected = basis @ source(key) @ basis
         me = max(me, verified_delta(expected, np.asarray(obj.matrix_world), 2e-5))
-    meshes, mats, packed = {}, {}, {}
+    meshes, mats, packed, checked = {}, {}, {}, set()
     verts = triangles = loops = secondary_loops = override_count = 0
     for r in plan["placements"]:
         key, mid = r["instance_id"], r["mesh_id"]
         obj = placements[r["renderer_id"]]
         tags_ok(obj, r, *PLACEMENT)
-        require(obj.parent == nodes[key] and obj.matrix_basis == Matrix.Identity(4)
+        require(all(obj.get(k) == v for k,v in projection_tags(r).items()), "lost active state or LOD")
+        if "rig_root_id" in r:
+            require(obj.get("gdatb_actor_root") == r["rig_root_id"]
+                    and tuple(obj.users_collection) == (groups["Characters"],), "lost actor attachment")
+            continue
+        require(not obj.get("gdatb_actor_root") and obj.parent == nodes[key] and obj.matrix_basis == Matrix.Identity(4)
                 and tuple(obj.users_collection) == (groups[r["category"]],)
                 and obj.display_type == "TEXTURED" and obj.data.get("gdatb_mesh_id") == mid
                 and not obj.data.shape_keys and not obj.data.animation_data, "exact parent or mesh")
@@ -280,7 +292,7 @@ def readback(plan, packets, plan_sha, asset=None):
                                            np.asarray(coords[loop.vertex_index], dtype="f4"))
                             for loop in data.loops), "exact UV1 from vertex payload")
             require(len(data.uv_layers) == 1 + int(coords is not None) and data.uv_layers.active.name == "UV0"
-                    and data.uv_layers.active.active_render and all(p.material_index == 0 for p in data.polygons),
+                    and data.uv_layers.active.active_render and all(p.material_index == i for p,i in zip(data.polygons, parsed[4], strict=True)),
                     "packed UV0 and submesh")
             meshes[mid] = data
         require(meshes[mid] == data, "mesh not reused")
@@ -298,36 +310,45 @@ def readback(plan, packets, plan_sha, asset=None):
         triangles += len(data.polygons)
         loops += len(data.loops)
         secondary_loops += len(data.loops) if "UV1" in data.uv_layers else 0
-        mat_id, = r["material_ids"]
-        slot, = obj.material_slots
-        mat = slot.material
-        shared = data.materials[0].get("gdatb_material_id") == mat_id
-        require(mat and mat.get("gdatb_material_id") == mat_id
-                and slot.link == ("DATA" if shared else "OBJECT")
-                and obj.active_material == mat and not mat.animation_data and not mat.node_tree.animation_data,
-                "exact per-instance material")
+        slots = r["material_ids"]
+        require(slots == [s["material_id"] for s in packet["authored"]["slots"]]
+                and len(slots) == len(obj.material_slots) == len(data.materials), "placement slots")
+        shared = [m.get("gdatb_material_id") for m in data.materials] == slots
+        for slot, mid in zip(obj.material_slots, slots, strict=True):
+            mat = slot.material
+            require(mat and mat.get("gdatb_material_id") == mid
+                    and slot.link == ("DATA" if shared else "OBJECT")
+                    and not mat.animation_data and not mat.node_tree.animation_data
+                    and mats.setdefault(mid, mat) == mat, "exact per-instance material")
         override_count += int(not shared)
-        if mat_id not in mats:
-            kwargs = {} if shared else dict(object_link=True)
-            proof = materials.verify(obj, packet["manifest"], path, **kwargs)
-            packed[proof["texture_id"]] = proof["packed_sha256"]
-            if "emission" in proof:
-                glow = proof["emission"]
-                packed[glow["texture_id"]] = glow["packed_sha256"]
-            mats[mat_id] = mat
-        require(mats[mat_id] == mat, "material duplicated")
-        for filename, field in (("texture.png", "texture_id"), ("emission.png", "emission_texture_id")):
-            m = packet["manifest"]
-            if field in m:
-                require(packed[m[field]] == m["files"][filename], "texture disagrees with source")
-    require(len(meshes) == len(bpy.data.meshes) and len(mats) == len(bpy.data.materials)
-            and len(packed) == len(bpy.data.images)
-            and packed == {im["gdatb_texture_id"]: hashlib.sha256(im.packed_file.data).hexdigest()
-                           for im in bpy.data.images}, "surplus or wrong dependencies")
-    return dict(transforms=len(nodes), meshes=len(meshes), renderers=len(placements),
-                images=len(packed), packed_sha256=packed, materials=len(mats), material_overrides=override_count,
-                vertices=verts, triangles=triangles, uv_loops=loops, uv1_loops=secondary_loops,
-                max_matrix_error=me, max_world_error=ve)
+        key = (r["variant_id"], shared)
+        if key not in checked:
+            proof = materials.verify_slots(obj, packet["manifest"], path, object_link=not shared)
+            for slot in proof.get("slots", [proof]):
+                for role in [slot, *(slot[k] for k in ("emission", "ao") if k in slot)]:
+                    sha = role["packed_sha256"]
+                    require(packed.setdefault(role["texture_id"], sha) == sha, "conflicting packed SHA")
+            checked.add(key)
+    result = dict(transforms=len(nodes), meshes=len(meshes), renderers=len(placements),
+                  materials=len(mats), material_overrides=override_count, vertices=verts,
+                  triangles=triangles, uv_loops=loops, uv1_loops=secondary_loops,
+                  max_matrix_error=me, max_world_error=ve)
+    image_roles = {(k, "NONE"):v for k,v in packed.items()}
+    if plan.get("rigs"):
+        rig = scene_rig.readback(plan, col, nodes, source, asset)
+        result["rig_check"] = rig
+        for k in ("transforms", "meshes", "materials", "vertices", "triangles", "uv_loops", "uv1_loops"):
+            result[k] += rig[k]
+        for k in ("max_matrix_error", "max_world_error"):
+            result[k] = max(result[k], rig[k])
+        for key, sha in rig["packed"].items():
+            require(packed.setdefault(key, sha) == sha, "conflicting static and rig pixels")
+            image_roles[key, "CHANNEL_PACKED"] = sha
+    require(result["meshes"] == len(bpy.data.meshes) and result["materials"] == len(bpy.data.materials)
+            and len(image_roles) == len(bpy.data.images)
+            and image_roles == {(im["gdatb_texture_id"], im.alpha_mode):hashlib.sha256(im.packed_file.data).hexdigest()
+                                for im in bpy.data.images}, "surplus or wrong dependencies")
+    return dict(result, images=len(packed), packed_sha256=packed, image_datablocks=len(image_roles))
 
 
 def verify(plan, packets, asset, plan_sha, receipt):

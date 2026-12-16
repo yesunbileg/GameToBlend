@@ -9,7 +9,10 @@ const EMISSION: &str = "_EmissivieTexture"; // serialized spelling
 const MASK: &str = "_BloodTexture";
 const DISSOLVE: &str = "_DissolveTexture";
 
-fn rule(material: &str, shader: &str) -> Result<(&'static str, &'static [&'static str])> {
+pub(super) fn rule(
+    material: &str,
+    shader: &str,
+) -> Result<(&'static str, &'static [&'static str])> {
     match (material, shader) {
         (
             "f963d05d9a240204b6af50234fffb15111f291fa88dd3a9ec327008169658473",
@@ -95,7 +98,7 @@ fn geometry_data(raw: &[u8], body: bool) -> Result<Value> {
 }
 
 impl Source<'_> {
-    fn palette(&self, root: Object) -> Result<Value> {
+    pub(super) fn palette(&self, root: Object) -> Result<Value> {
         let setter = (self.file(CITY)?, 155308465621496193);
         let raw = self.raw(setter, 114)?;
         ensure!(
@@ -200,9 +203,10 @@ impl Source<'_> {
     }
     pub(super) fn surfaces(
         &self,
-        p: &Profile,
+        p: &Profile<'_>,
         root: Object,
         listing: &[(Object, Value)],
+        discovered_parts: Option<&[i64]>,
         report: &mut Value,
     ) -> Result<()> {
         let pieces: &[i64] = match p.name {
@@ -210,7 +214,7 @@ impl Source<'_> {
             "genericman-a" => &[7093301148379970586, -3599934489235736250],
             "rusty" => &[8052934426957541951],
             "worm" => &[],
-            _ => anyhow::bail!("unsupported actor"),
+            _ => discovered_parts.context("unsupported actor")?,
         };
         let mut surfaces = vec![];
         let mut materials = BTreeMap::new();

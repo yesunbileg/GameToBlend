@@ -133,3 +133,85 @@ fn coverage_keeps_all_avatars_and_clips_distinct() {
             .all(|r| r["reason"].as_str().is_some_and(|s| !s.is_empty()) && r["ready"] == false));
     }
 }
+
+#[test]
+#[ignore = "requires pinned GDATB_TEST_SOURCE"]
+fn discovery_accounts_for_all_typed_controllers_and_owner_links() {
+    let r = run("discovery-v2");
+    assert_eq!(r["schema"], "gdatb.rig-census.v2");
+    assert_eq!(r["runtime_verified"], false);
+    for (key, n) in [
+        ("avatars", 555),
+        ("clips", 2538),
+        ("controllers", 609),
+        ("animators", 6802),
+    ] {
+        let entries = r[key].as_array().unwrap();
+        let ids: std::collections::HashSet<_> =
+            entries.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(entries.len(), n);
+        assert_eq!(ids.len(), n);
+        for item in entries {
+            assert!(item["reason"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(item["path_id"].as_str().unwrap().parse::<i64>().is_ok());
+            assert_ne!(item["ready"], true);
+        }
+    }
+    let candidates = r["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 8898);
+    let reviewed = candidates
+        .iter()
+        .filter(|v| !v["reviewed_profile"].is_null())
+        .collect::<Vec<_>>();
+    assert_eq!(reviewed.len(), 4);
+    let worm = reviewed
+        .iter()
+        .find(|v| v["reviewed_profile"] == "worm")
+        .unwrap();
+    assert_eq!(worm["positions"], serde_json::json!([1, 2]));
+    assert_eq!(worm["bindings"], 33);
+    assert_eq!(worm["joints"], 10);
+}
+#[test]
+#[ignore = "requires pinned GDATB_TEST_SOURCE"]
+fn all_local_takes_keep_exact_original_slots_and_placement_transform() {
+    let report = run("takes-v2");
+    let rows = report.as_array().unwrap();
+    assert!(rows.len() > 4);
+    let mut renderers = std::collections::HashSet::new();
+    let mut clips = std::collections::HashSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        let renderer = row["renderer_id"].as_str().unwrap();
+        assert!(renderers.insert(renderer));
+        if i >= 4 {
+            assert_eq!(row["profile"], format!("actor-{}", &renderer[..24]));
+            assert_eq!(row["animator_transform_id"], row["placement_root"]["id"]);
+        }
+        assert_eq!(row["placement_root"]["id"], row["nodes"][0]["id"]);
+        assert_eq!(row["renderer_owner"]["id"], row["owner_id"]);
+        let mut used = std::collections::HashSet::new();
+        for motion in
+            std::iter::once(&row["clip"]).chain(row["additional_clips"].as_array().unwrap())
+        {
+            let key = motion["source"]["id"].as_str().unwrap();
+            assert!(used.insert(key));
+            clips.insert(key);
+            assert_eq!(
+                motion["controller_positions"],
+                serde_json::json!(row["clip_ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, k)| (k == key).then_some(i))
+                    .collect::<Vec<_>>())
+            );
+            assert_eq!(
+                motion["times"].as_array().unwrap().last().unwrap(),
+                &motion["stop"]
+            );
+            assert_eq!(motion["loop_replayed"], false);
+        }
+    }
+    assert!(clips.len() > 2);
+}

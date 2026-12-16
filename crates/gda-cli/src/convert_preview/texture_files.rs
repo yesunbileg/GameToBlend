@@ -113,7 +113,7 @@ pub(crate) fn descriptor(
 // A sidecar is not evidence by itself. Accept only known input/output pairs
 // verified against the original CRN and all its mip levels, not just level 0.
 // The Rust process neither executes codecs nor loads shared libraries.
-fn crunch_proof(key: &AssetKey, t: &Texture<'_>, data: &[u8]) -> Result<Value> {
+pub(crate) fn crunch_proof(key: &AssetKey, t: &Texture<'_>, data: &[u8]) -> Result<Value> {
     let known: Value =
         serde_json::from_str(include_str!("../../../../docs/texture-crunch-v1.json"))?;
     let hash = sha256_bytes(data);

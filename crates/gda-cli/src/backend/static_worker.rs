@@ -17,6 +17,8 @@ use std::{
 struct Job {
     owner_id: String,
     renderer_id: String,
+    #[serde(default)]
+    slots: bool,
 }
 
 const MAX_LINE: usize = 8 * 1024;
@@ -46,7 +48,13 @@ pub(crate) fn run(root: &Path, work: &Path, census: bool) -> Result<()> {
         &work,
         &startup,
         MAX_JOBS,
-        |job| static_packet::prepare(&lib, &job.owner_id, &job.renderer_id),
+        |job| {
+            if job.slots {
+                static_packet::prepare_profile(&lib, &job.owner_id, &job.renderer_id, true)
+            } else {
+                static_packet::prepare(&lib, &job.owner_id, &job.renderer_id)
+            }
+        },
         |packet, destination| packet.publish(destination),
     )
 }
@@ -210,6 +218,17 @@ mod tests {
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn ordered_slots_are_explicit_and_boolean() {
+        let parse = |line: String| {
+            next_job(&mut line.as_bytes(), &mut Vec::new())
+                .map(|job| job.unwrap().slots)
+        };
+        assert!(!parse(request()).unwrap());
+        assert!(parse(request().replace('}', r#","slots":true}"#)).unwrap());
+        assert!(parse(request().replace('}', r#","slots":1}"#)).is_err());
     }
 
     #[test]

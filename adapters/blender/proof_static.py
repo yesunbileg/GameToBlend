@@ -17,6 +17,29 @@ import struct
 # examples/scene_pilot. Other shaders and material variants stay out of scope.
 CORE_SHADER = "16fe9617da4d53deab56f7e0afc60afe4dc7e066e10298f3796af8a0f9dc202a"
 CORE_MATERIAL = "f963d05d9a240204b6af50234fffb15111f291fa88dd3a9ec327008169658473"
+# A strictly opt-in Core profile with a separate, non-unit emissive tint.
+TINT_MATERIAL = "6c644215e4393f3e1196d274b1770e49ddd6ab1ec949675922a9a089c9c86390"
+TINT_ID = "500ec7dbfdada8f10420d4fb018b8d3a56f66c3a9692490352dae94b30dc5b17"
+TINT_MAIN = "878d9b7c31f2130357cae9c4232e1f611dead23aebec9050270d0ff6ac970653"
+TINT_COLOR = [1., 0.7556890249252319, 0.20392155647277832, 1.]
+TINT_STRENGTH = 1.2000000476837158
+
+# Exact root, renderer and dependency closure in the pinned non-scene build.
+# See examples/material_pilot/prefab_keywords.py for the compiled evidence.
+PREFAB_BUILD = "938c808469fde00f4878eb4b2991f88e82dbda0ff7b39c8f95810a6fa1694549"
+PREFAB_IDS = {
+    "owner_id": "3d291e28bde3ba6db449e989603d5aba37a35b5bbcfdfa0f0673e4399898cd3e",
+    "renderer_id": "ffae5b568446843f52744b9f3bb3e400136ec1040a056a8ca64e0f5b7413ce24",
+    "mesh_id": "7bc29967fad3c4b1251509471bdca2da3c4fe45076dbc4e101c7f399b62bcfaa",
+    "material_id": "fb4dd766b7702a9fe25f27cd1568d29aae763ccf1fc16cd49a21d031741ee868",
+    "shader_id": "2934d1a6e711463f73e0f41c124525c927da0ddbfe23cd72e527f4a825981a1d",
+    "texture_id": "4e3d698b26ae23b0c4b7b25cf0f2eb3994f89de573d939a8990e00fe435d4ce5"
+}
+PREFAB_MATERIAL = "df7035d8e5049f27007f374b7ff495a736aba4b7cc818a6c710b2aa72a152855"
+PREFAB_TEXTURE = "b314435a9b2a270421934c1de848d92e77192b8d95972a630a6553a752cd5275"
+PREFAB_MESH = "9bfb215df95ee9c89171e4291e4356b57a756a6159647aabec69b08989abf805"
+PREFAB_PAYLOAD = "b212133712d3389d668a894afd9572de2adf72012d2f0f6314f56921bc505b6d"
+PREFAB_PNG = "b404d07b0054c7f1f1ed9eacec956d7510ec0996c2422c17a07ed77b33264c6b"
 CORE_SCHEMA = "gdatb.static.emission.v1"
 SLOT_PROFILE = "gdatb.static.slots.v1"
 NOFOG_SHADER = "5abfbecfcbb3071f1418e77bca5133a4283a3cbc8b1863be1eddf278e59d0482"
@@ -29,6 +52,18 @@ AO_RECIPES = {
     "b788008bb8bd2d759be005bc773fcdaf0763453976a5bf6418389f9f9cfec6bb": [
         1.0,
         "dd360377204070eae0fdca3a3a84bb44976dc8869d1dff41f0d645d874a72a02"
+    ],
+    "2f2eeb5271b950f144e27af6b0104bbd2eef27813cd969d099c6bb4235b91267": [
+        1.0,
+        "b4214c6e5651ba30c6f452566057029a1afc240ede14acd2a9a674debe48db4d"
+    ],
+    "7cdfddb44e96b72243f0fb2e0af23098476f143b4c1b33c35f7ee14b187250bc": [
+        1.149999976158142,
+        "eece45c96db52a1351b50354eed495b3ac7dd920b396121d1631dc307250d49e"
+    ],
+    "83bf372a27b1deeadcf78eb61c7d91ec30775c38dd477eb09c2ca3e7f0e49e06": [
+        1.149999976158142,
+        "e78f12208be5a53a0bc8ef727454f99c2b6afc1b77285dfa325a4c280ecf8b47"
     ],
     "ceeac95e8941ec070184af5028a47176d9b3354dc0af8b7d278e3f63805f515a": [
         1.0,
@@ -137,8 +172,11 @@ def _properties(mat, slot):
 def _graph(m, s, *, allow_emission=False, typed=False):
     """Only checks information present in the serialized scene selection."""
     _require(m["game"] == "wz2" and _digest(m["build"]), "scope")
+    prefab = m.get("source_scope") == "prefab"
+    _require(prefab or "source_scope" not in m, "unknown source scope")
     _require(s["evidence"] == "SERIALIZED_REFERENCES" and s["truncated"] is False
-             and s["unresolved"] == [] and s["root"]["type"] == "instance", "incomplete selection")
+             and s["unresolved"] == [] and s["root"]["type"] == ("prefab" if prefab else "instance"),
+             "incomplete selection")
     nodes = _unique([(n["id"], n) for n in s["objects"]])
     for i, n in nodes.items():
         _require(i == _stable_id(m, n) and _integer(n["class_id"]), "node identity")
@@ -160,7 +198,21 @@ def _graph(m, s, *, allow_emission=False, typed=False):
     material_sha = assets[material["id"]]["sha256"]
     nofog = typed and shader_sha == NOFOG_SHADER and material_sha == NOFOG_MATERIAL
     ao = typed and shader_sha == AO_SHADER and material_sha in AO_RECIPES
-    core = allow_emission and (ao or nofog or (shader_sha == CORE_SHADER and material_sha == CORE_MATERIAL))
+    tinted = (typed and shader_sha == CORE_SHADER and material_sha == TINT_MATERIAL
+              and material["id"] == TINT_ID)
+    core = allow_emission and (ao or nofog or tinted or (
+        shader_sha == CORE_SHADER and material_sha == CORE_MATERIAL))
+    if prefab or material_sha == PREFAB_MATERIAL:
+        if __package__:
+            from . import prefab_root
+        else:
+            import prefab_root
+        prefab_root.source(s)
+        _require(prefab and not core and m["build"] == PREFAB_BUILD and shader_sha == _WZ_DIFFUSE
+                 and material_sha == PREFAB_MATERIAL and assets[mesh["id"]]["sha256"] == PREFAB_MESH
+                 and transform["initial_hierarchy"]["parents"] == []
+                 and len(nodes) == 8 and len(owner["metadata"]["refs"]) == 3,
+                 "unreviewed prefab source or hierarchy")
     if core:
         textures = [n for n in nodes.values() if n["class_id"] == 28]
         _require(len(textures) == (3 if ao else 2), "expected distinct texture assets")
@@ -204,7 +256,7 @@ def _graph(m, s, *, allow_emission=False, typed=False):
     edge(material, "shader", shader, mat["shader"])
     names = _table(mat["textures"], "texture")
     _require((core or shader_sha == _WZ_DIFFUSE)
-             and mat["keywords"] == (_NOFOG_KEYWORDS if nofog else _CORE_KEYWORDS if core and not ao else "")
+             and mat["keywords"] == (_NOFOG_KEYWORDS if nofog else _CORE_KEYWORDS if prefab or core and not ao else "")
              and mat["render_queue"] == -1 and mat["disabled_passes"] == []
              and "_StandaloneColor" in mat["colors"], "unsupported shader variant or missing tint")
     tint = mat["colors"]["_StandaloneColor"]
@@ -213,9 +265,9 @@ def _graph(m, s, *, allow_emission=False, typed=False):
     roles = {"_MainTex"}
     if core:
         roles.add(EMISSION_PROPERTY)
-        # A direct RGB link is exact only for the reviewed unit emission tint.
-        _require(mat["colors"]["_EmisColor"] == [1, 1, 1, 1]
-                 and mat["floats"]["_EmissiveIntensity"] == (1.0 if ao else 6.0 if nofog else 1.7999999523162842),
+        strength = TINT_STRENGTH if tinted else 1.0 if ao else 6.0 if nofog else 1.7999999523162842
+        _require(mat["colors"]["_EmisColor"] == (TINT_COLOR if tinted else [1, 1, 1, 1])
+                 and mat["floats"]["_EmissiveIntensity"] == strength,
                  "unreviewed emission parameters")
     coords = {"_texcoord"}
     if ao:
@@ -241,6 +293,14 @@ def _graph(m, s, *, allow_emission=False, typed=False):
         edge(material, f"textures[{index}].texture", targets[0], ptr)
         bound[name] = targets[0]["id"]
     _require(len(set(bound.values())) == len(roles), "aliased texture slots")
+    if tinted:
+        _require(bound == {"_MainTex": TINT_MAIN, EMISSION_PROPERTY: AO_GLOW}, "Core tinted map identity")
+    if prefab:
+        pins = dict(owner_id=owner["id"], renderer_id=renderer["id"], mesh_id=mesh["id"],
+                    material_id=material["id"], shader_id=shader["id"], texture_id=bound["_MainTex"])
+        _require(pins == PREFAB_IDS and assets[pins["texture_id"]]["sha256"] == PREFAB_TEXTURE
+                 and names["_MainTex"]["file_id"] == 0 and mat["floats"]["_EmissiveIntensity"] == 0.
+                 and tint == [0.6274510025978088] * 3 + [1.], "wrong prefab dependency or inputs")
     if ao:
         _require(bound == {"_MainTex": AO_BASE, EMISSION_PROPERTY: AO_GLOW,
                            "_AO": AO_RECIPES[material_sha][1]}, "AO texture identity")
@@ -312,6 +372,9 @@ def _packet(directory):
     a = _read(root, "authored.json", files["authored.json"])
     mesh = validate_bindings(m, s, a)
     images = {"texture.png": m["texture"]}
+    if m.get("source_scope") == "prefab":
+        _require(files["texture.png"] == PREFAB_PNG and m["texture"]["payload_sha256"] == PREFAB_PAYLOAD,
+                 "wrong prefab source pixels")
     if core:
         images["emission.png"] = m["emission"]
         _require(m["emission"]["payload_sha256"] != m["texture"]["payload_sha256"]

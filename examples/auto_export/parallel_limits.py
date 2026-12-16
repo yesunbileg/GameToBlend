@@ -187,3 +187,25 @@ class Audit:
                     rss_samples=self.rss_samples, sampled_peak_rss_bytes=self.peak_rss,
                     observed_blender_window_seconds=round(elapsed,3),
                     resource_limit_kills=len(self.killed))
+
+
+def live_slots(ceiling):
+    """A long export can lose free RAM to tmpfs or unrelated host work."""
+    free = _kib("/proc/meminfo", "MemAvailable")
+    return max(0, min(ceiling, (free or 0) // (1024 * SLOT_RESERVE_MIB)))
+
+
+def admit_disk(limits, free, *, native_rss_bytes=0):
+    """Clamp after indexing. The accounting floor never bypasses a per-job guard."""
+    if type(free) is not int or free < 0 or type(native_rss_bytes) is not int or native_rss_bytes < 0:
+        raise ValueError("unavailable resource observation")
+    per_slot = PACKET_BYTES + CHILD_FILE_BYTES
+    capacity = max(1, (free - BASE_DISK_RESERVE_BYTES)//per_slot)
+    reserve = max(NATIVE_AND_HOST_RESERVE_MIB, (native_rss_bytes + MIB - 1) // MIB)
+    remaining = (limits["available_mib_at_start"] - reserve) // SLOT_RESERVE_MIB
+    count = min(limits["workers_effective"], capacity, remaining)
+    if count < 1:
+        raise OSError("insufficient observed RAM after indexing")
+    return dict(limits, disk_free_at_admission=free, workers_effective=count,
+                native_rss_at_admission=native_rss_bytes,
+                disk_reserve_bytes=BASE_DISK_RESERVE_BYTES + count * per_slot)

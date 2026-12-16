@@ -80,6 +80,16 @@ class AssetBrowser(unittest.TestCase):
             self.assertEqual(result["checks"]["relocated"], True)
             self.assertIs(result["checks"]["source_and_staging_hidden"], False)
             self.assertFalse(result["runtime_verified"])
+            if shutil.which("bwrap"):
+                from game_direct_api.library_isolation import verification_context
+                probes = {"source":old,"cache":receipt,"stage":final,"review":packet/"manifest.json"}
+                isolated = dict(request, target=str(folder/"verified.blend"))
+                with verification_context(probes):
+                    (detached,) = checked_assets(Path(BLENDER), [isolated], private)
+                self.assertNotIn("error", detached, (private/"library-blender.log").read_text()[-2400:])
+                self.assertTrue(detached["checks"]["source_and_staging_hidden"])
+                self.assertTrue(detached["isolation"]["edit_saved_reopened"])
+                self.assertEqual(sorted(probes),detached["isolation"]["denied"])
             with self.subTest("altered packed evidence rejected and not published"):
                 proof["material"]["packed_sha256"] = "0" * 64
                 broken = dict(request, target=str(folder / "bad.blend"))

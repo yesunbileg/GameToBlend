@@ -12,6 +12,7 @@ pub(crate) mod static_worker;
 mod tests;
 #[cfg(test)]
 mod texture_inventory;
+pub(crate) mod texture_v2;
 
 use crate::{extract_native, recover_audio};
 use anyhow::{ensure, Context, Result};

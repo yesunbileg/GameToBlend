@@ -1,0 +1,189 @@
+"""No proof by flags. Keep v1 behavior while binding v2 to source and relocation."""
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from game_direct_api import cli, library, library_blender as lb, library_gate as gate
+
+
+class CompleteMode(unittest.TestCase):
+    def test_user_command(self):
+        with patch.object(library, "build", return_value={}) as launch:
+            self.assertEqual(
+                0,
+                cli.main(
+                    ["library", "--source", "s", "--output", "out", "--profile", "expanded", "--complete"]
+                ),
+            )
+        self.assertTrue(launch.call_args.kwargs["complete"])
+        self.assertEqual("expanded", launch.call_args.kwargs["profile"])
+
+    def test_refuse_untrusted_reports(self):
+        with self.assertRaisesRegex(ValueError, "reports"):
+            library.build(Path("s"), Path("out"), complete=True, scene_reports=["foreign"])
+
+    def test_worker_command(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run") as run:
+            run.return_value.returncode = 0
+            root = Path(tmp)
+            library.run_batch(
+                root,
+                root / "batch",
+                Path("cli"),
+                Path("bl"),
+                2,
+                "expanded",
+                None,
+                None,
+                complete=True,
+                textures=root / "textures",
+                partial=root / "prior",
+            )
+            self.assertEqual(2, run.call_count)
+            first, verify = run.call_args_list
+            for flag in (
+                "--compact-census",
+                "--retain-packets",
+                "--texture-report",
+                "--partial",
+                "--supplemental",
+            ):
+                self.assertIn(flag, first.args[0])
+            self.assertNotIn("--max-jobs", first.args[0])
+            self.assertEqual(str(root / "textures"), first.kwargs["env"]["GDATB_TEXTURE_CACHE"])
+            self.assertIn("--verify", verify.args[0])
+
+
+class Isolation(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.files = {key: self.root / key for key in ("source", "cache", "stage", "review")}
+        for name, file in self.files.items():
+            file.write_text(name)
+
+    def test_no_dummy_denials(self):
+        from game_direct_api.library_isolation import verification_context, isolated
+
+        with verification_context(self.files):
+            self.assertTrue(isolated())
+        self.assertFalse(isolated())
+        for fake in (self.root / "absent", self.files["cache"], Path("/usr/bin/bash")):
+            with self.assertRaises(ValueError), verification_context(dict(self.files, source=fake)):
+                self.fail("unacceptable probe")
+        self.files["source"].unlink()
+        self.files["source"].symlink_to(self.files["stage"])
+        with self.assertRaises(ValueError), verification_context(self.files):
+            self.fail("symlink probe")
+
+    def test_unshare_and_strip_host_paths(self):
+        from game_direct_api.library_isolation import verification_context, command
+
+        copy = self.root / "staged"
+        copy.mkdir()
+        file = copy / "sample.blend"
+        file.write_bytes(b"example")
+        with verification_context(self.files):
+            cmd, reqs = command(Path("/usr/bin/true"), lb.DRIVER, "verify", [{"file": str(file)}], copy)
+        self.assertIn("--unshare-user", cmd)
+        self.assertIn("--clearenv", cmd)
+        self.assertNotIn(str(self.files["source"]), " ".join(map(str, cmd)))
+        self.assertEqual("/work/sample.blend", reqs[0]["file"])
+
+    def test_receipt_binds_challenge(self):
+        from game_direct_api.library_isolation import check_receipt
+
+        valid = dict(
+            driver_sha256=gate.file_hash(lb.DRIVER),
+            mount_namespace_changed=True,
+            denied=sorted(self.files),
+            edit_saved_reopened=True,
+        )
+        self.assertIsNone(check_receipt(valid, lb.DRIVER))
+        for fake in (
+            dict(valid, denied=["source"]),
+            dict(valid, edit_saved_reopened=1),
+            dict(valid, driver_sha256="a" * 64),
+            dict(valid, mount_namespace_changed=False),
+        ):
+            with self.assertRaises(ValueError):
+                check_receipt(fake, lb.DRIVER)
+
+
+class Staging(unittest.TestCase):
+    def test_copy_and_verify_before_retiring_private_files(self):
+        from game_direct_api.library_complete import relocate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            stage = private / "unpublished"
+            stage.mkdir()
+            (stage / "blender_assets.cats.txt").write_text("VERSION 1")
+            (stage / "Props").mkdir()
+            (stage / "Props/a.blend").write_bytes(b"exact")
+            library.seal(stage, "a" * 32)
+            prior = library.inspect(stage)
+            target = relocate(stage, compact=True)
+            self.assertEqual(library.inspect(target), prior)
+            self.assertEqual((target / "Props/a.blend").read_bytes(), b"exact")
+            self.assertFalse((stage / "Props/a.blend").exists())
+            self.assertTrue((stage / "blender_assets.cats.txt").is_file())
+
+    def test_symlink_and_wrong_build(self):
+        from game_direct_api.library_complete import relocate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "unpublished"
+            stage.mkdir()
+            (stage / "x").write_text("data")
+            library.seal(stage, "b" * 32)
+            path = stage / library.INVENTORY
+            original = path.read_text()
+            path.write_text(original.replace(gate.BUILD, "c" * 64))
+            with self.assertRaises(ValueError):
+                relocate(stage)
+            path.write_text(original)
+            (stage / "y").symlink_to(stage / "x")
+            with self.assertRaises(ValueError):
+                relocate(stage)
+
+    def test_never_publish_a_failed_or_skipped_unbounded_run(self):
+        from game_direct_api.library_complete import check_results
+
+        for kind in ("variants", "maps"):
+            for status in ("FAILED", "NOT_RUN_BUDGET"):
+                report = dict(variants={}, maps={}, blender_files=1)
+                report[kind][status] = 1
+                with self.assertRaises(ValueError):
+                    check_results(report, bounded=False)
+                if status == "FAILED":
+                    with self.assertRaises(ValueError):
+                        check_results(report, bounded=True)
+                else:
+                    check_results(report, bounded=True)
+
+    def test_review_volume_private_and_disjoint(self):
+        from game_direct_api.library_complete import review_location
+
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Path(tmp) / "source"
+            s.mkdir()
+            cache = Path(tmp) / ".out.gdatb-cache"
+            private = cache / ("a" * 32)
+            private.mkdir(parents=True)
+            for unsafe in (s, s / "sub", cache, private, Path(tmp), Path(tmp) / "bad"):
+                with patch.dict(os.environ, GDATB_REVIEW_CACHE=str(unsafe)):
+                    with self.assertRaises((ValueError, OSError)):
+                        review_location(s, private)
+            ok = Path(tmp) / "review"
+            ok.mkdir(mode=0o700)
+            with patch.dict(os.environ, GDATB_REVIEW_CACHE=str(ok)):
+                self.assertEqual(review_location(s, private), ok / private.name)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -66,6 +66,10 @@ def _scene(db, d):
         for item in row["material_ids"]:
             _asset(db, item, "material")
         gate.hex_id(d["manifest_sha256"].get(gate.hex_id(row["variant_id"])))
+    if "exchange" in d:
+        from .scene_complete import exchange
+
+        require(gate.encode(d["exchange"]) == gate.encode(exchange(d, d)), "altered map exchange")
     return "Maps", d["asset_path"], d["scene_id"], d["plan_sha256"]
 
 
@@ -117,6 +121,14 @@ def _check_materials(d):
 
 def _actor(db, d):
     validate(d, gate.BUILD)
+    if "exchange" in d:
+        from .rig_complete import validate_report
+
+        validate_report(d)
+        require(
+            all(item["catalog_id"] == catalog("Animations") for item in d["action_assets"]),
+            "wrong Action catalog",
+        )
     require(
         d.get("recipe_version") == "rig-local-2",
         "unverified rig material recipe; re-export with current tint and culling proof",
@@ -207,8 +219,15 @@ def dependency_set(proof):
         for row in proof["placements"]:
             deps.add(row["mesh_id"])
             deps.update(row["material_ids"])
-        return deps
-    return {proof["source_take"]}.union(*proof["dependencies"].values())
+    else:
+        deps = {proof["source_take"]}.union(*proof["dependencies"].values())
+    if "exchange" in proof:
+        from .library_links import KINDS, direct_ids
+
+        for role, keys in direct_ids(proof).items():
+            if role in KINDS:
+                deps.update(keys)
+    return deps
 
 
 def add(db, root, executable, scene_reports, rig_reports):
@@ -263,6 +282,11 @@ def add(db, root, executable, scene_reports, rig_reports):
                     "INSERT INTO collection_dependencies VALUES (?,?)",
                     ((vid, key) for key in sorted(dependency_set(doc))),
                 )
+                if db.execute("PRAGMA user_version").fetchone() == (2,):
+                    from .library_links import collection
+
+                    require("exchange" in doc, "unbound collection")
+                    collection(db, vid, doc, write=True)
                 folders[vid] = category
     return folders
 
@@ -288,6 +312,26 @@ def crosscheck(db, root, executable=None):
             and meta["sha256"] == data["browser"]["sha256"] == sha,
             "foreign collection evidence",
         )
+        if db.execute("PRAGMA user_version").fetchone() == (2,):
+            from .library_links import collection
+            from .library_isolation import check_receipt
+            from .library_blender import DRIVER
+
+            require(
+                "exchange" in doc
+                and data["browser"]["source_and_staging_hidden"] is True
+                and data["browser"]["runtime_verified"] is False,
+                "missing collection proof",
+            )
+            check_receipt(data["browser"]["isolation"], DRIVER)
+            collection(db, vid, doc, write=False)
+            require(
+                db.execute(
+                    "SELECT name,source_id,dependency_sha256,tags FROM collections WHERE id=?", (vid,)
+                ).fetchone()
+                == (meta["name"], meta["source_id"], meta["dependency_sha256"], ", ".join(meta["tags"])),
+                "collection metadata mismatch",
+            )
         refs = {
             row[0]
             for row in db.execute(

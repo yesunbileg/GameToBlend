@@ -20,9 +20,17 @@ from UnityPy.files import SerializedFile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from adapters.blender.rig_contract import BUILD, check_delta, digest, read_packet
+from adapters.blender.rig_contract import (
+    BUILD,
+    check_delta,
+    digest,
+    read_packet,
+    scalar_samples,
+    take_set,
+)
 from examples.character_pilot.character_source import pack_transform, raw_shape_prefix
 from game_direct_api.dots import asset_id, require
+from game_direct_api.dots_v2 import digest as proof_digest
 
 BUNDLES = (
     "base",
@@ -39,12 +47,35 @@ def f32(rows):
 
 
 class Player:
-    def __init__(self, root):
+    def __init__(self, root, rows):
         require(UnityPy.__version__ == "1.25.4", "version mismatch")
         self.files, self.hashes, self.images, self.peaks = {}, {}, {}, {}
         manifest = json.loads((ROOT / "docs/baseline.json").read_bytes())["files"]
-        for name in BUNDLES:
-            tail = "mognol/StreamingAssets/Standalone/Bundles/" + name
+        # Match the first-party manifest by checksum; never read a path
+        # taken from an input packet, label, or a guessed bundle name.
+        hashes = set()
+        for row in rows:
+            ctrl = row["controller"]
+            refs = [row[k] for k in ("root", "renderer", "mesh", "animator", "avatar")]
+            refs.extend([ctrl["source"], ctrl["override"]])
+            refs.extend(c["source"] for c in take_set(row))
+            refs.extend(s["mesh"] for s in row["surfaces"])
+            for m in row["materials"].values():
+                refs.extend([m["source"], m["shader"]])
+                if m["palette"]:
+                    refs.extend([m["palette"]["script"], m["palette"]["setter"]])
+            refs.extend(im["source"] for im in row["images"].values())
+            hashes.update(x["source_sha256"] for x in refs if x)
+        prefix = "mognol/StreamingAssets/Standalone/Bundles/"
+        supported = {
+            e["path"]
+            for e in manifest
+            if e["sha256"] in hashes
+            and e["path"].startswith(prefix)
+            and not e["path"].endswith(".manifest")
+        }
+        require(len(supported) == len(hashes), "unrecognized actor bundle")
+        for tail in sorted(supported | {prefix + name for name in BUNDLES}):
             (entry,) = [f for f in manifest if f["path"] == tail]
             path = root / tail
             require(
@@ -133,6 +164,24 @@ class Player:
             parents[key] = [self.uid(self.edge(tr, p, "Transform")) for p in t.m_Children]
         for key, children in parents.items():
             require(children == [k for k, v in table.items() if v["parent_id"] == key], "child order")
+        # Source ancestors are intentionally separate from each character.
+        tr = root.assets_file.objects[int(row["nodes"][0]["path_id"])]
+        top = tr.read()
+        for ancestor in row["ancestors"]["parents"]:
+            parent = self.edge(tr, top.m_Father, "Transform")
+            top = parent.read()
+            owner = self.edge(parent, top.m_GameObject, "GameObject").read()
+            require(
+                parent.assets_file.name == ancestor["member"]
+                and str(parent.path_id) == ancestor["path_id"]
+                and owner.m_IsActive
+                and sum(self.edge(parent, c, "Transform") is tr for c in top.m_Children) == 1,
+                "broken source ancestry",
+            )
+            for k, v in pack_transform(top).items():
+                require(f32([ancestor[k]]) == f32([v]), "changed placement TRS")
+            tr = parent
+        require(top.m_Father.m_PathID == 0, "incomplete source ancestry")
         return table
 
     def motion(self, row, nodes):
@@ -165,7 +214,9 @@ class Player:
             )
         original = [self.uid(self.edge(ctrl, p, "AnimationClip")) for p in ctrl.read().m_AnimationClips]
         require(
-            original == ref["originals"] and [changes.get(k, k) for k in original] == row["clip_ids"],
+            original == ref["originals"]
+            and changes.keys() <= set(original)
+            and [changes.get(k, k) for k in original] == row["clip_ids"],
             "authored controller order",
         )
         native = self.obj(clip["source"]).read()
@@ -205,10 +256,18 @@ class Player:
                 "clip target",
             )
             offset += 4 if b.attribute == 2 else 3
+        # The seven optional identity Animator lanes follow the *variable*
+        # number of TRS constants. Verify the partition independently of the
+        # packet; an offset derived from a single profile fails on other takes.
+        base = offset - data.m_StreamedClip.curveCount
+        require(
+            0 <= base and base + clip["opaque_count"] == len(data.m_ConstantClip.data),
+            "TRS constant partition",
+        )
         for i, b in enumerate(actual[n:]):
             require(
                 (b.typeID, b.path, b.attribute, b.customType) == (95, 0, i + 7, 8)
-                and data.m_ConstantClip.data[40 + i] == float(i == 6),
+                and data.m_ConstantClip.data[base + i] == float(i == 6),
                 "opaque non-TRS constant",
             )
         stream = data.m_StreamedClip
@@ -236,13 +295,18 @@ class Player:
                 "source cubic coefficients",
             )
         require(list(data.m_ConstantClip.data) == clip["constants"], "source constants")
-        times = [i / 60 for i in range(math.floor(muscle.m_StopTime * 60) + 1)]
+        rate = 2 * native.m_SampleRate
+        times = [i / rate for i in range(math.floor(muscle.m_StopTime * rate) + 1)]
         if times[-1] != muscle.m_StopTime:
             times.append(muscle.m_StopTime)
         require(times == clip["times"], "source sampling grid")
-        for t, expected in zip(times, clip["samples"], strict=True):
+        predicted = clip["samples"] or scalar_samples(clip)
+        for t, expected in zip(times, predicted, strict=True):
             sample = []
             for lane in values:
+                if t >= lane[-1][0]:
+                    sample.append(lane[-1][-1])
+                    continue
                 t0, a, b, c, y = next(v for v in reversed(lane) if v[0] <= t)
                 d = t - t0
                 sample.append(y + c * d + b * d * d + a * d * d * d)
@@ -321,7 +385,8 @@ class Player:
             start = sum((n * widths[i] + 15) & ~15 for i in range(c.stream)) + c.offset
             width = c.dimension * 4
             raw = b"".join(
-                data[k : k + width] for k in range(start, start + n * widths[c.stream], widths[c.stream])
+                data[k : k + width]
+                for k in range(start, start + n * widths[c.stream], widths[c.stream])
             )
             require(len(expected) == n and raw == f32(expected), f"channel {j}")
         (sub,) = m.m_SubMeshes
@@ -402,20 +467,47 @@ def main():
         p.add_argument(key)
     args = p.parse_args()
     rows = read_packet(args.packet, args.digest)
-    source = Player(Path(args.source).resolve(strict=True))
+    source = Player(Path(args.source).resolve(strict=True), rows)
     proofs = []
     for r in rows:
         nodes = source.tree(r)
+        if "additional_clips" in r:
+            require(
+                source.uid(source.obj(r["placement_root"])) == r["nodes"][0]["id"]
+                and source.uid(source.obj(r["renderer_owner"])) == r["owner_id"],
+                "typed placement or renderer owner",
+            )
+        motion = [
+            {
+                "clip_id": clip["source"]["id"],
+                "points": len(clip["times"]),
+                "scalars": source.motion(dict(r, clip=clip), nodes),
+                "binding_sha256": proof_digest(clip["bindings"]),
+            }
+            for clip in take_set(r)
+        ]
         proofs.append(
             {
                 "renderer_id": r["renderer_id"],
                 "clip_id": r["clip"]["source"]["id"],
                 "joints": len(r["joint_ids"]),
                 "records": source.skin(r),
-                "scalars": source.motion(r, nodes),
+                "scalars": motion[0]["scalars"],
                 "vertices": sum(source.surface(r, part) for part in r["surfaces"]),
             }
         )
+        if "additional_clips" in r:
+            # Mirror fields whose values were independently checked against
+            # source tree order, influence bytes and native stream bindings.
+            proofs[-1].update(
+                takes=motion,
+                hierarchy_sha256=proof_digest(r["nodes"]),
+                joint_order_sha256=proof_digest(r["joint_ids"]),
+                morph_sha256=proof_digest(r["morphs"]),
+                inverse_binds_sha256=r["skin"]["inverse_binds_sha256"],
+                vertex_records_sha256=r["skin"]["vertex_records_sha256"],
+                source_apply_root_motion=r["apply_root_motion"],
+            )
     with Path(args.report).open("x") as out:
         json.dump(
             {

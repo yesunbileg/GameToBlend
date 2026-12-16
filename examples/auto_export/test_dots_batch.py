@@ -141,7 +141,10 @@ class ToolchainCustody(unittest.TestCase):
                  "adapters/blender/slot_packet.py", "adapters/blender/export_static.py",
                  "examples/auto_export/qa_auto_ledger.py", "examples/auto_export/auto_export.py",
                  "examples/auto_export/export_batch.py", "examples/auto_export/resume.py",
-                 "examples/worm_pilot/qa_privacy.py", "game_direct_api/dots.py", "docs/dots-v1.json")
+                 "examples/worm_pilot/qa_privacy.py", "game_direct_api/dots.py", "docs/dots-v1.json",
+                 "game_direct_api/library_gate.py", "game_direct_api/texture_v2.py",
+                 "game_direct_api/dots_v2.py", "game_direct_api/static_packets.py",
+                 "docs/dots-v2.json", "docs/baseline.json", "docs/texture-crunch-v1.json")
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch) / "build"
             for folder in ("adapters/blender", "examples/auto_export"):

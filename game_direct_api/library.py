@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from uuid import uuid4
 
@@ -142,7 +142,20 @@ def locked(cache):
         os.close(fd)
 
 
-def run_batch(source, batch, binary, blender, workers, profile, max_jobs, previous):
+def run_batch(
+    source,
+    batch,
+    binary,
+    blender,
+    workers,
+    profile,
+    max_jobs,
+    previous,
+    *,
+    complete=False,
+    textures=None,
+    partial=None,
+):
     runner = ROOT / "examples" / "auto_export" / "export_batch.py"
     args = [sys.executable, "-B", str(runner)]
     launch = args + [
@@ -163,9 +176,31 @@ def run_batch(source, batch, binary, blender, workers, profile, max_jobs, previo
         launch.extend(("--max-jobs", str(max_jobs)))
     if previous is not None:
         launch.extend(("--resume", previous))
+    if partial is not None:
+        launch.extend(("--partial", partial))
+    environment = os.environ.copy()
+    if complete:
+        require(textures is not None, "texture cache missing")
+        launch.extend(
+            (
+                "--compact-census",
+                "--retain-packets",
+                "--texture-report",
+                batch.parent / "texture-census.json",
+                "--max-seconds",
+                "86400",
+                "--max-mib",
+                "8192",
+            )
+        )
+        if profile == "expanded":
+            launch.extend(("--supplemental", "--supplemental-tint"))
+        environment["GDATB_TEXTURE_CACHE"] = str(textures)
     with (batch.parent / "worker.log").open("xb") as log:
         for command in (launch, args + ["--verify", batch]):
-            ret = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=False)
+            ret = subprocess.run(
+                command, cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT, check=False
+            )
             if ret.returncode:
                 raise RuntimeError(
                     f"batch or ledger verification failed ({ret.returncode}); "
@@ -185,8 +220,12 @@ def build(
     profile="all",
     scene_reports=(),
     rig_reports=(),
+    complete=False,
 ):
     """Build a new, sealed version; never resume from a changed public artifact."""
+    require(
+        not complete or not (scene_reports or rig_reports), "manual reports incompatible with --complete"
+    )
     started = time.monotonic()
     source, output = locations(source, output)
     require(
@@ -218,10 +257,36 @@ def build(
         private = cache / run
         private.mkdir(mode=0o700)
         batch = private / "batch"
-        stage = private / "previous-library"
+        stage = private / ("unpublished" if complete else "previous-library")
         known = verify_source(source)
         tools = dict(native=file_hash(binary), blender=file_hash(blender))
-        run_batch(source, batch, binary, blender, workers, profile, max_jobs, previous)
+        plan = None
+        partial = None
+        if resume:
+            from .static_recovery import find_partial
+
+            partial = find_partial(cache, exclude_run=run)
+        if complete:
+            from .library_complete import CompleteRun, check_results
+
+            plan = CompleteRun(source, binary, blender, private)
+            plan.prepare_textures()
+        with plan.clock("static") if plan else nullcontext():
+            run_batch(
+                source,
+                batch,
+                binary,
+                blender,
+                workers,
+                profile,
+                max_jobs,
+                previous,
+                complete=complete,
+                textures=plan.textures if plan else None,
+                partial=partial,
+            )
+        if plan:
+            scene_reports, rig_reports = plan.supplements()
         stage.mkdir()
         result = assemble(
             batch,
@@ -234,23 +299,47 @@ def build(
             started,
             scene_reports=scene_reports,
             rig_reports=rig_reports,
+            plan=plan,
         )
+        if plan:
+            check_results(result, bounded=max_jobs is not None)
         require(
             tools == dict(native=file_hash(binary), blender=file_hash(blender)),
             "executables changed during build",
         )
         require(verify_source(source) == known, "input changed during build")
         seal(stage, run)
+        if plan:
+            stage = plan.final_audit(stage, result)
+            require(
+                tools == dict(native=file_hash(binary), blender=file_hash(blender))
+                and verify_source(source) == known,
+                "verification inputs changed",
+            )
         if prior:
             # A smaller budget, classifier regression or bad QA must not replace
             # a previous working collection with fewer verified variants.
             existing = {name for name in prior["files"] if name.endswith(".blend")}
-            require(existing <= set(inspect(stage)["files"]), "resume would remove verified assets")
+            after = set(inspect(stage)["files"])
+            require(
+                all(
+                    name in after
+                    or (
+                        complete
+                        and name.startswith("Preview/Props/")
+                        and name.removeprefix("Preview/") in after
+                    )
+                    for name in existing
+                ),
+                "resume would remove verified assets",
+            )
         with (private / "sealed.sha256").open("x") as f:
             f.write(file_hash(stage / INVENTORY))
         publish(stage, output, prior)
         result.update(
-            run=run, resumed=prior is not None, wall_seconds=round(time.monotonic() - started, 3)
+            run=run,
+            resumed=prior is not None or partial is not None,
+            wall_seconds=round(time.monotonic() - started, 3),
         )
         return result
 
@@ -260,7 +349,18 @@ def audit(output, *, blender=None):
     from .library_blender import verify_library
     from .library_catalog import check_catalog
 
+    from .library_isolation import isolated, verification_context
+
     index = inspect(output)
+    if blender is not None and not isolated() and os.environ.get("GDATB_ISOLATED_AUDIT") == "1":
+        from .library_complete import probes, review_location
+
+        require(os.environ.get("SOURCE_ROOT"), "SOURCE_ROOT required for host denial probes")
+        source = Path(os.environ["SOURCE_ROOT"]).resolve(strict=True)
+        private = output.resolve().with_name("." + output.name + ".gdatb-cache") / index["run"]
+        review = review_location(source, private)
+        with verification_context(probes(source, private, review, private / "unpublished")):
+            return audit(output, blender=blender)
     executable = tool(blender, "BLENDER", "blender") if blender is not None else None
     refs, supplements = check_catalog(output, executable=executable, include_collections=True)
     rechecked = None
@@ -274,5 +374,6 @@ def audit(output, *, blender=None):
         run=index["run"],
         files_verified=len(refs) + supplements,
         blender_rechecked=rechecked,
+        isolated_recheck=bool(blender and isolated()),
         runtime_verified=False,
     )

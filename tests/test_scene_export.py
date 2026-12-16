@@ -1,4 +1,5 @@
 """Opt-in native Blender Collection smoke. No pre-made .blend or legacy parser."""
+import copy
 import hashlib
 import json
 import os
@@ -52,7 +53,18 @@ class Block6Collection(unittest.TestCase):
                         variant_id=report["scene_id"], sha256=report["sha256"])
             blender, artifact = Path(os.environ["BLENDER"]), dest / report["asset_path"]
             self.assertTrue(_portable(blender, artifact, meta, report)["editable"])
-            changed = report["placements"][0]
-            changed["parent_id"] = None if changed["parent_id"] else changed["instance_id"]
+            row = report["placements"][0]
+            mutations = [
+                ("parent_id", None if row["parent_id"] else row["instance_id"]),
+                ("instance_id", row["renderer_id"]), ("mesh_id", row["owner_id"]),
+                ("material_ids", []),
+            ]
+            for field, value in mutations:
+                altered = copy.deepcopy(report)
+                altered["placements"][0][field] = value
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "relocated Append"):
+                    _portable(blender, artifact, meta, altered)
+            duplicated = copy.deepcopy(report)
+            duplicated["placements"][1] = row
             with self.assertRaisesRegex(ValueError, "relocated Append"):
-                _portable(blender, artifact, meta, report)
+                _portable(blender, artifact, meta, duplicated)

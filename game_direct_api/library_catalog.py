@@ -7,7 +7,8 @@ different denominators. Neither aliases nor raw inputs are exported objects.
 import sqlite3
 import time
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
+from . import library_domains as domains, library_links as links
 
 from . import library_collections as extras
 from . import library_gate as gate
@@ -109,8 +110,7 @@ def validate_placement(db, row, case, known):
     tr = row["transform"]
     gate.check_source(dict(row, path_id=tr["path_id"]), tr["id"], known)
     fields = ["mesh_id", "material_id", "shader_id", "texture_id"]
-    if "emission_texture_id" in case:
-        fields.append("emission_texture_id")
+    fields.extend(k for k in ("emission_texture_id", "ao_texture_id") if k in case)
     require([d[0] for d in row["dependencies"]] == fields, "dependency role order")
     require(
         gate.digest(gate.encode(["gdatb-slot-v1", 0, row["dependencies"]])[:-1])
@@ -127,7 +127,7 @@ def validate_placement(db, row, case, known):
     )
     for role, identity, source, sha in row["dependencies"]:
         require(case[role] == row[role] == identity, "wrong role identity")
-        expected_kind = "texture" if role == "emission_texture_id" else role.removesuffix("_id")
+        expected_kind = "texture" if role.endswith("texture_id") else role.removesuffix("_id")
         saved = db.execute(
             "SELECT kind,source_sha256,sha256 FROM assets WHERE id=?", (identity,)
         ).fetchone()
@@ -141,6 +141,30 @@ def validate_placement(db, row, case, known):
         )
 
 
+def insert_variant(db, vid, r):
+    state = gate.worker_state(r)
+    db.execute(
+        """INSERT INTO variants
+        (id,owner_id,renderer_id,slot,source_sha256,dependency_sha256,recipe,
+         name,category,status,reason,worker_sha256)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            vid,
+            r["owner_id"],
+            r["renderer_id"],
+            r["slot"],
+            r["source_sha256"],
+            r["dependency_sha256"],
+            r["recipe_version"],
+            r.get("name") or "",
+            "Props",
+            state,
+            r["reason"],
+            r["sha256"],
+        ),
+    )
+
+
 def import_placements(db, rows, known, scenes, variants):
     """Item identity is always source-based, even for filtered-out placements."""
     counts, aliases = Counter(), Counter()
@@ -148,27 +172,7 @@ def import_placements(db, rows, known, scenes, variants):
     for scene in scenes:
         db.execute("INSERT INTO scenes VALUES (?,?)", (scene["scene"], scene["expected"]))
     for vid, r in variants.items():
-        state = gate.worker_state(r)
-        db.execute(
-            """INSERT INTO variants
-            (id,owner_id,renderer_id,slot,source_sha256,dependency_sha256,recipe,
-             name,category,status,reason,worker_sha256)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                vid,
-                r["owner_id"],
-                r["renderer_id"],
-                r["slot"],
-                r["source_sha256"],
-                r["dependency_sha256"],
-                r["recipe_version"],
-                r.get("name") or "",
-                "Props",
-                state,
-                r["reason"],
-                r["sha256"],
-            ),
-        )
+        insert_variant(db, vid, r)
     for row in rows:
         scene, owner = row["scene"], row["owner_id"]
         require(
@@ -286,68 +290,77 @@ def _receipt(row, state, reason, checks, asset, output_hash, sources):
     return validate(ret, gate.BUILD)
 
 
-def finalize(db, batch, stage, blender, variants, receipts, started):
+def finalize(db, batch, stage, blender, variants, receipts, started, *, plan=None):
+    from . import library_admission as admission
+
     requests, outputs, producer = [], {}, {}
     first = None
     for vid, row in variants.items():
         if row["status"] != "PREVIEW":
             continue
         input_file, proof, rgb = gate.preview(batch, row)
-        checks = receipts[vid]["checks"]
-        require(
-            checks["native_manifest_sha256"] == proof["manifest_sha256"]
-            and checks["packed_texture_sha256"] == proof["material"]["packed_sha256"]
-            and proof["material"]["shader_sha256"] == row["shader_sha256"],
-            "producer and native packet disagree",
-        )
-        if "emission" in proof["material"]:
-            require(
-                checks["packed_emission_sha256"] == proof["material"]["emission"]["packed_sha256"]
-                and rgb["emission"]["max_linear_rgb_error"] < 1e-5,
-                "emission evidence",
+        admission.preflight(row, receipts[vid], proof, rgb)
+        extra = {}
+        ready = False
+        files = {}
+        if plan:
+            scope = admission.candidate(plan, batch, row, proof, rgb, input_file)
+            ready = admission.approved(scope, row, proof, rgb)
+            extra = dict(
+                scope=scope,
+                exchange=plan.exchange[vid],
+                witness_bytes=admission.original_bytes(batch, row),
             )
-        # Static local parts are props, not proof of a complete vehicle, scene,
-        # animal, etc. Display names never infer semantic ownership or identity.
-        dest = stage / "Preview" / "Props" / (vid + ".blend")
-        metadata = tag(row, "Props", proof)
-        requests.append(dict(source=str(input_file), target=str(dest), proof=proof, **metadata))
-        producer[vid] = (proof, rgb, metadata, dest)
+            if scope:
+                files.update(scope=scope, packet=str(batch / "static-packets" / vid))
+        dest = stage / ("Props" if ready else "Preview/Props") / (vid + ".blend")
+        metadata = tag(row, "Props", proof, ready=ready)
+        requests.append(dict(source=str(input_file), target=str(dest), proof=proof, **files, **metadata))
+        producer[vid] = (proof, rgb, metadata, dest, extra)
     for report in checked_assets(blender, requests, stage.parent):
         vid = report["variant_id"]
         require(vid not in outputs and vid in producer, "missing or duplicate QA result")
         outputs[vid] = report
-        if first is None and "error" not in report:
-            first = round(time.monotonic() - started, 3)
+        if "error" not in report:
+            if first is None:
+                first = round(time.monotonic() - started, 3)
+            if plan:
+                plan.retire(variants[vid], producer[vid][3], report["sha256"])
     require(outputs.keys() == producer.keys(), "unaccounted Blender jobs")
     for vid, row in variants.items():
         state, reason, name = gate.worker_state(row), row["reason"], row.get("name", "")
         sha = asset = None
         checks, sources = {}, dict(worker=row, worker_receipt=receipts[vid])
         if row["status"] == "PREVIEW":
-            proof, rgb, metadata, dest = producer[vid]
+            proof, rgb, metadata, dest, extra = producer[vid]
             qa = outputs[vid]
-            sources.update(static=proof, rgb=rgb, browser=qa)
+            sources.update(static=proof, rgb=rgb, browser=qa, **extra)
             if "error" in qa:
                 state, reason = "FAILED", qa["error"]
             else:
-                # Reconcile, don't infer, the Blender version and RGB proof.
                 require(
                     "Blender " + qa["blender"] == row["blender_version"]
                     and proof["blender"] == qa["blender"],
                     "Blender changed",
                 )
-                checks = dict(
-                    qa["checks"],
-                    source=True,
-                    dependencies=True,
-                    owner=True,
-                    slot=True,
-                    variant=True,
-                    color=True,
-                    receipt=True,
+                if plan:
+                    state, reason, checks = admission.reconcile(sources)
+                else:
+                    checks = dict(
+                        qa["checks"],
+                        source=True,
+                        dependencies=True,
+                        owner=True,
+                        slot=True,
+                        variant=True,
+                        color=True,
+                        receipt=True,
+                    )
+                    state, reason = gate.assess(proof["material"]["mapping"], checks)
+                require(
+                    state == metadata["tags"][0] and gate.file_hash(dest) == qa["sha256"],
+                    "unadmitted asset",
                 )
-                state, reason = gate.assess(proof["material"]["mapping"], checks)
-                require(state == "PREVIEW" and gate.file_hash(dest) == qa["sha256"], "unadmitted asset")
                 sha, asset = qa["sha256"], dest.relative_to(stage).as_posix()
                 name = metadata["name"]
                 for label in metadata["tags"]:
@@ -357,7 +370,7 @@ def finalize(db, batch, stage, blender, variants, receipts, started):
         _write(path, receipt)
         db.execute(
             """UPDATE variants SET name=?,status=?,reason=?,path=?,sha256=?,
-                    receipt=?,receipt_sha256=? WHERE id=?""",
+                      receipt=?,receipt_sha256=? WHERE id=?""",
             (
                 name,
                 state,
@@ -368,6 +381,11 @@ def finalize(db, batch, stage, blender, variants, receipts, started):
                 gate.file_hash(path),
                 vid,
             ),
+        )
+    if plan:
+        require(
+            not any("error" in result for result in outputs.values()),
+            "failed Asset Browser verification; see private Reports/Receipts and library-blender.log",
         )
     return first
 
@@ -384,6 +402,8 @@ def color_summary(rows):
         neutral_only=[],
     )
     for vid, rgb in rows:
+        if "slots" in rgb:
+            (rgb,) = rgb["slots"]
         report["tested_centroids"] += rgb["uv_centroids"]
         report["chromatic_centroids"] += rgb["chromatic"]
         if rgb["chromatic"]:
@@ -402,6 +422,12 @@ def color_summary(rows):
 
 def _crosscheck(db, root, executable=None):
     files, centroids = set(), []
+    complete = db.execute("PRAGMA user_version").fetchone() == (2,)
+    if complete:
+        from .library_admission import audit_variant
+
+        textures = domains.textures(db, root)
+        require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "failed SQLite integrity")
     require(
         db.execute("PRAGMA quick_check").fetchone() == ("ok",)
         and not db.execute("PRAGMA foreign_key_check").fetchone(),
@@ -418,12 +444,19 @@ def _crosscheck(db, root, executable=None):
             and proof_sha == gate.file_hash(gate.confined(root, rel)),
             "catalog and receipt mismatch",
         )
-        if state == "PREVIEW":
+        if complete:
+            require(rel == "Reports/Receipts/" + vid + ".json", "unexpected variant receipt location")
+            audit_variant(db, doc, textures)
+        if state in ("PREVIEW", "READY"):
+            expected = ("Props/" if state == "READY" else "Preview/Props/") + vid + ".blend"
             require(
-                name == "Preview/Props/" + vid + ".blend"
+                name == expected
                 and gate.file_hash(gate.confined(root, name)) == sha
-                and gate.assess(doc["inputs"]["static"]["material"]["mapping"], doc["checks"])[0]
-                == state,
+                and (
+                    complete
+                    or gate.assess(doc["inputs"]["static"]["material"]["mapping"], doc["checks"])[0]
+                    == state
+                ),
                 "artifact and receipt mismatch",
             )
             files.add(name)
@@ -461,8 +494,21 @@ def read_jobs(batch):
 
 
 def assemble(
-    batch, stage, blender, known, tools, profile, workers, started, *, scene_reports=(), rig_reports=()
+    batch,
+    stage,
+    blender,
+    known,
+    tools,
+    profile,
+    workers,
+    started,
+    *,
+    scene_reports=(),
+    rig_reports=(),
+    plan=None,
 ):
+    from .static_streams import records as census_records
+
     report = gate.document(batch, "summary.json")
     census = gate.document(batch, "census/summary.json")
     status = gate.document(batch, "census/status.json")
@@ -494,7 +540,7 @@ def assemble(
         (stage / category).mkdir()
         (stage / "Preview" / category).mkdir(parents=True)
     (stage / "Reports" / "Receipts").mkdir(parents=True)
-    write_catalog(stage)
+    write_catalog(stage, complete=plan is not None)
     variants, receipts = read_jobs(batch)
     require(len(variants) == report["unique_variants"], "incomplete job ledger")
     meta = dict(
@@ -509,32 +555,57 @@ def assemble(
         catalog_version=1,
         recipes=gate.RECIPES,
     )
+    prefabs = []
+    if plan:
+        prefabs = plan.prepare_static(variants)
+        for row, case, receipt, exchange in prefabs:
+            vid = row["variant_id"]
+            require(
+                vid not in variants and vid not in plan.exchange, "prefab collides with another variant"
+            )
+            plan.exchange[vid] = exchange
+        meta.update(catalog_version=2, complete=True, domain_reports=domains.stage_reports(plan, stage))
     try:
         with closing(sqlite3.connect(stage / "library.db")) as db:
             create_tables(db)
+            if plan:
+                links.install(db)
             with db:
                 db.executemany(
                     "INSERT INTO metadata VALUES (?,?)",
                     ((k, gate.encode(v).decode().strip()) for k, v in meta.items()),
                 )
-                import_assets(db, gate.records(batch, "census/assets.jsonl"), known, status["counts"])
+                import_assets(db, census_records(batch, "census/assets.jsonl"), known, status["counts"])
                 import_placements(
-                    db, gate.records(batch, "census/instances.jsonl"), known, census["scenes"], variants
+                    db, census_records(batch, "census/instances.jsonl"), known, census["scenes"], variants
                 )
                 db.execute("CREATE INDEX dependencies_by_asset ON dependencies(asset_id)")
                 db.execute("CREATE INDEX aliases ON placements(variant_id) WHERE variant_id IS NOT NULL")
-                first = finalize(db, batch, stage, blender, variants, receipts, started)
-                supplements = extras.add(db, stage, blender, scene_reports, rig_reports)
+                with (
+                    plan.detached(stage) if plan else nullcontext(),
+                    plan.clock("mark") if plan else nullcontext(),
+                ):
+                    first = finalize(db, batch, stage, blender, variants, receipts, started, plan=plan)
+                    if plan:
+                        extra, proofs = links.add_roots(db, plan.roots, prefabs, known)
+                        first_root = finalize(
+                            db, plan.prefab, stage, blender, extra, proofs, started, plan=plan
+                        )
+                        first = first if first is not None else first_root
+                    supplements = extras.add(db, stage, blender, scene_reports, rig_reports)
             _write(stage / "Reports" / "color.json", _crosscheck(db, stage))
             states, kinds, reasons = _counts(db)
             require(
                 sum(reasons["placements"].values()) == report["metadata_holds"]
-                and sum(states.values()) == len(variants),
+                and sum(states.values()) == len(variants) + len(prefabs),
                 "incorrect outcome totals",
             )
             _write(stage / "Reports" / "holds.json", reasons)
             _write(stage / "Reports" / "coverage.json", kinds)
-            _write(stage / "Reports" / "batch.json", report)
+            if plan:
+                domains.copy_report(batch / "summary.json", stage / "Reports" / "batch.json")
+            else:
+                _write(stage / "Reports" / "batch.json", report)
             result = dict(
                 **meta,
                 assets=status["assets"],
@@ -547,11 +618,17 @@ def assemble(
                 distinct_meshes=report["unique_meshes"],
                 variants=states,
                 collection_previews=Counter(supplements.values()),
-                blender_files=states["PREVIEW"] + len(supplements),
+                blender_files=states["PREVIEW"] + states["READY"] + len(supplements),
                 first_verified_preview_seconds=first,
                 worker_cache=report["cache"],
                 scope="Object-local parts plus optional scoped collections; not game-runtime parity.",
             )
+            if plan:
+                result["prefab_variants"] = len(prefabs)
+                result["scope"] = (
+                    "Offline verified isolated static objects and partial scene/actor projections."
+                )
+                result.update(domains.verified_totals(db, stage, result))
             _write(stage / "Reports" / "summary.json", result)
     except sqlite3.Error as e:
         raise ValueError("inconsistent catalog or database failure") from e
@@ -564,7 +641,7 @@ def open_db(root):
     db = sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True)
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("PRAGMA query_only=ON")
-    if db.execute("PRAGMA user_version").fetchone() != (1,):
+    if db.execute("PRAGMA user_version").fetchone() not in ((1,), (2,)):
         db.close()
         raise ValueError("unsupported catalog version")
     return db
@@ -580,12 +657,29 @@ def search(root, query, limit=50):
     matches = []
     try:
         with closing(open_db(root)) as db:
+            v2 = db.execute("PRAGMA user_version").fetchone() == (2,)
+            ready = db.execute(
+                "SELECT 1 FROM searchable WHERE status='READY' UNION ALL SELECT 1 FROM collections WHERE status='READY' LIMIT 1"
+            ).fetchone()
+            require(v2 or not ready, "unsupported READY in legacy catalog")
+            by_source = set()
+            if v2:
+                check_catalog(root)
+                if needle:
+                    by_source = {
+                        x[0]
+                        for x in db.execute(
+                            "SELECT artifact FROM source_links WHERE instr(source_id,?)>0", (needle,)
+                        )
+                    }
             db.row_factory = sqlite3.Row
             for row in db.execute("""SELECT id, name, category, status, tags, path, sha256,
                             owner_id, renderer_id FROM searchable
                             UNION ALL SELECT id,name,category,status,tags,path,sha256,source_id,NULL
                             FROM collections ORDER BY name,id"""):
-                if any(needle in value.casefold() for value in row if isinstance(value, str)):
+                if row["id"] in by_source or any(
+                    needle in value.casefold() for value in row if isinstance(value, str)
+                ):
                     matches.append(dict(row))
                     if len(matches) == limit:
                         break
@@ -614,7 +708,7 @@ def check_catalog(root, *, executable=None, include_collections=False):
             supplements = sum(categories.values())
             require(
                 counts == stats["variants"]
-                and counts["PREVIEW"] + supplements == stats["blender_files"]
+                and counts["PREVIEW"] + counts["READY"] + supplements == stats["blender_files"]
                 and categories == stats.get("collection_previews", {})
                 and coverage == gate.document(root, "Reports/coverage.json")
                 and reasons == gate.document(root, "Reports/holds.json")
@@ -623,6 +717,14 @@ def check_catalog(root, *, executable=None, include_collections=False):
                 and db.execute("SELECT count(*) FROM scenes").fetchone()[0] == stats["scenes"],
                 "summary mismatch",
             )
+            if db.execute("PRAGMA user_version").fetchone() == (2,):
+                totals = domains.verified_totals(db, root, stats)
+                require(
+                    all(gate.encode(stats[k]) == gate.encode(v) for k, v in totals.items()),
+                    "wrong domain coverage",
+                )
+            else:
+                require(not stats.get("complete") and not counts["READY"], "invalid v1 completion")
             refs = list(
                 db.execute("SELECT path,receipt FROM variants WHERE path IS NOT NULL ORDER BY id")
             )

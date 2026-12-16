@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass, field
 
 from . import dots
@@ -16,6 +17,10 @@ from .dots import require
 DIFFUSE = "75fb554d3eddaff21fc48493db5992d8dedcaab8c6386c660384d002ccdb8143"
 CORE = "16fe9617da4d53deab56f7e0afc60afe4dc7e066e10298f3796af8a0f9dc202a"
 STATIC_SHADERS = (CORE, DIFFUSE)
+SLOT_SHADERS = STATIC_SHADERS + (
+    "5abfbecfcbb3071f1418e77bca5133a4283a3cbc8b1863be1eddf278e59d0482",  # NoFog
+    "6d92cac9f8b3fa9f858957353e10d3b364b9b6db166c49a9e3bb1d927bdcac89",  # AO
+)
 MAX_LINE = 8 << 20
 MAX_ROWS = 250_000
 CATEGORIES = ("Environment", "Buildings", "Roads", "Vegetation", "Props", "Characters", "Lighting", "Other")
@@ -93,6 +98,7 @@ def _check(row, nodes, summary, files):
     n = hierarchy[0]
     require(n["owner_id"] == row["owner_id"] and n["parent_id"] == row["parent_id"]
             and row["active"] is all(h["active_self"] for h in hierarchy), "hierarchy disagreement")
+    require(valid_lod(row["lod"]), "invalid LOD membership")
     flags = row["flags"]
     require(isinstance(flags, list) and all(isinstance(f, str) for f in flags)
             and len(flags) == len(set(flags)) and type(row["enabled"]) is bool
@@ -109,6 +115,7 @@ def _check(row, nodes, summary, files):
         key = _target(row, files, f, p)
         require((a is not None and a == key) or (a is None and "missing_material" in flags),
                 "material reference")
+    return hierarchy
 
 
 def check_uv(row):
@@ -149,9 +156,13 @@ class Scene:
         files = {entry["file_id"]: entry for entry in table}
         require(len(files) == len(table) and set(files) == set(range(1, 1 + len(table))),
                 "external reference table")
+        require(s.get("orphan_lod_refs", 0) == 0, "orphan LOD references")
+        used = set()
         for pos, row in enumerate(self.placements):
             require(row["offset"] == pos, "placement order")
-            _check(row, self.nodes, s, files)
+            path = _check(row, self.nodes, s, files)
+            used.update(node["instance_id"] for node in path)
+        require(used == set(self.nodes), "unreachable Transform outside renderer closure")
         return self
 
 
@@ -195,18 +206,34 @@ def select(scene, root=None):
             if any(x["instance_id"] == key for x in chain(scene.nodes, r["instance_id"]))]
 
 
-def can_project(row, lod_level=None):
-    if row["class_id"] != 23 or not row["enabled"] or not row["active"] or row["submeshes"] != 1:
+def valid_lod(rows):
+    return isinstance(rows, list) and all(
+        isinstance(r, dict) and type(r.get("enabled")) is bool
+        and type(r.get("level")) is int and 0 <= r["level"] < 128
+        and isinstance(r.get("group_path_id"), str)
+        and re.fullmatch(r"-?[1-9][0-9]{0,18}", r["group_path_id"])
+        and -(1 << 63) <= int(r["group_path_id"]) < 1 << 63 for r in rows
+    )
+
+
+def can_project(row, lod_level=None, *, typed=False):
+    if row["class_id"] != 23 or not row["enabled"] or not row["active"] or not valid_lod(row["lod"]):
         return False
-    if (len(row["material_ids"]) != 1 or not row["material_ids"][0] or not row["mesh_id"]
-            or len(row["shader_sha256"]) != 1 or row["shader_sha256"][0] not in STATIC_SHADERS
+    count = len(row["material_ids"])
+    shaders = SLOT_SHADERS if typed else STATIC_SHADERS
+    if (not count or (count != 1 and not typed) or row["submeshes"] != count
+            or not all(row["material_ids"]) or not row["mesh_id"]
+            or len(row["shader_sha256"]) != count
+            or any(sha not in shaders for sha in row["shader_sha256"])
             or row["static_batch"] != [0, 0] or row["lightmap_indexes"] != [65535, 65535]):
         return False
+    permitted = ["multiple_materials"] if count > 1 else []
     levels = [l["level"] for l in row["lod"] if l["enabled"]]
     if levels:
-        return (row["flags"] == ["lod"] and type(lod_level) is int
-                and lod_level >= 0 and levels == [lod_level])
-    return not row["flags"]
+        if type(lod_level) is not int or levels != [lod_level]:
+            return False
+        permitted.append("lod")
+    return sorted(row["flags"]) == sorted(permitted)
 
 
 def axes(parsed):
@@ -225,10 +252,15 @@ def local_axes(t):
 def packet_variant(packet):
     """Exact immutable dependencies verified by proof_static.check_packet."""
     m, a = packet["manifest"], packet["authored"]
-    slot, = a["slots"]
-    shader, = [v for v in packet["selection"]["linked"] if v["id"] == slot["shader_id"]]
+    materials, shaders = [], []
+    for index, slot in enumerate(a["slots"]):
+        require(type(slot["slot"]) is int and slot["slot"] == index, "changed material order")
+        shader, = [v for v in packet["selection"]["linked"] if v["id"] == slot["shader_id"]]
+        materials.append(slot["material_id"])
+        shaders.append(shader["sha256"])
+    require(materials, "empty packet")
     return variant(dict(build_id=m["build"], mesh_id=m["mesh_id"],
-                        material_ids=[slot["material_id"]], shader_sha256=[shader["sha256"]]))
+                        material_ids=materials, shader_sha256=shaders))
 
 
 def category(names):
@@ -249,36 +281,70 @@ def category(names):
     return "Other"
 
 
-def project(scene, root, lod_level, packets, failures):
+def project(scene, root, lod_level, packets, failures, *, typed=False, by_renderer=None):
     """Select authored projections; retain every omission and its original ID."""
     chosen, used, held, dependencies = [], {}, [], {}
     items = select(scene, root)
     for r in items:
         key = variant(r)
         uv_missing = scene.summary.get("uv1_requested") and r["mesh_id"] not in scene.secondary
-        if not can_project(r, lod_level) or key not in packets or uv_missing:
-            if not can_project(r, lod_level):
+        missing = (by_renderer or {}).get(r["renderer_id"])
+        eligible = can_project(r, lod_level, typed=typed)
+        if not eligible or key not in packets or uv_missing or missing:
+            if not eligible:
                 state, reason = "HOLD", ",".join(r["flags"]) or "no_reviewed_static_route"
             elif uv_missing:
                 state, reason = "HOLD", "unsupported secondary UV"
             else:
-                state, reason = failures.get(key, ("NOT_RUN_BUDGET", "outside_supplied_packets"))
+                state, reason = missing or failures.get(key, ("NOT_RUN_BUDGET", "outside_supplied_packets"))
             held.append({"owner_id": r["owner_id"], "renderer_id": r["renderer_id"],
-                         "status": state, "reason": reason})
+                         "status": state, "reason": reason,
+                         "transform_path_id": r["transform_path_id"], "renderer_path_id": r["renderer_path_id"],
+                         "owner_path_id": r["path_id"], "lod": r["lod"],
+                         "enabled": r["enabled"], "active": r["active"]})
             continue
         parents = chain(scene.nodes, r["instance_id"])
         for n in reversed(parents):
             used[n["instance_id"]] = n
-        chosen.append(dict(r, variant_id=key, category=category(t["name"] for t in parents)))
-        dependencies[key] = packets[key]
+        packet = packets[key]
+        vid = packet["leaf"] if "scene_binding" in packet else key
+        chosen.append(dict(r, variant_id=vid, category=category(t["name"] for t in parents)))
+        require(dependencies.setdefault(vid, packet) == packet, "ambiguous material binding")
     data = scene.summary
     secondary = {r["mesh_id"]:scene.secondary[r["mesh_id"]] for r in chosen if r["mesh_id"] in scene.secondary}
-    return dict(secondary=secondary,uv1_requested=data.get("uv1_requested", False),schema="gdatb.scene_plan.v1", game_id=data["game_id"], build_id=data["build_id"],
+    return dict(externals=data["externals"], typed=typed, secondary=secondary,uv1_requested=data.get("uv1_requested", False),schema="gdatb.scene_plan.v1", game_id=data["game_id"], build_id=data["build_id"],
                 member=data["member"], source_sha256=data["source_sha256"], scene_id=data["scene_id"],
                 root=root, lod_level=lod_level, nodes=used, placements=chosen, packets=dependencies,
                 scene_total=data["renderer_count"], selected=len(items),
                 outside_scope=data["renderer_count"]-len(items), omitted=held,
                 runtime_verified=False, status="PREVIEW" if chosen else "HOLD")
+
+
+def rig_variant(rig, renderer):
+    return digest(["gdatb.scene.rig.v2", rig["descriptor_sha256"], rig["root_id"], renderer])
+
+
+def _validate_actor(plan, nodes, placements):
+    rigs, actors = plan.get("rigs", []), plan.get("actors", [])
+    require(len(rigs) == len(actors) <= 1 and bool(plan.get("actor_nodes")) == bool(rigs),
+            "missing actor evidence")
+    targets = {r["renderer_id"] for r in placements if "rig_root_id" in r}
+    require(targets == {k for rig in rigs for k in rig["renderer_ids"]}, "wrong actor renderer set")
+    if not rigs:
+        return None
+    from .scene_audit import rig_surfaces
+    d, rig = actors[0], rigs[0]
+    require(digest(d) == rig["descriptor_sha256"] and rig["root_id"] == d["animator_transform_id"]
+            and plan["actor_nodes"][rig["root_id"]]["parent_id"] == rig["parent_id"]
+            and rig["clip_id"] == d["clip"]["source"]["id"] and rig["avatar_id"] == d["avatar"]["id"]
+            and rig["controller_id"] == (d["controller"].get("override") or d["controller"]["source"])["id"]
+            and rig["clip_ids"] == [c["source"]["id"] for c in (d["clip"], *d.get("additional_clips", []))]
+            and rig["mesh_ids"] == [s["mesh"]["id"] for s in d["surfaces"]]
+            and rig["material_ids"] == [s["material_id"] for s in d["surfaces"]]
+            and rig["shader_ids"] == [d["materials"][mid]["shader"]["id"] for mid in rig["material_ids"]]
+            and rig["renderer_ids"] == [s["renderer"]["id"] for s in d["surfaces"]], "changed rig source")
+    rig_surfaces(Scene(plan, nodes, placements), d)
+    return rig
 
 
 def validate_plan(plan):
@@ -287,6 +353,14 @@ def validate_plan(plan):
             and plan["runtime_verified"] is False and scene_id(plan) == plan["scene_id"],
             "invalid scene plan")
     placements, nodes = plan["placements"], plan["nodes"]
+    actor_nodes = plan.get("actor_nodes", {})
+    require(not set(nodes).intersection(actor_nodes), "duplicate actor Transform")
+    nodes = {**nodes, **actor_nodes}
+    rig = _validate_actor(plan, nodes, placements)
+    static = [r for r in placements if "rig_root_id" not in r]
+    table = plan["externals"]
+    files = {f["file_id"]:f for f in table}
+    require(len(files) == len(table) and set(files) == set(range(1, len(table)+1)), "external table")
     require(0 < len(placements) <= MAX_ROWS and 0 < len(nodes) <= MAX_ROWS
             and plan["selected"] == len(placements) + len(plan["omitted"])
             and plan["outside_scope"] >= 0
@@ -295,7 +369,7 @@ def validate_plan(plan):
     ids = [r["renderer_id"] for r in [*placements, *plan["omitted"]]]
     require(len(ids) == len(set(ids)), "duplicate renderer in scene plan")
     if plan["uv1_requested"]:
-        require(set(plan["secondary"]) == {r["mesh_id"] for r in placements}, "missing secondary channels")
+        require(set(plan["secondary"]) == {r["mesh_id"] for r in static}, "missing secondary channels")
     for key, uv in plan["secondary"].items():
         check_uv(uv)
         require(key == uv["mesh_id"] and scene_id(uv) == plan["scene_id"], "secondary UV source")
@@ -305,19 +379,27 @@ def validate_plan(plan):
                 and scene_id(n) == plan["scene_id"], "wrong staged node")
         _transform(n)
     for r in placements:
-        dots.validate(r, plan["build_id"])
-        hierarchy = chain(nodes, r["instance_id"])
+        hierarchy = _check(r, nodes, plan, files)
         leaf = hierarchy[0]
-        require(scene_id(r) == r["scene_id"] == plan["scene_id"]
-                and r["renderer_id"] == _aid(r, r["renderer_path_id"])
-                and r["owner_id"] == leaf["owner_id"] == dots.asset_id(r)
-                and r["parent_id"] == leaf["parent_id"] and r["transform_path_id"] == leaf["path_id"]
-                and r["variant_id"] == variant(r) and can_project(r, plan["lod_level"])
-                and r["category"] == category(n["name"] for n in hierarchy)
-                and r["runtime_verified"] is False, "invalid scene placement")
+        require(scene_id(r) == plan["scene_id"] and r["transform_path_id"] == leaf["path_id"],
+                "altered placement identity")
+        vid = r["variant_id"]
+        if "rig_root_id" in r:
+            require(rig and r["rig_root_id"] == rig["root_id"] and r["category"] == "Characters"
+                    and vid == rig_variant(rig, r["renderer_id"]) and r["active"] and r["enabled"]
+                    and [g["level"] for g in r["lod"] if g["enabled"]] in ([], [0]),
+                    "invalid actor placement")
+        else:
+            require(vid in plan["packets"], "missing static packet")
+            metadata = plan["packets"][vid]
+            require(variant(r) == metadata.get("scene_binding", vid)
+                    and ("scene_binding" not in metadata or metadata["leaf"] == vid)
+                    and can_project(r, plan["lod_level"], typed=plan.get("typed",False))
+                    and r["category"] == category(n["name"] for n in hierarchy),
+                    "invalid static placement")
         if plan["root"] is not None:
             require(any(t["path_id"] == plan["root"] for t in hierarchy), "outside subtree")
         used.update(t["instance_id"] for t in hierarchy)
-    require(used == set(nodes) and set(plan["packets"]) == {r["variant_id"] for r in placements},
+    require(used == set(nodes) and set(plan["packets"]) == {r["variant_id"] for r in static},
             "missing or unused dependencies")
     return plan

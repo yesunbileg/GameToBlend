@@ -165,6 +165,9 @@ def check_slots(root, raw):
             "geometry or slot count")
     scope = dict(game=raw["game_id"], build=build, renderer_id=raw["renderer_id"],
                  owner_id=raw["owner_id"], mesh_id=raw["mesh_id"], files=files)
+    if "source_scope" in raw:
+        require(raw["source_scope"] == "prefab" and g["submeshes"] == 1, "unsupported prefab packet")
+        scope["source_scope"] = "prefab"
     slots, seen = [], {}
     rows = iter(raw["materials"])
     for index, view in enumerate(_project(graph, authored["slots"])):

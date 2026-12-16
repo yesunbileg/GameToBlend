@@ -5,6 +5,8 @@ from pathlib import Path
 
 import auto_export as batch
 from game_direct_api import dots
+from game_direct_api.static_archive import materialized
+from game_direct_api.static_packets import PROFILE, packet_proof, texture_catalog
 import qa_auto_ledger as qa
 from resume import cache_key, POLICY
 import verify_parallel
@@ -18,8 +20,7 @@ SCOPE = "object-local only; no world placement, lightmaps, runtime, animation or
 def _exchange(case, outcome, recipe):
     ids = {key: case[key] for key in (*qa.IDS, "source_sha256", "dependency_sha256", "shader_id",
                                       "shader_sha256", "slot", "variant_id", "instances")}
-    if "emission_texture_id" in case:
-        ids["emission_texture_id"] = case["emission_texture_id"]
+    ids.update({k:case[k] for k in PROFILE if k in case})
     job = dict(ids, game_id="wz2", build_id=recipe["build"], recipe_version=recipe["recipe_version"],
                ordinal=outcome["ordinal"], encoding=recipe["encoding"], blender_version=recipe["blender_version"])
     result = dict(job, status=dots.status(outcome["status"]), runtime_verified=False,
@@ -32,8 +33,13 @@ def _exchange(case, outcome, recipe):
         checks = dict(scripts_off_reopen=True, fresh_object_append=True, base_color=True,
                       private_paths=False, native_manifest_sha256=outcome["native_manifest_sha256"],
                       packed_texture_sha256=outcome["packed_texture_sha256"])
+        if "packet_job_sha256" in outcome:
+            checks.update(packet_job_sha256=outcome["packet_job_sha256"],
+                          packet_receipt_sha256=outcome["packet_receipt_sha256"])
         if "emission_texture_id" in case:
             checks["packed_emission_sha256"] = outcome["packed_emission_sha256"]
+        if "ao_texture_id" in case:
+            checks["packed_ao_sha256"] = outcome["packed_ao_sha256"]
     return (dict(job, schema="gdatb.job.v1"), dict(result, schema="gdatb.result.v1"),
             dict(result, schema="gdatb.receipt.v1", checks=checks))
 
@@ -47,7 +53,13 @@ def _readback(root, recipe, create=False):
     catalog = qa.dirpath(root / "census")
     base, groups, metadata = qa.census(catalog, recipe["build"], True)
     audited = qa.run(p, base, groups, metadata)
-    profile = qa.doc(catalog / "summary.json")["profile"]
+    census = qa.doc(catalog / "summary.json")
+    profile = census["profile"]
+    for flag in ("supplemental","supplemental_tint"):
+        qa.need((flag in census) == (recipe.get(flag) is True), "changed supplemental selection")
+    retained = recipe.get("retain_packets") is True
+    texture_rows = texture_catalog(root,recipe)
+    kept = set()
     summary = qa.doc(p / "summary.json")
     if audited["preview_verified"]:
         verify_parallel.verify_one(p, base, groups, metadata, report=audited)
@@ -78,28 +90,42 @@ def _readback(root, recipe, create=False):
             case = groups[vid]
             dual = "emission_texture_id" in case
             profile_name = "emission" if dual else "diffuse"
+            if case.get("typed_slots") is True:
+                profile_name = ("supplemental_ao" if "ao_texture_id" in case else
+                                "supplemental_tint" if case.get("supplemental_tint") else "supplemental_nofog")
             cohort = grouped.setdefault(profile_name, Counter())
             cohort["placements"] += case["instances"]
             cohort["variants"] += 1
             cohort[dots.status(row["status"])] += 1
             if row["status"] == "PREVIEW":
                 leaf = p / "PREVIEW" / vid
+                if retained:
+                    packet_proof(root/"static-packets"/vid,case,row,recipe,texture_rows)
+                    kept.add(vid)
+                else:
+                    qa.need(not {"packet_job_sha256","packet_receipt_sha256","texture_roles"}.intersection(row),
+                            "packet proof without retention")
                 qa.need(row["cache_key"] == cache_key(case, row["native_manifest_sha256"], recipe)
                         and row["cache"] in ("hit", "invalid", "miss", "retry")
                         and recipe["blender_version"] == "Blender " + qa.doc(leaf/"receipt.json")["blender"],
                         "cache or Blender version mismatch")
                 cache[row["cache"]] += 1
                 color = qa.doc(leaf / "rgb.json")
-                summary_stats["blend_bytes"] += (leaf / "asset.blend").stat().st_size
+                with materialized(p, vid, row["artifact_sha256"], case=row) as asset:
+                    summary_stats["blend_bytes"] += asset.stat().st_size
                 cohort["uv_centroids"] += color["uv_centroids"]
                 cohort["chromatic_centroids"] += color["chromatic"]
                 if dual:
-                    cohort["nonzero_emission_centroids"] += color["emission"]["nonzero_centroids"]
+                    measured = color["slots"][0] if case.get("typed_slots") else color
+                    cohort["nonzero_emission_centroids"] += measured["emission"]["nonzero_centroids"]
             job, result, receipt = _exchange(case, row, recipe)
             for stream, data in zip(streams[:3], (job, result, receipt), strict=True):
                 emit(stream, data)
             seen[vid] = (result["sha256"], result["status"])
         qa.need(next(outcomes, None) is None, "surplus outcome")
+        if retained:
+            qa.need(kept == {p.name for p in qa.dirpath(root/"static-packets").iterdir()},
+                    "surplus or missing retained packet")
         for placement in batch.rows(catalog / "instances.jsonl"):
             if placement["status"] != "CANDIDATE":
                 continue

@@ -7,6 +7,7 @@ from array import array
 import hashlib
 import json
 import math
+import struct
 from pathlib import Path
 
 import bpy
@@ -17,9 +18,24 @@ else:
     from material_sampling import mapped_uv
 
 if __package__:
-    from .proof_static import CORE_SCHEMA, SLOT_PROFILE, NOFOG_SHADER, check_packet, EMISSION_PROPERTY, emission_strength, validate_bindings
+    from .proof_static import (
+        CORE_SCHEMA, SLOT_PROFILE, NOFOG_SHADER, check_packet, EMISSION_PROPERTY, emission_strength,
+        validate_bindings, TINT_COLOR, TINT_ID,
+    )
 else:
-    from proof_static import CORE_SCHEMA, SLOT_PROFILE, NOFOG_SHADER, check_packet, EMISSION_PROPERTY, emission_strength, validate_bindings
+    from proof_static import (
+        CORE_SCHEMA, SLOT_PROFILE, NOFOG_SHADER, check_packet, EMISSION_PROPERTY, emission_strength,
+        validate_bindings, TINT_COLOR, TINT_ID,
+    )
+
+
+# The opaque diffuse fragment has no specular highlight of its own.
+# Keep older V1 files readable, but never grant READY to a default glossy lobe.
+DIFFUSE_INPUTS = {
+    "Metallic": 0., "Roughness": 0., "Specular IOR Level": 0., "IOR": 1.,
+    "Coat Weight": 0., "Transmission Weight": 0., "Subsurface Weight": 0.,
+    "Sheen Weight": 0., "Alpha": 1., "Emission Strength": 0.,
+}
 
 
 def require(test, label):
@@ -64,6 +80,8 @@ def _binding(m, slot, graph):
             "gdatb_property": m["main_property"], "gdatb_texture_id": m["texture_id"]}
     tags["gdatb_shader_sha256"] = shader["sha256"]
     tags["gdatb_mapping"] = "wzcorewar-forward-v1" if core else "wzdiffuse-v1"
+    if slot["material_id"] == TINT_ID and "slot" in m:
+        tags["gdatb_mapping"] = "wzcorewar-tint-v2"
     if shader["sha256"] == NOFOG_SHADER:
         tags["gdatb_mapping"] = "wzcorewar-nofog-v1"
     if "ao" in m:
@@ -165,6 +183,10 @@ def _material(root, manifest, tags, tint, color_space, strength, cache):
     multiply.inputs[2].default_value = tint
     shader = tree.nodes.new("ShaderNodeBsdfPrincipled")
     shader.inputs["Base Color"].default_value = tint
+    if tags["gdatb_mapping"] == "wzdiffuse-v1":
+        mat["gdatb_diffuse_response"] = "opaque-diffuse-v2"
+        for key, value in DIFFUSE_INPUTS.items():
+            shader.inputs[key].default_value = value
     facing = tree.nodes.new("ShaderNodeNewGeometry")
     back = tree.nodes.new("ShaderNodeBsdfTransparent")
     mix = tree.nodes.new("ShaderNodeMixShader")
@@ -215,7 +237,19 @@ def _material(root, manifest, tags, tint, color_space, strength, cache):
         glow.location = (tex.location.x, -390)
         glow.image = image_for("emission", manifest["emission_texture_id"], "sRGB")
         _connect(tree, uv, glow, manifest["emission"], EMISSION_PROPERTY)
-        tree.links.new(glow.outputs["Color"], shader.inputs["Emission Color"])
+        light = glow.outputs["Color"]
+        if tags["gdatb_mapping"] == "wzcorewar-tint-v2":
+            factor = tree.nodes.new("ShaderNodeMixRGB")
+            factor.location = (-360, -390)
+            factor.label, factor.blend_type = "_EmisColor × _EmissivieTexture", "MULTIPLY"
+            factor.inputs[0].default_value = 1.
+            colors = json.loads(tags["gdatb_serialized_slot"])["colors"]
+            color, = [row["rgba"] for row in colors if row["property"] == "_EmisColor"]
+            require(color == TINT_COLOR, "unreviewed emission multiplier")
+            factor.inputs[2].default_value = color
+            tree.links.new(light, factor.inputs[1])
+            light = factor.outputs[0]
+        tree.links.new(light, shader.inputs["Emission Color"])
         shader.inputs["Emission Strength"].default_value = strength
     tree.nodes.active = tex
     cache[key] = mat
@@ -350,9 +384,10 @@ def _verify_material(mesh, mat, slot, manifest, tags, tint, color_space, strengt
     tree = mat.node_tree
     nodes = {n.type: n for n in tree.nodes}
     ambient = "ao" in manifest
+    tinted = tags["gdatb_mapping"] == "wzcorewar-tint-v2"
     changes = sum(len(list(_transforms(manifest[r]))) for r in ("texture", "emission", "ao") if r in manifest)
     extra = {"SEPARATE_COLOR", "MATH"} if ambient else set()
-    require(len(tree.nodes) == (14 if ambient else 9 if strength else 8) + changes
+    require(len(tree.nodes) == (14 if ambient else 10 if tinted else 9 if strength else 8) + changes
             and set(nodes) - {"VECT_MATH"} - extra == {
         "UVMAP", "TEX_IMAGE", "BSDF_PRINCIPLED", "OUTPUT_MATERIAL",
         "MIX_RGB", "NEW_GEOMETRY", "BSDF_TRANSPARENT", "MIX_SHADER"
@@ -363,6 +398,10 @@ def _verify_material(mesh, mat, slot, manifest, tags, tint, color_space, strengt
     uv, tex = uv_maps["UV0"], tree.nodes.active
     require(tex in textures and len(textures) == (3 if ambient else 2 if strength else 1), "active base map")
     shader, out = nodes["BSDF_PRINCIPLED"], nodes["OUTPUT_MATERIAL"]
+    if mat.get("gdatb_diffuse_response") or manifest.get("source_scope") == "prefab":
+        require(mat.get("gdatb_diffuse_response") == "opaque-diffuse-v2"
+                and all(shader.inputs[k].default_value == v and not shader.inputs[k].is_linked
+                        for k, v in DIFFUSE_INPUTS.items()), "unreviewed diffuse lobe")
     require(out.is_active_output and out.target == "ALL" and tree.nodes.active == tex,
             "active output or texture")
     require(uv.uv_map == "UV0" and not uv.from_instancer and all(
@@ -370,7 +409,7 @@ def _verify_material(mesh, mat, slot, manifest, tags, tint, color_space, strengt
         for t in textures), "texture mapping")
     factors = [node for node in tree.nodes if node.type == "MIX_RGB"]
     multiply = next((n for n in factors if n.inputs[1].links and n.inputs[1].links[0].from_node == tex), None)
-    require(multiply and len(factors) == (2 if ambient else 1), "base tint binding")
+    require(multiply and len(factors) == (2 if ambient or tinted else 1), "base tint binding")
     facing = nodes["NEW_GEOMETRY"]
     mix, back = nodes["MIX_SHADER"], nodes["BSDF_TRANSPARENT"]
     require(multiply.blend_type == "MULTIPLY" and not multiply.use_alpha and not multiply.use_clamp
@@ -410,7 +449,15 @@ def _verify_material(mesh, mat, slot, manifest, tags, tint, color_space, strengt
     if strength:
         glow = next(t for t in textures if t != tex and t != ao)
         _check_path(links, uv, glow, manifest["emission"])
-        links.append((glow.outputs["Color"], shader.inputs["Emission Color"]))
+        light = glow.outputs["Color"]
+        if tinted:
+            factor = next(n for n in factors if n != multiply)
+            require(factor.blend_type == "MULTIPLY" and not factor.use_alpha and not factor.use_clamp
+                    and factor.inputs[0].default_value == 1 and _same(factor.inputs[2].default_value, TINT_COLOR),
+                    "wrong emission tint")
+            links.append((light, factor.inputs[1]))
+            light = factor.outputs[0]
+        links.append((light, shader.inputs["Emission Color"]))
     require(len(tree.links) == len(links), "unexpected shader links")
     for src, dst in links:
         require(len(dst.links) == 1 and dst.links[0].from_socket == src
@@ -429,6 +476,10 @@ def _verify_material(mesh, mat, slot, manifest, tags, tint, color_space, strengt
                             manifest["files"][manifest.get("emission_file", "emission.png")], "sRGB")
         result["emission"] = dict(property=EMISSION_PROPERTY, texture_id=identity,
                                   color_space="sRGB", packed_sha256=sha, strength=strength)
+    if tinted:
+        result["emission"].update(tint=TINT_COLOR[:], tint_property="_EmisColor")
+    result["shader_id"] = tags["gdatb_shader_id"]
+    result["serialized_slot_sha256"] = digest(tags["gdatb_serialized_slot"].encode())
     if ambient:
         identity = manifest["ao_texture_id"]
         sha = _verify_image(ao.image, manifest["ao"], identity, manifest["files"][manifest["ao_file"]], "sRGB")
@@ -436,6 +487,10 @@ def _verify_material(mesh, mat, slot, manifest, tags, tint, color_space, strengt
                             packed_sha256=sha, power=manifest["ao_intensity"], uv_sha256=manifest["uv1_sha256"])
     if "slot" in manifest:
         result["slot"] = slot
+        for key in ("UV0", "UV1") if ambient else ("UV0",):
+            coords = mesh.uv_layers[key].data
+            result[key.lower() + "_corner_sha256"] = digest(
+                b"".join(struct.pack("<2f", *loop.uv) for loop in coords))
         for role in ("texture", "emission", "ao"):
             if role in manifest:
                 entry = result if role == "texture" else result[role]

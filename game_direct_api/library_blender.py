@@ -13,6 +13,7 @@ from pathlib import Path
 from examples.worm_pilot.qa_privacy import matches, plaintext
 
 from .dots import require
+from . import library_isolation as isolation
 from .library_gate import ROOT, encode, file_hash, hex_id, records
 
 CATEGORIES = (
@@ -29,29 +30,40 @@ CATEGORIES = (
 DRIVER = ROOT / "adapters" / "blender" / "library_asset.py"
 
 
-def catalog(name):
+def catalog(name, *, ready=False):
     require(name in CATEGORIES, "unexpected library category")
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, "urn:gdatb:preview:1:" + name))
+    prefix = "urn:gdatb:ready:2:" if ready else "urn:gdatb:preview:1:"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, prefix + name))
 
 
-def write_catalog(root):
+def catalog_text(complete=False):
     entries = [f"{catalog(c)}:Preview/{c}:Preview-{c}" for c in CATEGORIES]
+    if complete:
+        entries.extend(f"{catalog(c, ready=True)}:{c}:{c}" for c in CATEGORIES)
+    return "VERSION 1\n\n" + "\n".join(entries) + "\n"
+
+
+def write_catalog(root, *, complete=False):
     with (root / "blender_assets.cats.txt").open("x", encoding="utf-8") as f:
-        f.write("VERSION 1\n\n" + "\n".join(entries) + "\n")
+        f.write(catalog_text(complete))
 
 
-def tag(row, category, proof):
+def tag(row, category, proof, *, ready=False):
     identity = hex_id(row["variant_id"])
     base = re.sub(r"[^\w .()-]", "_", row.get("name") or "Mesh", flags=re.UNICODE)
     # Blender ID names are limited in UTF-8 bytes on prior releases.
     label = base.encode()[:43].decode("utf-8", errors="ignore").strip(" .") or "Mesh"
     return dict(
         variant_id=identity,
-        catalog=catalog(category),
+        catalog=catalog(category, ready=ready),
         name=label + " · " + identity[:12],
-        description="PREVIEW · local mesh + packed texture · not a full scene or animation",
+        description=(
+            "READY · verified isolated static object · offline, no runtime claim"
+            if ready
+            else "PREVIEW · local mesh + packed texture · not a full scene or animation"
+        ),
         tags=[
-            "PREVIEW",
+            "READY" if ready else "PREVIEW",
             "Static",
             "Packed",
             category,
@@ -65,6 +77,9 @@ def _pass(executable, mode, requests, directory, logfile):
     if not requests:
         return []
     jobs, output = directory / "jobs.json", directory / "results.jsonl"
+    sandbox = None
+    if mode != "mark" and isolation.isolated():
+        sandbox, requests = isolation.command(executable, DRIVER, mode, requests, directory)
     with jobs.open("xb") as f:
         f.write(encode(requests))
     # Pass no project source, cache or user profile environment to the verifier.
@@ -86,7 +101,8 @@ def _pass(executable, mode, requests, directory, logfile):
     try:
         with logfile.open("ab") as log:
             p = subprocess.run(
-                [
+                sandbox
+                or [
                     executable,
                     "-b",
                     "--factory-startup",
@@ -115,6 +131,10 @@ def _pass(executable, mode, requests, directory, logfile):
             [r["variant_id"] for r in results] == [j["variant_id"] for j in requests],
             "missing or reordered Blender proofs",
         )
+        if sandbox is not None:
+            for result in results:
+                if "error" not in result:
+                    isolation.check_receipt(result.get("isolation"), DRIVER)
         return results
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as e:
         return [dict(variant_id=q["variant_id"], error=mode + ": " + type(e).__name__) for q in requests]
@@ -124,8 +144,8 @@ def checked_assets(executable, requests, private):
     """Unit of work: one output per source variant, bounded fresh processes.
 
     The second process receives only independent copies, checks, tags and file
-    hashes. Moving files + checking every external reference proves relocation,
-    not OS-level source invisibility; leave the stronger READY check false.
+    hashes. A v2 context also requires an isolated mount, denied source reads,
+    and a persisted, independently reopened edit. v1 claims relocation only.
     """
     log = private / "library-blender.log"
     for offset in range(0, len(requests), 8):
@@ -152,7 +172,7 @@ def checked_assets(executable, requests, private):
                     require(not any(matches(plaintext(file)).values()), "private path in Blender file")
                     relocated = audit / (key + ".blend")
                     shutil.copyfile(file, relocated)
-                    clean = {k: v for k, v in job.items() if k not in ("source", "target")}
+                    clean = {k: v for k, v in job.items() if k not in ("source", "target", "packet")}
                     verify.append(dict(clean, file=str(relocated), expected=result))
                 except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as e:
                     errors[key] = dict(variant_id=key, error="relocation: " + type(e).__name__)
@@ -177,7 +197,7 @@ def checked_assets(executable, requests, private):
                     report["checks"].update(
                         relocated=True,
                         private_paths_absent=True,
-                        source_and_staging_hidden=False,
+                        source_and_staging_hidden=isolation.isolated(),
                         final_sha256=True,
                     )
                 yield report
@@ -197,7 +217,7 @@ def verify_library(executable, root, references):
                 proof = entry["inputs"]["static"]
                 evidence = entry["inputs"]["browser"]
                 row = entry["inputs"]["worker"]
-                metadata = tag(row, "Props", proof)
+                metadata = tag(row, "Props", proof, ready=entry["status"] == "READY")
                 path = folder / (metadata["variant_id"] + ".blend")
                 shutil.copyfile(confined(root, relative), path)
                 require(
@@ -211,7 +231,12 @@ def verify_library(executable, root, references):
                         **metadata,
                         file=str(path),
                         proof=proof,
-                        expected={key: evidence[key] for key in fields},
+                        scope=entry["inputs"].get("scope"),
+                        expected={
+                            key: evidence[key]
+                            for key in fields + ("scope_binding", "source_mesh_sha256")
+                            if key in evidence
+                        },
                     )
                 )
             proofs = _pass(executable, "verify", requests, folder, folder / "verify.log")

@@ -16,9 +16,15 @@ import sys
 import tempfile
 
 if __package__:
-    from .proof_static import AO_SHADER, CORE_SCHEMA, EMISSION_PROPERTY, NOFOG_SHADER, SLOT_PROFILE, check_packet, emission_strength
+    from .proof_static import (
+        AO_SHADER, CORE_SCHEMA, EMISSION_PROPERTY, NOFOG_SHADER, SLOT_PROFILE, TINT_ID,
+        TINT_COLOR, check_packet, emission_strength,
+    )
 else:
-    from proof_static import AO_SHADER, CORE_SCHEMA, EMISSION_PROPERTY, NOFOG_SHADER, SLOT_PROFILE, check_packet, emission_strength
+    from proof_static import (
+        AO_SHADER, CORE_SCHEMA, EMISSION_PROPERTY, NOFOG_SHADER, SLOT_PROFILE, TINT_ID,
+        TINT_COLOR, check_packet, emission_strength,
+    )
 
 
 def require(condition, label):
@@ -93,6 +99,9 @@ def _check_one(slot, doc, material, shader_sha):
             texture_id=doc["emission_texture_id"],
             packed_sha256=doc["files"][doc.get("emission_file", "emission.png")],
             property=EMISSION_PROPERTY, color_space="sRGB", strength=emission_strength(slot))
+        if slot["material_id"] == TINT_ID:
+            expected["mapping"] = "wzcorewar-tint-v2"
+            expected["emission"].update(tint=TINT_COLOR, tint_property="_EmisColor")
         if "slot" in doc:
             expected["emission"].update({k: doc["emission"][k] for k in
                                          ("sampler", "orientation", "scale", "offset")})
@@ -126,12 +135,16 @@ def check_color_proof(packet, report, sha256):
         require(("ao" in row) == ("ao" in m["slots"][i]), "missing or extra AO proof")
         if "ao" in row:
             branch = row["ao"]
-            require(branch["uv1_centroids"] == count and branch["power"] == m["slots"][i]["ao_intensity"]
+            require(type(branch["uv1_centroids"]) is int and branch["samples_per_pixel"] == 16
+                    and branch["uv1_centroids"] == count and branch["power"] == m["slots"][i]["ao_intensity"]
                     and branch["uv_sha256"] == m["slots"][i]["uv1_sha256"]
                     and 0 <= branch["minimum"] <= branch["maximum"] <= 1.0, "wrong AO control")
         require(("emission" in row) == ("emission" in m["slots"][i]), "missing or extra emission proof")
         if "emission" in row:
             branch = row["emission"]
+            require(("tint" in branch) == (row["material_id"] == TINT_ID), "emission tint presence")
+            if row["material_id"] == TINT_ID:
+                require(branch["tint"] == TINT_COLOR, "wrong sampled emission tint")
             peak = branch["control_peak"]
             require(error(branch["max_linear_rgb_error"]) and type(peak) in (int, float)
                     and math.isfinite(peak) and peak > 1e-5 and type(branch["nonzero_centroids"]) is int

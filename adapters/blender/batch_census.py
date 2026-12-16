@@ -10,8 +10,10 @@ import re
 from urllib.parse import urlencode
 
 if __package__:
+    from . import proof_static as shaders
     from .proof_static import _digest, _graph, parse_json
 else:
+    import proof_static as shaders
     from proof_static import _digest, _graph, parse_json
 
 DEPENDENCIES = {"builtin_mesh", "builtin_shader", "controller", "cubemap", "material",
@@ -68,7 +70,7 @@ def _visual_proof(selection, ids, shader):
     """Keep ordered typed inputs apart from the per-placement transform."""
     by_id = {a["id"]: a for a in selection["linked"]}
     refs = []
-    for role in ("mesh_id", "material_id", "shader_id", "texture_id", "emission_texture_id"):
+    for role in ("mesh_id", "material_id", "shader_id", "texture_id", "emission_texture_id","ao_texture_id"):
         if role in ids:
             asset = by_id[ids[role]]
             refs.append([role, asset["id"], asset["source_sha256"], asset["sha256"]])
@@ -89,7 +91,25 @@ def _visual_proof(selection, ids, shader):
                 dependency_sha256=dependency)
 
 
-def instance_row(status, scene, offset, selection, *, profile=None):
+def _supplement(selection, tint):
+    # Cheap exact prefilter before retrying the complete ordered graph verifier.
+    # It does not establish eligibility. Multi-slot, outside-profile and unknown
+    # sources remain HOLD; typed transforms cannot widen legacy recipes.
+    materials = [a for a in selection["linked"] if a["type"] == "material"]
+    programs = [a for a in selection["linked"] if a["type"] == "shader"]
+    if len(materials) != 1 or len(programs) != 1:
+        return None
+    material, shader = materials[0], programs[0]["sha256"]
+    if ((shader == shaders.NOFOG_SHADER and material["sha256"] == shaders.NOFOG_MATERIAL)
+            or (shader == shaders.AO_SHADER and material["sha256"] in shaders.AO_RECIPES)):
+        return dict(typed_slots=True,cohort="supplemental")
+    if (tint and shader == shaders.CORE_SHADER and material["id"] == getattr(shaders,"TINT_ID",None)
+            and material["sha256"] == getattr(shaders,"TINT_MATERIAL",None)):
+        return dict(typed_slots=True,cohort="supplemental",supplemental_tint=True)
+    return None
+
+
+def instance_row(status, scene, offset, selection, *, profile=None, supplemental=False, supplemental_tint=False):
     row = dict(scope="scene_instance", scene=scene, offset=offset, owner_id=None,
                status="HOLD", reason="invalid owner identity")
     try:
@@ -105,8 +125,17 @@ def instance_row(status, scene, offset, selection, *, profile=None):
     try:
         if profile == "trainstation" and scene != STATION:
             return dict(row, reason="outside TrainStation emission profile")
-        ids, _, material, shader = _graph(status, selection,
-                                           allow_emission=profile in ("all", "trainstation", "expanded"))
+        try:
+            ids, _, material, shader = _graph(status, selection,
+                                              allow_emission=profile in ("all", "trainstation", "expanded"))
+        except ValueError:
+            if profile != "expanded" or not supplemental:
+                raise
+            flags = _supplement(selection, supplemental_tint)
+            if not flags:
+                raise
+            ids, _, material, shader = _graph(status, selection,allow_emission=True,typed=True)
+            row.update(flags)
         if profile == "all" and "emission_texture_id" in ids and scene != STATION:
             return dict(row, reason="reviewed dual material outside TrainStation; use expanded profile")
         if profile == "trainstation" and "emission_texture_id" not in ids:
@@ -214,7 +243,20 @@ def _file_digest(path):
         return file_digest(fd, "sha256").hexdigest()
 
 
-def run(get, out, *, profile=None):
+def run(get, out, *, profile=None, compact=False, supplemental=False, supplemental_tint=False):
+    _check((not supplemental or profile == "expanded") and (not supplemental_tint or supplemental),
+           "supplemental recipes require expanded scope")
+    supplements = {"supplemental":Counter()} if supplemental else {}
+    if supplemental_tint:
+        supplements["supplemental_tint"] = Counter()
+
+    def stream(name):
+        if compact:
+            from game_direct_api.static_streams import writer
+            return writer(out/name,compact=True)
+        return (out/name).open("xb")
+
+    tail = ".gz" if compact else ""
     _check(profile is None or profile in PROFILES, "unsupported batch profile")
     status = _status(get("/v1/status"))
     scenes = _scene_list(get("/v1/scenes"), status)
@@ -227,11 +269,12 @@ def run(get, out, *, profile=None):
                      variant_aliases=0)
     reasons, states, by_type = Counter(), Counter(), Counter()
     scenes_summary = []
-    with (out/"instances.jsonl").open("xb") as fd:
+    with stream("instances.jsonl") as fd:
         for scene, total in scenes:
             census = dict(scene=scene, expected=total, missing_identity=0, candidates=0)
             for i, selection in _paged(get, "/v1/instances", total, 32, scene):
-                row = instance_row(status, scene, i, selection, profile=profile)
+                row = instance_row(status, scene, i, selection, profile=profile,
+                                   supplemental=supplemental, supplemental_tint=supplemental_tint)
                 if selection is None:
                     row["reason"] = "instance page unavailable"
                 owner = row["owner_id"]
@@ -253,6 +296,10 @@ def run(get, out, *, profile=None):
                                    row["mesh_id"], row["material_id"], row["texture_id"]]
                     variant = sha256(_bytes(payload)).hexdigest()
                     rep = variants.setdefault(variant, owner)
+                    if row.get("typed_slots"):
+                        supplements["supplemental"][variant] += 1
+                    if row.get("supplemental_tint"):
+                        supplements["supplemental_tint"][variant] += 1
                     row.update(variant_id=variant, representative_owner_id=rep)
                     instances["candidates"] += 1
                     census["candidates"] += 1
@@ -263,7 +310,7 @@ def run(get, out, *, profile=None):
             scenes_summary.append(census)
 
     catalog = dict(expected=status["assets"], routed=0, mapped=0, missing_identity=0, duplicates=0)
-    with (out/"assets.jsonl").open("xb") as fd:
+    with stream("assets.jsonl") as fd:
         for i, record in _paged(get, "/v1/assets", status["assets"], 200):
             row = dict(scope="catalog_asset", offset=i, id=None, type=None,
                        status="HOLD", reason="catalog page unavailable" if record is None
@@ -304,9 +351,11 @@ def run(get, out, *, profile=None):
                   game=status["game"], build=status["build"], verified_sources=status["verified_sources"],
                   coverage_complete=intact, blender_outputs_verified=0, ready=False,
                   runtime_verified=False, instances=instances, catalog=catalog, scenes=scenes_summary,
-                  files={x: _file_digest(out/x) for x in ("status.json", "instances.jsonl", "assets.jsonl")})
+                  files={x: _file_digest(out/x) for x in ("status.json", "instances.jsonl"+tail, "assets.jsonl"+tail)})
     if profile:
         report["profile"] = profile
+    for key, counts in supplements.items():
+        report[key] = dict(variants=len(counts), placements=sum(counts.values()))
     _write_file(out/"summary.json", report)
     return report
 

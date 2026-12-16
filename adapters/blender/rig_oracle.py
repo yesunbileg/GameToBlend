@@ -67,7 +67,7 @@ class Vertices:
         return local[:, [0, 2, 1]], result[:, [0, 2, 1]]
 
 
-def verify_pose(values, world, nodes, rig, dg):
+def verify_pose(values, world, nodes, rig, dg, *, origin=None):
     channel_error = pose_error = 0.0
     matrix = np.eye(4)[[0, 2, 1, 3]]
     for k, (p, q, s) in values.items():
@@ -86,12 +86,14 @@ def verify_pose(values, world, nodes, rig, dg):
     solved = rig.evaluated_get(dg)
     for bone in solved.pose.bones:
         got = np.asarray(solved.matrix_world) @ np.asarray(bone.matrix)
+        if origin is not None:
+            got[:3, 3] += origin
         want = matrix @ world[bone.bone["source_id"]] @ matrix
         pose_error = max(pose_error, error(got, want, "pose bone", 1.5e-4))
     return channel_error, pose_error
 
 
-def verify_vertices(obj, native, world, dg, points=None):
+def verify_vertices(obj, native, world, dg, points=None, *, origin=None):
     expected_local, expected_world = native.predict(world, points)
     solved = obj.evaluated_get(dg)
     raw = np.empty(len(solved.data.vertices) * 3, np.float32)
@@ -99,13 +101,17 @@ def verify_vertices(obj, native, world, dg, points=None):
     vertices = raw.reshape(-1, 3).astype(float)
     m = np.asarray(solved.matrix_world)
     transformed = vertices @ m[:3, :3].T + m[:3, 3]
+    if origin is not None:
+        # Reconstruct the source world reference frame in float64. Do not
+        # change native prediction, omit any weights, or widen tolerances.
+        transformed += origin
     return (
         error(vertices, expected_local, obj.name + " local LBS", 1.5e-4),
         error(transformed, expected_world, obj.name + " world LBS", 2e-5),
     )
 
 
-def verify_morph(row, body, native, world, dg):
+def verify_morph(row, body, native, world, dg, *, origin=None):
     channels = row["morphs"]["channels"]
     if not channels:
         require(not body.data.shape_keys, "invented shape keys")
@@ -130,7 +136,7 @@ def verify_morph(row, body, native, world, dg):
         # Actually activate, evaluate the deformed geometry, and restore.
         key.value = 1.0
         dg.update()
-        result = verify_vertices(body, native, world, dg, expected)
+        result = verify_vertices(body, native, world, dg, expected, origin=origin)
         maximum = list(map(max, maximum, result))
         key.value = 0.0
         dg.update()

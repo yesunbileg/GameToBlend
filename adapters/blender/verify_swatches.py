@@ -68,7 +68,7 @@ def grid(obj, centers, n):
     return target, [layer.data[p.loop_start].uv.copy() for p in mesh.polygons]
 
 
-def sample(n, count):
+def sample(n, count, *, spp=1):
     scene = bpy.context.scene
     camera = bpy.data.cameras.new("Witness")
     camera.type, camera.ortho_scale = "ORTHO", n
@@ -77,7 +77,9 @@ def sample(n, count):
     scene.camera.location = (n / 2, n / 2, 3)
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
-    scene.cycles.samples = 1
+    require(type(spp) is int and spp in (1, 16), "unreviewed sample count")
+    scene.cycles.samples = spp
+    scene.cycles.use_adaptive_sampling = False
     scene.cycles.use_denoising = False
     scene.render.film_transparent = True
     scene.render.resolution_x = scene.render.resolution_y = n * 8
@@ -148,7 +150,7 @@ def _params(info):
     return {k: info[k] for k in ("scale", "offset", "orientation", "sampler") if k in info}
 
 
-def _sample_slot(packet, m, index, obj, centers, root, secondary=None):
+def _sample_slot(packet, m, index, obj, centers, root, secondary=None, *, include_alpha=False):
     tint = recipe(packet, m, index)
     require(centers, "empty submesh")
     srgb = m["texture"]["color_space"] == 1
@@ -184,9 +186,12 @@ def _sample_slot(packet, m, index, obj, centers, root, secondary=None):
             factors.append(sample_rgb[0] ** m["ao_intensity"])
         mesh.uv_layers.active = mesh.uv_layers["UV0"]
         mesh.uv_layers["UV0"].active_render = True
+    # Every AO sample, including controls, uses the same fixed ray count.
+    # No retries or UV substitution based on the error of an individual face.
+    spp = 16 if secondary is not None else 1
     shader, emit = emission(obj.active_material)
     actual, error, sensitivity = check_channel(n, samples, read_pixels(root / m.get("texture_file", "texture.png")),
-                                               srgb, tint, factors=factors, **_params(m["texture"]))
+                                               srgb, tint, factors=factors, spp=spp, **_params(m["texture"]))
     sampler = m["texture"].get("sampler", "repeat")
     report = {
         "uv_centroids": len(centers), "max_linear_rgb_error": error,
@@ -196,19 +201,27 @@ def _sample_slot(packet, m, index, obj, centers, root, secondary=None):
         "chromatic": sum(max(a[:3]) - min(a[:3]) > TOLERANCE for a in actual[:len(centers)]),
         "scope": "Base color and culling only; not gameplay, lighting or shader parity.",
     }
+    if include_alpha:
+        report["front_alpha_error"] = max(abs(a[3] - 1.) for a in actual[:-1])
+        report["back_rgba_error"] = max(abs(a) for a in actual[-1])
     if "emission" in m:
         color = shader.inputs["Emission Color"].links[0].from_socket
         obj.active_material.node_tree.links.new(color, emit.inputs["Color"])
         emit.inputs["Strength"].default_value = shader.inputs["Emission Strength"].default_value
-        strength = emission_strength(packet["authored"]["slots"][index])
-        values, delta, _ = check_channel(n, samples, glow, True, [strength] * 3, **_params(m["emission"]))
+        authored = packet["authored"]["slots"][index]
+        strength = emission_strength(authored)
+        emission_tint, = [v["rgba"] for v in authored["colors"] if v["property"] == "_EmisColor"]
+        factor = [v * strength for v in emission_tint[:3]]
+        values, delta, _ = check_channel(n, samples, glow, True, factor, spp=spp, **_params(m["emission"]))
         brightest = max(values[-2][:3])
         require(brightest > TOLERANCE, "emission control")
         report["emission"] = dict(max_linear_rgb_error=delta, control_peak=brightest,
                                   nonzero_centroids=sum(max(a[:3]) > TOLERANCE for a in values[:-2]))
+        if emission_tint != [1., 1., 1., 1.]:
+            report["emission"]["tint"] = emission_tint
         report["scope"] = "Base color, emission inputs and backface culling sampled independently."
     if factors is not None:
-        report["ao"] = dict(uv1_centroids=len(centers), minimum=min(factors), maximum=max(factors),
+        report["ao"] = dict(samples_per_pixel=spp, uv1_centroids=len(centers), minimum=min(factors), maximum=max(factors),
                             power=m["ao_intensity"], uv_sha256=m["uv1_sha256"])
         report["scope"] = "Base color × AO Red (UV1), RGB emission and backface culling."
     bpy.data.objects.remove(target, do_unlink=True)
@@ -226,16 +239,16 @@ def read_pixels(path):
     return pixels, w, h
 
 
-def check_channel(n, samples, source, srgb, tint, *, factors=None, **params):
+def check_channel(n, samples, source, srgb, tint, *, factors=None, spp=1, **params):
     pixels, w, h = source
     expected_rgb, sensitivities = zip(*(expected(pixels, w, h, srgb, uv, tint, **params) for uv in samples))
     if factors is not None:
         expected_rgb = [tuple(c * strength for c in rgb)
                         for rgb, strength in zip(expected_rgb, factors, strict=True)]
-    actual = sample(n, len(samples))
+    actual = sample(n, len(samples), spp=spp)
     require(all(isfinite(c) for color in actual for c in color), "finite swatches")
     require(all(abs(a[3] - 1) < 1e-5 for a in actual[:-1]), "opaque front-facing samples")
-    require(abs(actual[-1][3]) < 1e-5, "backface policy")
+    require(all(abs(x) < TOLERANCE for x in actual[-1]), "backface RGBA policy")
     error = max(abs(a[j] - b[j]) for a, b in zip(actual[:-1], expected_rgb[:-1], strict=True)
                 for j in range(3))
     require(error < TOLERANCE, f"RGB error {error:.8g}")

@@ -1,0 +1,89 @@
+{
+  "job": {
+    "schema": "gdatb.job.v2",
+    "game_id": "fixture",
+    "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "recipe_version": "example.2",
+    "kind": "static",
+    "owner": {
+      "game_id": "fixture",
+      "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "member": "example",
+      "path_id": "1"
+    },
+    "renderer": {
+      "game_id": "fixture",
+      "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "member": "example",
+      "path_id": "-2"
+    },
+    "slot": 0,
+    "dependencies": [
+      {
+        "role": "mesh",
+        "id": "506de09b3df3a5423032715cb6611214c4bc9015becb98444aab3edf64e9b37a",
+        "source": {
+          "game_id": "fixture",
+          "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "member": "example",
+          "path_id": "3"
+        },
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      {
+        "role": "material",
+        "id": "8c784b48f1860b97e2532e2f1414002e39cec3450fff6c418878a349f3ea85bf",
+        "source": {
+          "game_id": "fixture",
+          "build_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "member": "example",
+          "path_id": "4"
+        },
+        "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+      }
+    ],
+    "dependency_sha256": "849fa34549ba74691d58f7acba7ea8dbb80929f2fd7fa1e150320e8f59891cbf"
+  },
+  "receipt": {
+    "schema": "gdatb.receipt.v2",
+    "job_sha256": "c44aea1fcd96545a8db6a40de89ef7f6cb3a7979fd93a18fcc1084901e030076",
+    "runtime_verified": false,
+    "status": "PREVIEW",
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "reason": "object local only",
+    "evidence": {
+      "packet": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  "failed": {
+    "schema": "gdatb.receipt.v2",
+    "job_sha256": "c44aea1fcd96545a8db6a40de89ef7f6cb3a7979fd93a18fcc1084901e030076",
+    "runtime_verified": false,
+    "status": "FAILED",
+    "sha256": null,
+    "reason": "worker error",
+    "evidence": {}
+  },
+  "hold": {
+    "schema": "gdatb.receipt.v2",
+    "job_sha256": "c44aea1fcd96545a8db6a40de89ef7f6cb3a7979fd93a18fcc1084901e030076",
+    "runtime_verified": false,
+    "status": "HOLD",
+    "sha256": null,
+    "reason": "no source proof",
+    "evidence": {}
+  },
+  "not_run_budget": {
+    "schema": "gdatb.receipt.v2",
+    "job_sha256": "c44aea1fcd96545a8db6a40de89ef7f6cb3a7979fd93a18fcc1084901e030076",
+    "runtime_verified": false,
+    "status": "NOT_RUN_BUDGET",
+    "sha256": null,
+    "reason": "explicit limit",
+    "evidence": {}
+  }
+}

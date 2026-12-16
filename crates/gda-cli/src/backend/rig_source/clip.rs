@@ -331,6 +331,20 @@ impl Clip {
                 "unexpected opaque Animator channel"
             );
         }
+        self.encode(paths, bcount, omitted, true)
+    }
+    pub(super) fn extra(&self, paths: &[(u32, String)]) -> Result<Value> {
+        let count = self.local_layout()?.len();
+        // Additional takes store native coefficients, not an animation bake.
+        self.encode(paths, count, self.bindings.len() - count, false)
+    }
+    fn encode(
+        &self,
+        paths: &[(u32, String)],
+        bcount: usize,
+        omitted: usize,
+        with_samples: bool,
+    ) -> Result<Value> {
         let mut out = vec![];
         let mut seen = HashSet::new();
         let mut offset = 0;
@@ -358,7 +372,7 @@ impl Clip {
             times.push(self.stop);
         }
         let mut samples = vec![];
-        for &t in &times {
+        for &t in times.iter().filter(|_| with_samples) {
             let mut values = self.streamed.iter().map(|s| s.value(t)).collect::<Vec<_>>();
             values.extend(self.dense.values(t));
             values.extend_from_slice(&self.constant[..self.constant.len() - omitted]);
@@ -371,5 +385,148 @@ impl Clip {
             "streamed":self.streamed,"dense":self.dense,"constants":self.constant,
             "bindings":out,"times":times,"samples":samples}),
         )
+    }
+}
+
+// Only an exact, constant identity tuple can be ignored. It supplies
+// no animation and must not be interpreted as a root-motion curve.
+impl Clip {
+    pub(super) fn local_layout(&self) -> Result<Vec<(u32, u32)>> {
+        ensure!(self.events == 0, "callbacks_not_replayed");
+        ensure!(self.width() != 0, "no_numeric_channel");
+        ensure!(
+            !self.generic_root && !self.motion && self.pointers == 0,
+            "root_motion_or_object_curves"
+        );
+        ensure!(
+            !self.flags[0] && !self.flags[2] && self.cycle == 0. && self.wrap == 0,
+            "loop_blend_mirror_or_wrap"
+        );
+        ensure!(
+            self.fps > 0.
+                && self.fps <= 240.
+                && self.start == 0.
+                && self.stop > 0.
+                && self.stop * self.fps <= 100_000.,
+            "unsupported_clock"
+        );
+        ensure!(
+            self.dense.curves == 0,
+            "dense_values_decoded_blender_proof_missing"
+        );
+        let count = self
+            .bindings
+            .iter()
+            .take_while(|v| v.width().is_some())
+            .count();
+        ensure!(count > 0, "non_local_trs_binding");
+        let suffix = &self.bindings[count..];
+        if !suffix.is_empty() {
+            ensure!(
+                suffix.len() == 7 && self.constant.len() >= 7,
+                "non_local_trs_binding"
+            );
+            for (i, b) in suffix.iter().enumerate() {
+                ensure!(
+                    b.class == 95
+                        && b.path == 0
+                        && b.attribute == 7 + i as u32
+                        && b.custom == 8
+                        && !b.pointer
+                        && !b.script
+                        && self.constant[self.constant.len() - 7 + i]
+                            == if i == 6 { 1. } else { 0. },
+                    "nonidentity_or_unknown_animator_channel"
+                );
+            }
+        }
+        let mut targets = HashSet::new();
+        let mut lanes = suffix.len();
+        let mut out = vec![];
+        for b in &self.bindings[..count] {
+            ensure!(
+                targets.insert((b.path, b.attribute)),
+                "duplicate_action_target"
+            );
+            lanes += b.width().context("invalid local TRS width")?;
+            out.push((b.path, b.attribute));
+        }
+        ensure!(lanes == self.width(), "channel_partition_mismatch");
+        ensure!(
+            self.streamed
+                .iter()
+                .all(|s| s.keys.first().is_some_and(|k| k[0] == 0.)
+                    && s.keys.last().is_some_and(|k| k[0] <= self.stop)),
+            "key_outside_authored_interval"
+        );
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    fn local() -> Clip {
+        let binding = |class, path, attribute, custom| Binding {
+            class,
+            path,
+            attribute,
+            custom,
+            script: false,
+            pointer: false,
+        };
+        let mut bindings = vec![binding(4, 123, 1, 0)];
+        bindings.extend((7..14).map(|attr| binding(95, 0, attr, 8)));
+        Clip {
+            name: "test".into(),
+            fps: 30.,
+            start: 0.,
+            stop: 0.75,
+            wrap: 0,
+            cycle: 0.,
+            flags: [false; 11],
+            streamed: vec![],
+            dense: Dense {
+                frames: 0,
+                curves: 0,
+                fps: 0.,
+                begin: 0.,
+                samples: vec![],
+            },
+            constant: vec![1., 2., 3., 0., 0., 0., 0., 0., 0., 1.],
+            bindings,
+            pointers: 0,
+            generic_root: false,
+            motion: false,
+            events: 0,
+        }
+    }
+    #[test]
+    fn only_identity_suffix_is_omitted() {
+        let mut c = local();
+        assert_eq!(c.local_layout().unwrap(), vec![(123, 1)]);
+        let out = c.extra(&[(123, "node".to_owned())]).unwrap();
+        assert_eq!(out["opaque_count"], 7);
+        assert_eq!(out["times"].as_array().unwrap().len(), 46);
+        c.constant[9] = 0.;
+        assert!(c.local_layout().is_err());
+        c.constant[9] = 1.;
+        c.bindings[1].attribute = 12;
+        assert!(c.local_layout().is_err());
+    }
+    #[test]
+    fn never_invent_a_clock_root_or_callback() {
+        let mut c = local();
+        c.fps = 0.;
+        assert!(c.local_layout().is_err());
+        c.fps = 30.;
+        c.generic_root = true;
+        assert!(c.local_layout().is_err());
+        c.generic_root = false;
+        c.events = 1;
+        assert!(c.local_layout().is_err());
+        c.events = 0;
+        c.bindings[0].path = 0;
+        assert!(c.local_layout().is_err());
     }
 }

@@ -3,7 +3,7 @@
 use super::*;
 use crate::convert_preview::texture_files::{descriptor, preview, save};
 use gda_unity::{dds, decode, texture};
-use std::{io::Write, path::PathBuf, time::Instant};
+use std::{collections::BTreeSet, io::Write, path::PathBuf, time::Instant};
 
 const BUILD: &str = "938c808469fde00f4878eb4b2991f88e82dbda0ff7b39c8f95810a6fa1694549";
 
@@ -36,6 +36,7 @@ fn handoff(
     record: &Value,
     preview_bytes: &[u8],
     dds_bytes: Option<&[u8]>,
+    direct: Option<&[u8]>,
 ) -> Result<()> {
     let mut files = Vec::new();
     for (name, bytes) in [("descriptor", Some(preview_bytes)), ("dds", dds_bytes)] {
@@ -48,6 +49,11 @@ fn handoff(
             raw::write_new(&file, bytes)?;
             files.push(file);
         }
+    }
+    if let Some(bytes) = direct {
+        let file = dir.join("source.bin");
+        raw::write_new(&file, bytes)?;
+        files.push(file);
     }
     println!("\nGDA_TEXTURE {record}");
     std::io::stdout().flush()?;
@@ -68,7 +74,7 @@ fn handoff(
 fn pinned_textures_have_identity_exact_ranges_and_dds() -> Result<()> {
     let root = std::env::var_os("GDATB_TEST_SOURCE").context("set GDATB_TEST_SOURCE")?;
     let root = Path::new(&root);
-    let lib = Library::open(root)?;
+    let mut lib = Library::open(root)?;
     assert_eq!(lib.build, BUILD);
     let mut links = BTreeMap::<String, Vec<Value>>::new();
     for a in lib.assets.values().filter(|a| a.category == "material") {
@@ -84,6 +90,7 @@ fn pinned_textures_have_identity_exact_ranges_and_dds() -> Result<()> {
                 .push(link.clone());
         }
     }
+    super::texture_v2::release_graph(&mut lib);
     let mut inventory = Vec::new();
     let mut by_format = BTreeMap::<i32, (usize, usize, usize)>::new();
     let mut dds_counts = BTreeMap::<i32, usize>::new();
@@ -95,6 +102,24 @@ fn pinned_textures_have_identity_exact_ranges_and_dds() -> Result<()> {
         !oracle || dump.is_some(),
         "oracle requires a fresh output directory"
     );
+    let after = std::env::var("GDATB_TEXTURE_ORACLE_AFTER").ok();
+    if let Some(id) = &after {
+        ensure!(
+            oracle && lib.assets.contains_key(id),
+            "invalid resume point"
+        );
+    }
+    // A paired material run can select exactly 19 independently census-bound
+    // IDs without rerunning every base image. No partial mode exists in production.
+    let only = std::env::var("GDATB_TEXTURE_ORACLE_ONLY")
+        .ok()
+        .map(|s| s.split(',').map(str::to_owned).collect::<BTreeSet<_>>());
+    if let Some(ids) = &only {
+        ensure!(
+            oracle && ids.len() == 19 && ids.iter().all(|id| lib.assets.contains_key(id)),
+            "invalid paired control identities"
+        );
+    }
     for a in lib.assets.values().filter(|a| a.category == "texture") {
         let raw = lib.raw(a)?;
         let t = texture::parse(raw)?;
@@ -176,7 +201,10 @@ fn pinned_textures_have_identity_exact_ranges_and_dds() -> Result<()> {
         } else {
             None
         };
-        if oracle || crunch {
+        if (oracle || crunch)
+            && after.as_ref().is_none_or(|id| &a.id > id)
+            && only.as_ref().is_none_or(|ids| ids.contains(&a.id))
+        {
             let start = Instant::now();
             let (desc, bytes) = preview(&a.key, &t, data, blocks.as_deref())?;
             record["preview_us"] = json!(start.elapsed().as_micros());
@@ -191,6 +219,7 @@ fn pinned_textures_have_identity_exact_ranges_and_dds() -> Result<()> {
                     &record,
                     &bytes,
                     archive.as_deref(),
+                    matches!(t.format, 1 | 3 | 4 | 26).then_some(data),
                 )?;
             }
         }

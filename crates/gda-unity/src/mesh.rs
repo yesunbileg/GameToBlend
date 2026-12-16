@@ -37,6 +37,7 @@ pub struct MeshPrefix<'a> {
 /// Borrowed class-43 skin spans, in exact serialized order. Keeping these
 /// separate leaves the existing geometry-only API unchanged.
 pub(crate) struct SkinPrefix<'a> {
+    counts: DeformationCounts,
     pub inverse_bind_bytes: &'a [u8],
     pub bone_name_hash_bytes: &'a [u8],
     pub root_bone_name_hash: u32,
@@ -144,10 +145,20 @@ impl<'a> Reader<'a> {
             .with_context(|| format!("reading {} array", label))
     }
 
-    fn skip_fixed_array(&mut self, label: &str, elem_size: usize) -> Result<()> {
-        let _ = self.fixed_array(label, elem_size)?;
-        Ok(())
-    }
+}
+
+/// Complete prefix evidence, including descriptors the geometry decoder does not use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeformationCounts {
+    /// Blendshape vertices, shapes, channels, full weights.
+    pub morph: [usize; 4],
+    /// Bindposes, bone hashes, root hash, bounds, variable weights, blend channels.
+    pub skin: [usize; 7],
+}
+
+pub fn deformation_counts(raw: &[u8]) -> Result<DeformationCounts> {
+    let (_, skin) = parse_with_skin(raw)?;
+    Ok(skin.counts)
 }
 
 pub fn parse(raw: &[u8]) -> Result<MeshPrefix<'_>> {
@@ -192,7 +203,7 @@ pub(crate) fn parse_with_skin(raw: &[u8]) -> Result<(MeshPrefix<'_>, SkinPrefix<
     }
 
     // 3. Blendshape vertices array: each 40 bytes
-    r.skip_fixed_array("blendshape vertices", 40)?;
+    let morph_vertices = r.fixed_array("blendshape vertices", 40)?.len() / 40;
 
     // 4. Blendshape shapes array: each 12 bytes (two uint32, two bool, align)
     let shape_count = r.read_count("blendshape shapes", MAX_ARRAY_LEN)?;
@@ -211,7 +222,7 @@ pub(crate) fn parse_with_skin(raw: &[u8]) -> Result<(MeshPrefix<'_>, SkinPrefix<
     }
 
     // 6. fullWeights array: f32 (4 bytes each)
-    r.skip_fixed_array("fullWeights", 4)?;
+    let full_weights = r.fixed_array("fullWeights", 4)?.len() / 4;
 
     // 7. bindposes array: 64 bytes each
     let inverse_bind_bytes = r.fixed_array("bindposes", 64)?;
@@ -223,7 +234,7 @@ pub(crate) fn parse_with_skin(raw: &[u8]) -> Result<(MeshPrefix<'_>, SkinPrefix<
     let root_bone_name_hash = r.read_u32().context("reading rootBoneNameHash")?;
 
     // 10. bonesAABB array: 24 bytes each
-    r.skip_fixed_array("bonesAABB", 24)?;
+    let bone_bounds = r.fixed_array("bonesAABB", 24)?.len() / 24;
 
     // 11. variable bone weights array: u32 (4 bytes each)
     let variable_bone_weight_bytes = r.fixed_array("variable bone weights", 4)?;
@@ -273,6 +284,15 @@ pub(crate) fn parse_with_skin(raw: &[u8]) -> Result<(MeshPrefix<'_>, SkinPrefix<
         .context("reading vertex_data bytes")?;
     r.align4().context("aligning after vertex_data")?;
 
+    let counts = DeformationCounts {
+        morph: [morph_vertices, shape_count, channel_count, full_weights],
+        skin: [
+            inverse_bind_bytes.len() / 64, bone_name_hash_bytes.len() / 4,
+            root_bone_name_hash as usize, bone_bounds, variable_bone_weight_bytes.len() / 4,
+            channels.get(12).map_or(0, |v| v.dimension as usize),
+            channels.get(13).map_or(0, |v| v.dimension as usize)
+        ],
+    };
     // Stop before compressed mesh
     Ok((
         MeshPrefix {
@@ -287,6 +307,7 @@ pub(crate) fn parse_with_skin(raw: &[u8]) -> Result<(MeshPrefix<'_>, SkinPrefix<
             compression: flags[0],
         },
         SkinPrefix {
+            counts,
             inverse_bind_bytes,
             bone_name_hash_bytes,
             root_bone_name_hash,
@@ -462,6 +483,15 @@ mod tests {
             }
         );
         assert_eq!(parsed.vertex_data, &[10, 20, 30, 40, 50]);
+    }
+
+    #[test]
+    fn deformation_absence_requires_raw_morph_and_skin_prefix() {
+        let bytes = build_valid_prefix("source", 3, 2, &[], &[]);
+        let counts = deformation_counts(&bytes).unwrap();
+        assert_eq!(counts.morph, [0,3,0,0]);
+        assert_eq!(counts.skin, [0,0,0x1234_5678,0,0,0,0]);
+        assert!(deformation_counts(&bytes[..32]).is_err());
     }
 
     #[test]

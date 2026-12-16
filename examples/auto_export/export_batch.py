@@ -14,18 +14,23 @@ from types import SimpleNamespace
 
 import auto_export as batch
 import qa_auto_ledger as qa
-from parallel_limits import allocation, Audit
+from parallel_limits import allocation, admit_disk, Audit
 from resume import POLICY, Resume
 from adapters.blender import batch_census
-from game_direct_api import dots
+from game_direct_api import dots, static_streams
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("binary", "blender", "source", "output", "resume", "verify"):
+    for name in ("binary", "blender", "source", "output", "resume", "partial", "verify"):
         p.add_argument("--" + name, type=Path)
-    p.add_argument("--max-seconds", type=int, default=1800)
-    p.add_argument("--max-mib", type=int, default=250)
+    p.add_argument("--max-seconds", type=int)
+    p.add_argument("--max-mib", type=int)
+    p.add_argument("--compact-census", action="store_true", help="lossless private gzip streams")
+    p.add_argument("--retain-packets",action="store_true",help="keep verified native packets privately")
+    p.add_argument("--texture-report",type=Path,help="fresh checked Agent 1 census; requires --retain-packets")
+    p.add_argument("--supplemental",action="store_true",help="reviewed additional AO and NoFog witnesses")
+    p.add_argument("--supplemental-tint",action="store_true",help="also allow exact reviewed Core tint")
     p.add_argument("--max-jobs", type=int, default=100_000)
     p.add_argument("--blender-workers", type=int, choices=(1, 2, 3, 4), default=3)
     p.add_argument("--profile", choices=batch_census.PROFILES, default="all",
@@ -33,11 +38,32 @@ def parser():
     return p
 
 
-def new_run(source, output, resume):
+def options(args):
+    qa.need(not args.supplemental or args.profile == "expanded", "expanded supplemental profile required")
+    qa.need(not args.supplemental_tint or args.supplemental, "tint requires supplemental scope")
+    qa.need(not args.texture_report or args.retain_packets, "texture report requires retained packets")
+    flags = {}
+    if args.retain_packets or args.supplemental:
+        flags["retain_packets"] = True
+    if args.supplemental:
+        flags["supplemental"] = True
+    if args.supplemental_tint:
+        flags["supplemental_tint"] = True
+    return flags
+
+
+def budgets(args):
+    expanded = args.profile == "expanded"
+    mib = (8192 if expanded else 250) if args.max_mib is None else args.max_mib
+    seconds = (21600 if expanded else 1800) if args.max_seconds is None else args.max_seconds
+    return mib, seconds
+
+
+def new_run(source, output, resume, partial=None):
     source = source.resolve(strict=True)
     qa.need(source.is_dir() and output.name not in ("", ".", ".."), "invalid source/output")
     target = output.parent.resolve(strict=True) / output.name
-    for path in (source, resume):
+    for path in (source, resume, partial):
         if path is not None:
             other = qa.dirpath(path).resolve(strict=True)
             qa.need(not target.is_relative_to(other) and not other.is_relative_to(target),
@@ -116,6 +142,14 @@ def _toolchain(binary, blender):
         for child in qa.dirpath(root / name).iterdir():
             if child.suffix == ".py" and not child.name.startswith("test_"):
                 required.add(child.relative_to(root).as_posix())
+    for name in ("game_direct_api/static_packets.py", "game_direct_api/static_streams.py",
+                 "game_direct_api/static_recovery.py", "game_direct_api/static_archive.py",
+                 "game_direct_api/prefab_worker.py", "game_direct_api/scene_hierarchy.py",
+                 "game_direct_api/dots_v2.py", "game_direct_api/texture_v2.py",
+                 "game_direct_api/library_gate.py", "docs/dots-v2.json", "docs/baseline.json",
+                 "docs/texture-crunch-v1.json"):
+        if os.path.lexists(root / name):
+            required.add(name)
     inputs.extend((name, qa.fh(root / name)) for name in sorted(required))
     return sha256(batch.encode(inputs)).hexdigest()
 
@@ -128,7 +162,7 @@ def _identity(binary, blender, build):
                 toolchain_sha256=_toolchain(binary, blender))
 
 
-def _current_census(worker, root, old, profile, recipe, progress, deadline):
+def _current_census(worker, root, old, profile, recipe, progress, deadline, *, compact=False):
     pages = 0
 
     def get(endpoint, query=""):
@@ -155,7 +189,9 @@ def _current_census(worker, root, old, profile, recipe, progress, deadline):
             with tempfile.TemporaryDirectory(dir=root, prefix=".snapshot-") as temp:
                 incoming = Path(temp) / "census"
                 incoming.mkdir(mode=0o700)
-                for name in (*qa.FILE_NAMES, "summary.json"):
+                files = static_streams.names(prior)
+                qa.need(all(name.endswith(".gz")==compact for name in files[1:]),"changed storage")
+                for name in (*files,"summary.json"):
                     src = qa.file(prior / name, 1 << 30)
                     shutil.copyfile(src, incoming / name)
                     expected = pins[name] if name != "summary.json" else previous["files"]["census/summary.json"]
@@ -167,7 +203,9 @@ def _current_census(worker, root, old, profile, recipe, progress, deadline):
         except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError, OverflowError):
             pass
     target.mkdir(mode=0o700)
-    summary = batch_census.run(get, target, profile=profile)
+    summary = batch_census.run(get, target, profile=profile, compact=compact,
+                               supplemental=recipe.get("supplemental",False),
+                               supplemental_tint=recipe.get("supplemental_tint",False))
     qa.need(summary["coverage_complete"] is True, "incomplete census")
     return "fresh"
 
@@ -179,9 +217,19 @@ def process(args):
     binary = args.binary.resolve(strict=True)
     blender = args.blender.resolve(strict=True)
     old = qa.dirpath(args.resume).resolve(strict=True) if args.resume else None
+    partial = qa.dirpath(args.partial).resolve(strict=True) if args.partial else None
+    flags = options(args)
+    if flags.get("supplemental"):
+        try:
+            from adapters.blender.material_ready import verify_typed_receipt
+            if flags.get("supplemental_tint"):
+                from adapters.blender.proof_static import TINT_ID
+        except ImportError as exc:
+            raise ValueError("supplemental material verifier not installed") from exc
+    args.max_mib, args.max_seconds = budgets(args)
     qa.need(min(args.max_mib, args.max_jobs, args.max_seconds) > 0, "expected positive budgets")
     limits = allocation(args.blender_workers)
-    root = new_run(source, args.output, old)
+    root = new_run(source, args.output, old, partial)
     out = root / "batch"
     out.mkdir(mode=0o700)
     packets = out / "packets"
@@ -189,7 +237,16 @@ def process(args):
     progress = Progress(root, started)
     progress.write("index")
     deadline = started + args.max_seconds
-    recipe = _identity(binary, blender, qa.KNOWN_BUILD)
+    recipe = dict(_identity(binary, blender, qa.KNOWN_BUILD), **flags)
+    store = None
+    if recipe.get("retain_packets"):
+        from game_direct_api.static_packets import PacketStore, texture_catalog
+        if args.texture_report:
+            src = qa.file(args.texture_report,16<<20)
+            recipe["texture_census_sha256"] = qa.fh(src)
+            with src.open("rb") as incoming, (root/"texture-census.json").open("xb") as dest:
+                shutil.copyfileobj(incoming,dest,1<<20)
+        store = PacketStore(root,recipe,texture_catalog(root,recipe))
     with (out / "concurrency.jsonl").open("xb") as trace, Audit(trace, limits) as audit, \
             (root / "native.log").open("xb") as log, \
             closing(batch.NativeWorker(binary, source, packets, log, census=True)) as worker:
@@ -198,11 +255,16 @@ def process(args):
         qa.need(init == dict(status="CENSUS_READY", build=qa.KNOWN_BUILD, verified_sources=77),
                 "not the pinned offline census protocol")
         progress.write("census", pages=0)
-        mode = _current_census(worker, root, old, args.profile, recipe, progress, deadline)
+        mode = _current_census(worker, root, old, args.profile, recipe, progress, deadline,
+                               compact=args.compact_census)
+        resident = audit._rss(audit.native_pid)
+        qa.need(audit.native_pid is None or resident > 0, "cannot measure native index")
+        limits.update(admit_disk(limits,shutil.disk_usage(out).free,native_rss_bytes=resident))
         worker.finish_census()
         session = SimpleNamespace(worker=worker, output=out, audit=audit, limits=limits,
-                                  started=started, progress=progress,
-                                  cache=Resume(old / "batch" if old else None, recipe))
+                                  started=started, progress=progress, store=store,
+                                  cache=Resume(old / "batch" if old else None, recipe,
+                                               partial=partial/"batch" if partial else None))
         progress.write("planning")
         report = batch.export_all(binary, blender, source, root / "census", out, args.max_mib,
                                   args.max_jobs, args.max_seconds, args.blender_workers, session=session)
@@ -219,7 +281,8 @@ def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
     if args.verify:
-        if any((args.source, args.output, args.resume, args.binary, args.blender)):
+        if any((args.source, args.output, args.resume, args.partial, args.binary, args.blender,
+                args.supplemental,args.supplemental_tint,args.retain_packets,args.texture_report,args.compact_census)):
             p.error("--verify accepts only an existing run")
         result = verify(args.verify)
     else:

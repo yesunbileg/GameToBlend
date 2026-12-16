@@ -65,7 +65,7 @@ def worker_state(row):
 
 def assess(recipe, checks):
     """Current recipes cover object-local previews only. Never promote by flags."""
-    if recipe not in RECIPES:
+    if recipe not in RECIPES and recipe != "gdatb.static.slots.v1":
         return "HOLD", "unsupported material recipe"
     missing = [name for name in REQUIRED if checks.get(name) is not True]
     if any(name in BASIC for name in missing):
@@ -213,6 +213,12 @@ def preview(root, row):
             "worker proof digest mismatch",
         )
     proof, rgb = (document(root, folder + f) for f in ("receipt.json", "rgb.json"))
+    validate_producer(row, proof, rgb)
+    return path, proof, rgb
+
+
+def validate_producer(row, proof, rgb):
+    """Shared fresh and portable readback; typed and single-slot checks remain disjoint."""
     require(
         proof.get("schema") == "gdatb.static.receipt.v1"
         and proof.get("status") == "STATIC_PREVIEW"
@@ -225,12 +231,17 @@ def preview(root, row):
         and proof.get("material_views", 0) > 0,
         "bad preview receipt",
     )
-    for key in ("owner_id", "renderer_id", "mesh_id", "texture_id"):
+    for key in ("owner_id", "renderer_id", "mesh_id"):
         require(proof.get(key) == hex_id(row.get(key)), "wrong receipt " + key)
     hex_id(proof.get("manifest_sha256"))
     for key in ("vertices", "triangles"):
         require(type(proof.get(key)) is int and proof[key] > 0, "invalid mesh counts")
     mat = proof.get("material")
+    if row.get("typed_slots") is True:
+        from adapters.blender.material_ready import verify_typed_receipt
+
+        return verify_typed_receipt(row, proof, rgb)
+    require(proof.get("texture_id") == hex_id(row.get("texture_id")), "wrong receipt texture_id")
     require(
         isinstance(mat, dict)
         and mat.get("mapping") in RECIPES
@@ -277,4 +288,3 @@ def preview(root, row):
         and 0 <= rgb.get("max_linear_rgb_error", 1) < 1e-5,
         "wrong independent RGB proof",
     )
-    return path, proof, rgb

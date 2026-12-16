@@ -5,6 +5,14 @@ use gda_graph::{material, renderer};
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 
+#[path = "proof.rs"]
+mod proof;
+pub(crate) use proof::static_proof;
+#[path = "prefab.rs"]
+mod prefab;
+pub(in crate::backend) use prefab::checked_prefab;
+pub(crate) use prefab::prefab_proof;
+
 const MAX_DEPTH: usize = 256;
 const MAX_LEVELS: usize = 128;
 type Ptr = (i32, i64);
@@ -505,7 +513,7 @@ fn scene_rows(lib: &Library, index: usize, with_uv1: bool, w: &mut impl Write) -
                 candidates += 1;
             }
             // No fabricated stable Transform key if the component is absent.
-            let row = json!({
+            let mut row = json!({
                 "schema":if t.is_some() {"gdatb.scene.v1"} else {"gdatb.scene_missing.v1"},
                 "game_id":GAME,"build_id":lib.build,"scene_id":scene_id,
                 "source_sha256":f.sha,"member":member,"offset":offset,"path_id":owner.to_string(),
@@ -518,6 +526,9 @@ fn scene_rows(lib: &Library, index: usize, with_uv1: bool, w: &mut impl Write) -
                 "material_ids":mids,"material_path_ids":paths,"material_file_ids":files,"shader_sha256":shader_hashes,
                 "flags":flags,"runtime_verified":false
             });
+            if with_uv1 {
+                row["renderer_sha256"] = json!(sha256_bytes(body(f, rid, class)?));
+            }
             write_row(w, &row)?;
         }
     }

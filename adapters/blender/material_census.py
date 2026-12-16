@@ -15,6 +15,7 @@ from game_direct_api import dots
 from .proof_static import (
     AO_BASE, AO_GLOW, AO_RECIPES, AO_SHADER, CORE_MATERIAL, CORE_SHADER, EMISSION_PROPERTY, _CORE_KEYWORDS, _WZ_DIFFUSE,
     NOFOG_MATERIAL, NOFOG_SHADER, _NOFOG_KEYWORDS,
+    TINT_MATERIAL, TINT_MAIN, TINT_COLOR, TINT_STRENGTH,
     _digest, _number, _pointer, _require, _stable_id, _unique,
 )
 
@@ -30,6 +31,7 @@ def inspect_rule(shader_sha, material_sha, metadata, textures):
     This examines metadata, NOT the geometry, texture payloads or a rendered
     result. No selection by shader name, filenames or presence of stored colors.
     """
+    tinted = shader_sha == CORE_SHADER and material_sha == TINT_MATERIAL
     nofog = shader_sha == NOFOG_SHADER
     ao = shader_sha == AO_SHADER
     if ao:
@@ -41,7 +43,7 @@ def inspect_rule(shader_sha, material_sha, metadata, textures):
             return None, "unreviewed_nofog_material"
         core = True
     elif shader_sha == CORE_SHADER:
-        if material_sha != CORE_MATERIAL:
+        if material_sha != CORE_MATERIAL and not tinted:
             return None, "unreviewed_core_material"
         core = True
     elif shader_sha == _WZ_DIFFUSE:
@@ -58,8 +60,9 @@ def inspect_rule(shader_sha, material_sha, metadata, textures):
     keys = {"_MainTex"}
     if core:
         keys.add(EMISSION_PROPERTY)
-        if (metadata["colors"].get("_EmisColor") != [1, 1, 1, 1]
-                or metadata["floats"].get("_EmissiveIntensity") != (1.0 if ao else 6.0 if nofog else 1.7999999523162842)):
+        strength = TINT_STRENGTH if tinted else 1.0 if ao else 6.0 if nofog else 1.7999999523162842
+        if (metadata["colors"].get("_EmisColor") != (TINT_COLOR if tinted else [1, 1, 1, 1])
+                or metadata["floats"].get("_EmissiveIntensity") != strength):
             return None, "unreviewed_emission"
     bound = {t["property"]: t["texture_id"] for t in textures if t["texture_id"] is not None}
     coords = {"_texcoord"}
@@ -81,6 +84,10 @@ def inspect_rule(shader_sha, material_sha, metadata, textures):
         return None, "unreviewed_texture_source"
     if ao:
         return "wzcorewar-ao-v1", "metadata_only"
+    if tinted:
+        if bound != {"_MainTex": TINT_MAIN, EMISSION_PROPERTY: AO_GLOW}:
+            return None, "unsupported_tinted_map"
+        return "wzcorewar-tint-v2", "metadata_only"
     if nofog:
         return "wzcorewar-nofog-v1", "metadata_only"
     return ("wzcorewar-forward-v1" if core else "wzdiffuse-v1"), "metadata_only"

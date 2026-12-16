@@ -19,6 +19,7 @@ from mathutils import Matrix, Vector
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from preview_mesh import build_geometry, parse_obj
 import preview_material
+import prefab_root
 from proof_static import SLOT_PROFILE, check_packet
 from verify_geometry import require, verify_geometry
 
@@ -30,6 +31,8 @@ def digest(path):
 
 def identity_keys(manifest):
     keys = ("game", "build", "owner_id", "renderer_id", "mesh_id")
+    if manifest.get("source_scope") == "prefab":
+        keys = (*keys, "source_scope")
     if manifest.get("profile") == SLOT_PROFILE:
         return (*keys, "material_ids", "texture_ids")
     keys = (*keys, "texture_id")
@@ -90,8 +93,11 @@ def validate(packet, root, packet_sha, geometry, append_source=None):
     require(len(bpy.data.scenes) == len(scene.objects) == len(bpy.data.objects)
             == len(bpy.data.meshes) == 1, "one mesh")
     obj = scene.objects[0]
+    prefab = packet["manifest"].get("source_scope") == "prefab"
+    if prefab:
+        prefab_root.verify(obj, prefab_root.source(packet["selection"]), geometry[0])
     require(obj.type == "MESH" and obj.parent is None and not obj.constraints and not obj.modifiers
-            and not obj.data.shape_keys and obj.matrix_world == Matrix.Identity(4), "static local mesh")
+            and not obj.data.shape_keys and (prefab or obj.matrix_world == Matrix.Identity(4)), "static local mesh")
     require(not obj.hide_render and not obj.hide_viewport and obj.display_type == "TEXTURED"
             and obj.visible_get(), "visible mesh")
     for layer in scene.view_layers:
@@ -125,6 +131,8 @@ def export(root, dst, packet, packet_sha, geometry):
     preview_material.apply(obj, packet["manifest"], root)
     for key, value in tags(packet["manifest"], packet_sha).items():
         obj[key] = value
+    if packet["manifest"].get("source_scope") == "prefab":
+        prefab_root.apply(obj, prefab_root.source(packet["selection"]))
     bpy.context.view_layer.objects.active = obj
     obj.select_set(True)
     bpy.context.view_layer.update()
@@ -172,6 +180,10 @@ def verify(root, asset, receipt, packet, packet_sha, geometry):
     elif "emission" in manifest:
         report["scope"] = ("One local mesh with UV0, packed base color and RGB emission. "
                            "No placement, lighting, runtime or shader parity claim.")
+    if manifest.get("source_scope") == "prefab":
+        report["prefab_root"] = prefab_root.verify(
+            bpy.context.scene.objects[0], prefab_root.source(packet["selection"]), geometry[0])
+        report["scope"] = "One isolated prefab, source root, local mesh, UV0 and diffuse inputs only."
     encoded = json.dumps(report, indent=2, allow_nan=False) + "\n"
     with receipt.open("x", encoding="utf-8") as file:
         file.write(encoded)

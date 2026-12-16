@@ -21,6 +21,8 @@ def main(argv=None):
     creator.add_argument("--blender", type=Path)
     creator.add_argument("--workers", type=int, choices=range(1, 5), default=3)
     creator.add_argument("--resume", action="store_true")
+    creator.add_argument("--complete", action="store_true",
+                         help="discover source-backed assets and verify an isolated library")
     creator.add_argument("--max-jobs", type=int)
     creator.add_argument("--scene-report", type=Path, action="append", default=[],
                          help="include a reviewed partial scene (repeatable)")
@@ -68,7 +70,7 @@ def main(argv=None):
             result = build(args.source, args.output, binary=args.binary, blender=args.blender,
                            workers=args.workers, resume=args.resume,
                            max_jobs=args.max_jobs, profile=args.profile,
-                           scene_reports=args.scene_report, rig_reports=args.rig_report)
+                           scene_reports=args.scene_report, rig_reports=args.rig_report, complete=args.complete)
             status = 2 if result.get("variants", {}).get("FAILED") else 0
         elif args.command == "library-check":
             from .library import audit

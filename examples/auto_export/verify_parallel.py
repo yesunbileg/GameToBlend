@@ -78,8 +78,16 @@ def verify_runtime_limits(a,observed,events):
               "sampled_aggregate_rss_limit_bytes","sampled_child_rss_limit_bytes","rss_poll_interval_ms",
               "rss_samples","sampled_peak_rss_bytes","resource_limit_kills"):
         need(nat(a[k],1<<54),"missing or noninteger recorded runtime limit "+k)
+    reserve = 2048
+    capacity = 4
+    if "disk_free_at_admission" in a or "native_rss_at_admission" in a:
+        need(nat(a.get("disk_free_at_admission"),1<<60) and nat(a.get("native_rss_at_admission"),1<<60),
+             "incomplete resident index or storage observation")
+        reserve = max(reserve,(a["native_rss_at_admission"]+mib-1)//mib)
+        capacity = (a["disk_free_at_admission"] - 512*mib)//(128*mib)
     need(a["verified_native_indexes"]==1 and 0<a["peak_pending_items"]<=a["workers_effective"] and
-         a["workers_effective"]==min(a["workers_requested"],a["affinity_cpus"],(a["available_mib_at_start"]-2048)//768),
+         a["workers_effective"]==min(a["workers_requested"],a["affinity_cpus"],capacity,
+                                       (a["available_mib_at_start"]-reserve)//768),
          "pending/native/CPU-affinity/resource admission ceiling")
     need(a["max_packet_bytes"]==a["blender_file_limit_bytes"]==64*mib and a["blender_as_limit_bytes"]==4096*mib
          and a["disk_reserve_bytes"]==(512+128*a["workers_effective"])*mib and a["rss_poll_interval_ms"]==50 and
@@ -182,8 +190,10 @@ def semantic_receipt(path,q):
     # Blender saves need not be byte-identical. The sealed custody cross-checks
     # each artifact/receipt earlier. Compare same paths + actual graph evidence.
     return (
-        {k:r[k] for k in ("build","owner_id","renderer_id","mesh_id","texture_id","vertices","triangles","material","checks","manifest_sha256")},
-        {k:c[k] for k in ("sampling","tint","uv_centroids","chromatic","backface_culled","emission") if k in c},
+        {k:r[k] for k in ("build","owner_id","renderer_id","mesh_id","texture_id","texture_ids",
+                         "material_ids","emission_texture_id","vertices","triangles","material","checks",
+                         "manifest_sha256","source_scope","prefab_root") if k in r},
+        {k:c[k] for k in ("sampling","tint","uv_centroids","chromatic","backface_culled","emission","slots") if k in c},
         c["max_linear_rgb_error"],
     )
 
@@ -199,6 +209,10 @@ def compare(path0,rows0,path1,rows1):
             continue
         need(all(base[k]==alt[k] for k in ("native_manifest_sha256","packed_texture_sha256","vertices","triangles")),
              "parallel changed exact native inputs or geometry")
+        need(all(base.get(k)==alt.get(k) for k in ("dependency_sha256","shader_sha256","shader_id","slot",
+                 "typed_slots","cohort","supplemental_tint","ao_texture_id","emission_texture_id",
+                 "packed_emission_sha256","packed_ao_sha256","texture_roles")),
+             "parallel changed source recipe or packed roles")
         pa,ca,ea=semantic_receipt(path0,base);pb,cb,eb=semantic_receipt(path1,alt)
         need(pa==pb and ca==cb,"parallel changed actual material, color or verified geometry semantics")
         bits+=base["artifact_sha256"]==alt["artifact_sha256"]

@@ -38,6 +38,13 @@ def fingerprint(mesh):
             check(all(map(math.isfinite, values)), "nonfinite geometry")
         source.update(len(values).to_bytes(8, "little"))
         source.update(values)
+    if "UV1" in mesh.uv_layers:
+        layer = mesh.uv_layers["UV1"].data
+        values = array("f", [0]) * (2 * len(layer))
+        layer.foreach_get("uv", values)
+        check(all(map(math.isfinite, values)), "nonfinite UV1")
+        source.update(b"UV1")
+        source.update(values)
     return source.hexdigest()
 
 
@@ -167,6 +174,8 @@ def inspect_material(obj, proof, append_source):
 def inspect(request, append_source=None):
     bpy.context.view_layer.update()
     proof = request["proof"]
+    typed = proof["material"]["mapping"] == "gdatb.static.slots.v1"
+    prefab = proof.get("source_scope") == "prefab"
     scene = bpy.context.scene
     check(
         len(bpy.data.scenes)
@@ -175,13 +184,14 @@ def inspect(request, append_source=None):
         == len(bpy.data.meshes)
         == len(bpy.data.materials)
         == 1
-        and len(bpy.data.images) == (2 if "emission" in proof["material"] else 1),
+        and len(bpy.data.images)
+        == (len(proof["texture_ids"]) if typed else 2 if "emission" in proof["material"] else 1),
         "unexpected datablocks",
     )
     obj = scene.objects[0]
     check(
         obj.type == "MESH"
-        and obj.matrix_world == Matrix.Identity(4)
+        and (prefab or obj.matrix_world == Matrix.Identity(4))
         and not obj.parent
         and not obj.modifiers
         and not obj.constraints
@@ -209,7 +219,28 @@ def inspect(request, append_source=None):
         and all(Path(lib.filepath).resolve() in allowed for lib in bpy.data.libraries),
         "external dependency",
     )
-    check(obj.get("gda_state") == "STATIC_PREVIEW", "unreviewed scope")
+    marked = "file" in request
+    ready = marked and "READY" in request["tags"]
+    scope = request.get("scope")
+    check(obj.get("gda_state") == ("STATIC_READY" if ready else "STATIC_PREVIEW"), "unreviewed scope")
+    if prefab:
+        from prefab_root import verify as verify_root
+
+        verify_root(obj, proof["prefab_root"]["source"])
+    if typed:
+        for field in ("material_ids", "texture_ids"):
+            check(json.loads(obj["gdatb_" + field]) == proof[field], "wrong ordered " + field)
+    if ready:
+        check(
+            scope and prefab and not scope["material"]["blockers"] and not scope["hierarchy"]["blockers"],
+            "incomplete READY scope",
+        )
+    if scope and marked:
+        check(
+            obj.get("gdatb_scope_binding") == scope["binding"] == request["expected"]["scope_binding"]
+            and request["expected"]["source_mesh_sha256"] == scope["packet_files"]["mesh.obj"],
+            "copied source scope or mesh",
+        )
     for key in (
         "game",
         "build",
@@ -230,7 +261,16 @@ def inspect(request, append_source=None):
         and mesh.uv_layers.active.active_render,
         "wrong topology or UV",
     )
-    image = inspect_material(obj, proof, append_source)
+    if typed:
+        from material_ready import inspect_typed_object
+
+        image = inspect_typed_object(obj, proof, append_source)
+    else:
+        image = inspect_material(obj, proof, append_source)
+    if scope and not scope["material"]["blockers"]:
+        from material_ready import verify_diffuse_object
+
+        verify_diffuse_object(obj, scope["material"], append_source)
     return obj, image, fingerprint(mesh)
 
 
@@ -331,6 +371,33 @@ def mark(request):
     )
     obj, image, geo = inspect(request)
     verify_views()
+    binding = {}
+    if request.get("scope"):
+        from preview_static import check_packet, parse_obj, validate
+
+        root = Path(request["packet"])
+        packet = check_packet(root)
+        scope = request["scope"]
+        check(
+            digest(root / "manifest.json") == proof["manifest_sha256"]
+            and packet["manifest"]["files"] == scope["packet_files"],
+            "wrong original packet",
+        )
+        mesh_sha = scope["packet_files"]["mesh.obj"]
+        geometry = parse_obj(root / "mesh.obj", mesh_sha)
+        validate(packet, root, proof["manifest_sha256"], geometry)
+        obj["gdatb_scope_binding"] = scope["binding"]
+        binding = dict(scope_binding=scope["binding"], source_mesh_sha256=mesh_sha)
+        if "READY" in request["tags"]:
+            check(
+                proof.get("source_scope") == "prefab"
+                and not scope["material"]["blockers"]
+                and not scope["hierarchy"]["blockers"],
+                "unverified root",
+            )
+            obj["gda_state"] = "STATIC_READY"
+    else:
+        check("READY" not in request["tags"], "unexpected READY")
     obj.name = request["name"]
     obj["gdatb_variant_id"] = request["variant_id"]
     obj.asset_mark()
@@ -338,7 +405,8 @@ def mark(request):
     obj.asset_data.description = request["description"]
     for entry in request["tags"]:
         obj.asset_data.tags.new(entry)
-    thumbnail(obj, image, proof["material"]["tint"])
+    mat = proof["material"]
+    thumbnail(obj, image, (mat["slots"][0] if "slots" in mat else mat)["tint"])
     icon_hash, visible = metadata(obj, request)
     # As in the worm pilot, Blender also persists inactive UI preferences.
     # Replace the old path bytes before assigning the short portable path.
@@ -357,7 +425,11 @@ def mark(request):
     )
     check(digest(source) == proof["sha256"], "source changed")
     return dict(
-        sha256=digest(target), geometry_sha256=geo, icon_sha256=icon_hash, visible_preview_pixels=visible
+        sha256=digest(target),
+        geometry_sha256=geo,
+        icon_sha256=icon_hash,
+        visible_preview_pixels=visible,
+        **binding,
     )
 
 
@@ -624,8 +696,13 @@ def collection_data(request, appended):
         "missing or external image",
     )
     if request["category"] == "Maps":
+        no_unbound_actions = not bpy.data.actions and not bpy.data.armatures
+        if "exchange" in proof:
+            from scene_rig import verify_map_actions
+
+            no_unbound_actions = verify_map_actions(proof, col)
         check(
-            not bpy.data.actions
+            no_unbound_actions
             and len(meshes) == proof["placed"]
             and all(
                 col.get("gdatb_" + key) == proof[key]
@@ -661,11 +738,35 @@ def collection_data(request, appended):
             and col["build_id"] == proof["build_id"]
             and not col["runtime_verified"]
             and col["status"] == "PREVIEW"
-            and len(bpy.data.armatures) == len(bpy.data.actions) == 1
-            and bpy.data.actions[0]["source_clip"] == proof["source_take"]
-            and bpy.data.actions[0].is_editable,
+            and len(bpy.data.armatures) == 1
+            and len(bpy.data.actions) == len(proof.get("action_assets", [None]))
+            and all(a.is_editable for a in bpy.data.actions)
+            and proof["source_take"] in {a["source_clip"] for a in bpy.data.actions},
             "wrong rig or clip",
         )
+        if "exchange" in proof:
+            actions = {a["source_clip"]: a for a in bpy.data.actions}
+            check(
+                set(actions) == set(proof["direct_ids"]["clip"])
+                and len(actions) == len(bpy.data.actions),
+                "changed Action set",
+            )
+            for doc in proof["action_assets"]:
+                a = actions[doc["source_clip"]]
+                check(
+                    a.name == doc["name"]
+                    and a.asset_data
+                    and a["stop_seconds"] == doc["stop"]
+                    and a["source_fps"] == doc["fps"]
+                    and a.asset_data.catalog_id == doc["catalog_id"]
+                    and sorted(t.name for t in a.asset_data.tags)
+                    == doc["tags"]
+                    == ["Animations", "PREVIEW"]
+                    and len(a.layers) == 1
+                    and len(a.layers[0].strips) == 1
+                    and len(a.slots) > 0,
+                    "wrong editable Action identity or asset metadata",
+                )
         rig_materials(meshes, proof["checks"]["reopen"]["material_proof"])
         dependencies = proof["dependencies"]
         packed = {i["source_id"]: sha256(i.packed_file.data).hexdigest() for i in bpy.data.images}
@@ -733,6 +834,73 @@ def verify_collection(request):
     )
 
 
+def challenge(jobs):
+    path = Path(jobs).parent / "isolation.json"
+    if not path.exists():
+        return None
+    payload = json.loads(path.read_bytes())
+    check(
+        payload["driver_sha256"] == digest(Path(__file__))
+        and os.readlink("/proc/self/ns/mnt") != payload["namespace"],
+        "mount isolation missing",
+    )
+    targets = payload["targets"]
+    check(sorted(targets) == ["cache", "review", "source", "stage"], "missing isolation probes")
+    for forbidden in targets.values():
+        try:
+            with open(forbidden, "rb") as f:
+                f.read(1)
+        except (FileNotFoundError, PermissionError):
+            continue
+        raise ValueError("unexpected access to private input")
+    return dict(
+        driver_sha256=payload["driver_sha256"], mount_namespace_changed=True, denied=sorted(targets)
+    )
+
+
+def saved_edit(job):
+    """Persist a change to the appended copy only, reopen and read it back."""
+    original = Path(job["file"])
+    original_sha = digest(original)
+    mesh = bpy.data.meshes[0]
+    check(mesh.is_editable and not mesh.library and len(mesh.vertices), "cannot edit geometry")
+    name = mesh.name
+    vertex = mesh.vertices[0]
+    changed = 1.0 if vertex.co.x != 1.0 else 0.0
+    vertex.co.x = changed
+    mesh.update()
+
+    def packed():
+        return sorted(
+            sha256(i.packed_file.data).hexdigest()
+            for i in bpy.data.images
+            if i.source == "FILE" and i.packed_file
+        )
+
+    before = packed()
+    check(before, "no packed inputs in appended copy")
+    with tempfile.TemporaryDirectory() as tmp:
+        local = Path(tmp) / "edited.blend"
+        check(
+            "FINISHED"
+            in bpy.ops.wm.save_as_mainfile(filepath=str(local), compress=False, relative_remap=False),
+            "failed to save edited copy",
+        )
+        check(
+            "FINISHED" in bpy.ops.wm.open_mainfile(filepath=str(local), load_ui=True, use_scripts=False),
+            "failed to reopen edited copy",
+        )
+        check(
+            bpy.data.meshes[name].vertices[0].co.x == changed
+            and not bpy.data.libraries
+            and not bpy.data.texts
+            and packed() == before
+            and digest(original) == original_sha,
+            "edit persistence or link check failed",
+        )
+    return True
+
+
 def main():
     pos = sys.argv.index("--")
     args = sys.argv[:pos]
@@ -745,11 +913,17 @@ def main():
         "scripts must be off",
     )
     mode, jobs, output = sys.argv[pos + 1 :]
+    mount = challenge(jobs)
     fn = {"mark": mark, "verify": verify, "collection": verify_collection}[mode]
     with Path(output).open("x") as reports:
         for job in json.loads(Path(jobs).read_bytes()):
             try:
                 result = fn(job)
+                if mount is not None:
+                    check(mode in ("verify", "collection"), "unexpected isolated pass")
+                    result["isolation"] = dict(mount, edit_saved_reopened=saved_edit(job))
+                    if mode == "collection":
+                        result["source_and_staging_hidden"] = True
             except (
                 OSError,
                 RuntimeError,

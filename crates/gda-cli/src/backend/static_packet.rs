@@ -116,10 +116,17 @@ fn texture_png(lib: &Library, id: &str) -> Result<(Value, Vec<u8>)> {
         "unsupported RGB texture"
     );
     let payload = lib.payload(tex)?;
-    let rgba = decode::texture_rgba(&t, payload)?;
-    let png = crate::convert_preview::png_bytes(t.width, t.height, rgba)?;
+    let digest = sha256_bytes(payload);
+    let png = if let Some(bytes) = super::texture_v2::cached_png(id, &digest) {
+        // The cache cannot supply role/color metadata.
+        decode::texture_layout(&t, payload)?;
+        bytes
+    } else {
+        let rgba = decode::texture_rgba(&t, payload)?;
+        crate::convert_preview::png_bytes(t.width, t.height, rgba)?
+    };
     let info = json!({"width":t.width,"height":t.height,"format":t.format,"color_space":t.color_space,
-        "source":lib.files[tex.member].identity.source,"payload_sha256":sha256_bytes(payload)});
+        "source":lib.files[tex.member].identity.source,"payload_sha256":digest});
     Ok((info, png))
 }
 
@@ -127,13 +134,15 @@ fn rgb_format(format: i32) -> bool {
     matches!(format, 3 | 4 | 10 | 12 | 25)
 }
 
-fn selection_checks(s: &Value, renderer: &str) -> Result<()> {
+fn selection_checks(s: &Value, renderer: &str, scope: &str) -> Result<()> {
     let owner = &s["root"]["id"];
     let render = one_node(s, 23)?;
     let transform = one_node(s, 4)?;
     ensure!(
-        s["root"]["type"] == "instance" && render["id"] == renderer,
-        "not the requested scene MeshRenderer"
+        matches!(scope, "instance" | "prefab")
+            && s["root"]["type"] == scope
+            && render["id"] == renderer,
+        "not the requested source MeshRenderer"
     );
     edge(s, owner, "m_Component", &render["id"])?;
     edge(s, owner, "m_Component", &transform["id"])?;
@@ -191,14 +200,85 @@ pub(super) fn prepare(lib: &Library, owner: &str, renderer: &str) -> Result<Pack
     prepare_profile(lib, owner, renderer, false)
 }
 
-fn prepare_profile(lib: &Library, owner: &str, renderer: &str, typed: bool) -> Result<Packet> {
+pub(super) fn prepare_profile(
+    lib: &Library,
+    owner: &str,
+    renderer: &str,
+    typed: bool,
+) -> Result<Packet> {
     ensure!(
         valid_sha(owner) && valid_sha(renderer),
         "expected exact owner and renderer IDs"
     );
     let placement = lib.instances.get(owner).context("unknown scene instance")?;
-    let selection = lib.selection(placement)?;
-    selection_checks(&selection, renderer)?;
+    prepare_selection(lib, placement, renderer, typed)
+}
+
+pub(crate) fn export_prefab(
+    root: &Path,
+    owner: &str,
+    renderer: &str,
+    dir: &Path,
+    typed: bool,
+) -> Result<Value> {
+    ensure!(
+        valid_sha(owner) && valid_sha(renderer),
+        "expected exact prefab IDs"
+    );
+    let root = root.canonicalize()?;
+    let out = destination(&root, dir)?;
+    let lib = Library::open(&root)?;
+    let placement = super::scene::checked_prefab(&lib, owner, renderer)?;
+    prepare_selection(&lib, placement, renderer, typed)?.publish(&out)
+}
+
+fn prepare_selection(
+    lib: &Library,
+    placement: &super::Asset,
+    renderer: &str,
+    typed: bool,
+) -> Result<Packet> {
+    let owner = placement.id.as_str();
+    let mut selection = lib.selection(placement)?;
+    if placement.category == "prefab" {
+        // Generic prefab selections keep all children and omit instance-only
+        // initial_hierarchy. Read the raw Transform again: never omit children
+        // to manufacture a leaf or silently set active_in_hierarchy to true.
+        let node = one_node(&selection, 4)?;
+        let pid: i64 = node["path_id"]
+            .as_str()
+            .context("prefab transform")?
+            .parse()?;
+        let member = &lib.files[placement.member];
+        let object = member.object(pid).context("prefab transform absent")?;
+        ensure!(
+            object.class_id == 4
+                && node["member"] == member.identity.container
+                && node["source_sha256"] == member.sha,
+            "foreign prefab transform"
+        );
+        let t = gda_graph::transform::parse(gda_unity::raw::slice(
+            &member.data,
+            object.offset,
+            object.size,
+        )?)?;
+        ensure!(
+            t["father"] == json!({"file_id":0,"path_id":0})
+                && t["children"] == json!([])
+                && t["game_object"] == json!({"file_id":0,"path_id":placement.key.id()}),
+            "expected isolated prefab root"
+        );
+        let initial = lib.ancestors(placement.member, &t)?;
+        ensure!(initial["parents"] == json!([]), "unexpected prefab parent");
+        let transform = selection["objects"]
+            .as_array_mut()
+            .context("missing objects")?
+            .iter_mut()
+            .find(|v| v["class_id"] == 4)
+            .context("missing prefab transform")?;
+        transform["initial_hierarchy"] = initial;
+    }
+    selection_checks(&selection, renderer, placement.category)?;
     let authored =
         authored_slots(&selection, GAME, &lib.build, renderer).map_err(anyhow::Error::msg)?;
     let slots = authored["slots"].as_array().context("no slots")?;
@@ -257,6 +337,9 @@ fn prepare_profile(lib: &Library, owner: &str, renderer: &str, typed: bool) -> R
         "texture":texture,
         "files":{}
     });
+    if placement.category == "prefab" {
+        manifest["source_scope"] = json!("prefab");
+    }
     let selection = serde_json::to_vec(&selection)?;
     let authored = serde_json::to_vec(&authored)?;
     let mut files = vec![
@@ -321,6 +404,22 @@ impl Packet {
 mod tests {
     use super::ordered::{reviewed_roles, sampler, DIFFUSE_SHADER, NOFOG_MATERIAL, NOFOG_SHADER};
     use super::*;
+
+    #[test]
+    fn prefab_selector_rejects_bad_ids_and_wrong_scope() {
+        let missing = Path::new("no-source");
+        for typed in [true, false] {
+            assert!(export_prefab(missing, "display", "display", missing, typed)
+                .unwrap_err()
+                .to_string()
+                .contains("expected exact prefab IDs"));
+        }
+        let roots = json!({"root":{"type":"instance"},"objects":[{"class_id":23,"id":"r"},{"class_id":4,"id":"t"}]});
+        assert!(selection_checks(&roots, "r", "prefab")
+            .unwrap_err()
+            .to_string()
+            .contains("requested source"));
+    }
 
     #[test]
     fn emission_requires_both_distinct_maps_in_the_reviewed_material() {

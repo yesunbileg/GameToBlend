@@ -108,6 +108,154 @@ def tracks(clip):
     require(cursor == n, "unbound channel")
 
 
+def collection_label(row):
+    """Display an authored label and stable disambiguator. Never join by label."""
+    if row["profile"] in PROFILES:
+        return row["profile"] + " | Local Action"
+    name = row["nodes"][0]["name"].encode()[:40].decode(errors="ignore").strip()
+    return (name or "Actor") + " | " + row["renderer_id"][:12]
+
+
+def standalone_origin(profile, scene, root):
+    """Exact user-reversible split for standalone actors taken from maps.
+
+    Source local TRS remains on the root. A separate negative Delta Location
+    cancels its constant map translation only for the new isolated collections.
+    Scene builders retain the source parent chain, without a split.
+    """
+    if not scene or profile in PROFILES:
+        return [0.0, 0.0, 0.0]
+    x, y, z = root["position"]
+    return [x, z, y]
+
+
+def active_controls(points, index, count):
+    """Blender separates coincident outward handle times on update; check all
+    values and every operative time at native editable float32 precision."""
+    (x, y), (lx, ly), (rx, ry) = points
+    values = (x, y, lx if index else x, ly, rx if index + 1 < count else x, ry)
+    return struct.unpack("<6f", struct.pack("<6f", *values))
+
+
+def validate_clock(clip):
+    rate, stop = clip["sample_rate"], clip["stop"]
+    require(
+        type(rate) in (float, int)
+        and type(stop) in (float, int)
+        and 0 < rate <= 240
+        and clip["start"] == 0
+        and 0 < stop * rate <= 100_000,
+        "unsupported local clock",
+    )
+    times = [i / (rate * 2) for i in range(math.floor(stop * rate * 2) + 1)]
+    if times[-1] != stop:
+        times.append(stop)
+    require(times == clip["times"], "missing half-frame or source endpoint")
+
+
+def take_set(row):
+    return [row["clip"], *row.get("additional_clips", [])]
+
+
+def select_take(objects, source_clip):
+    """Switch a collection's NLA tracks only after proving all target slots."""
+    tracks, selected = [], []
+    for obj in objects:
+        if not obj.animation_data:
+            continue
+        for track in obj.animation_data.nla_tracks:
+            require(len(track.strips) == 1, "unexpected NLA track")
+            strip = track.strips[0]
+            require(strip.action and strip.action.get("source_clip"), "unknown NLA source")
+            active = strip.action["source_clip"] == source_clip
+            if active:
+                selected.append(strip)
+            tracks.append((track, active))
+    require(selected, "take not present in this collection")
+    action = selected[0].action
+    require(
+        all(s.action == action for s in selected)
+        and len(selected) == len(action.slots)
+        and {s.action_slot.handle for s in selected} == {slot.handle for slot in action.slots},
+        "incomplete or ambiguous Action slots",
+    )
+    for track, active in tracks:
+        track.mute = not active
+    return action
+
+
+def validate_take_set(row):
+    """Every distinct effective clip once, with every original occurrence."""
+    seen = set()
+    table = row["clip_ids"]
+    pairs = [(c["source"]["id"], c["controller_positions"]) for c in take_set(row)]
+    for held in row["held_clips"]:
+        require(held["reason"], "missing reason")
+        pairs.append((held["clip_id"], held["positions"]))
+    for key, positions in pairs:
+        require(
+            key not in seen
+            and positions
+            and all(type(i) is int for i in positions)
+            and positions == [i for i, v in enumerate(table) if v == key],
+            "incorrect controller position",
+        )
+        seen.add(key)
+    require(seen == set(table), "missing effective controller entry")
+
+
+def scalar_samples(clip):
+    """Native cubic coefficients in seconds. Last key is held, not extrapolated."""
+    n = clip["opaque_count"]
+    constants = clip["constants"]
+    require(n == 0 or (n == 7 and constants[-7:] == [0] * 6 + [1]), "nonidentity Animator tail")
+    constants = constants[: len(constants) - n]
+    lanes = [s["keys"] for s in clip["streamed"]]
+    cursors = [0] * len(lanes)
+    for t in clip["times"]:
+        result = []
+        for i, lane in enumerate(lanes):
+            k = cursors[i]
+            while k + 1 < len(lane) and lane[k + 1][0] <= t:
+                k += 1
+            cursors[i] = k
+            start, a, b, c, v = lane[k]
+            d = t - start if k + 1 < len(lane) else 0.0
+            result.append(((a * d + b) * d + c) * d + v)
+        result.extend(constants)
+        yield result
+
+
+def validate_motion(row, nodes, clip):
+    import zlib
+
+    validate_clock(clip)
+    require(
+        clip["sample_rate"] == row["clip"]["sample_rate"]
+        and clip["loop_replayed"] is False
+        and clip["opaque_count"] in (0, 7)
+        and clip["source"]["class_id"] == 74
+        and clip["dense"]["curves"] == 0,
+        "unsupported local take",
+    )
+    base = nodes[row["animator_transform_id"]]["path"] + "/"
+    relative = {}
+    for node in nodes.values():
+        if node["path"].startswith(base):
+            crc = zlib.crc32(node["path"][len(base) :].encode())
+            relative.setdefault(crc, []).append(node["id"])
+    require(
+        all(b["crc32"] and relative.get(b["crc32"]) == [b["node"]] for b in clip["bindings"])
+        and set(row["joint_ids"]) <= {b["node"] for b in clip["bindings"]},
+        "unresolved or ambiguous clip binding",
+    )
+    require(len(list(tracks(clip))) > 0, "missing tracks")
+    if clip["samples"]:
+        require(len(clip["samples"]) == len(clip["times"]), "missing native sample")
+    if clip["opaque_count"]:
+        require(clip["constants"][-7:] == [0] * 6 + [1], "nonidentity Animator constants")
+
+
 def check(row):
     dots.validate(row, BUILD)
     require(
@@ -119,9 +267,22 @@ def check(row):
         "wrong scope",
     )
     clip = row["clip"]
+    legacy = row["profile"] in PROFILES
     require(
-        PROFILES.get(row["profile"]) == row["renderer_id"] == row["renderer"]["id"],
-        "not a reviewed renderer",
+        row["renderer_id"] == row["renderer"]["id"]
+        and row["renderer"]["class_id"] == 137
+        and (
+            PROFILES[row["profile"]] == row["renderer_id"]
+            if legacy
+            else (
+                "additional_clips" in row
+                and row["renderer_id"] not in PROFILES.values()
+                and row["profile"] == "actor-" + row["renderer_id"][:24]
+                and row["animator_transform_id"] == row["placement_root"]["id"]
+                and row["animator_owner_id"] == row["root"]["id"]
+            )
+        ),
+        "invalid renderer or actor scope",
     )
     nodes = hierarchy(row["nodes"])
     joints = row["joint_ids"]
@@ -132,13 +293,23 @@ def check(row):
         "joint or owner mismatch",
     )
     require(
-        clip["sample_rate"] == 30
+        (clip["sample_rate"] == 30 if legacy else clip["sample_rate"] % 1 == 0)
         and clip["start"] == 0
         and clip["stop"] > 0
         and clip["loop_replayed"] is False
-        and clip["opaque_count"] == (7 if row["profile"] == "worm" else 0),
+        and (not legacy or clip["opaque_count"] == (7 if row["profile"] == "worm" else 0)),
         "unsupported clip",
     )
+    for take in take_set(row):
+        validate_motion(row, nodes, take)
+    if "additional_clips" in row:
+        validate_take_set(row)
+        require(
+            row["placement_root"]["id"] == row["nodes"][0]["id"]
+            and row["root"]["id"] == row["nodes"][0]["owner_id"]
+            and row["renderer_owner"]["id"] == row["owner_id"],
+            "wrong placement or renderer owner",
+        )
     positions = [i for i, k in enumerate(row["clip_ids"]) if k == clip["source"]["id"]]
     require(positions and positions == clip["controller_positions"], "clip not on controller")
     require(all(b["node"] in nodes for b in clip["bindings"]), "unknown transform")
@@ -151,6 +322,9 @@ def check(row):
     validate_skin(row["skin"], len(joints), len(row["surfaces"][0]["positions"]))
     refs = [row[k] for k in ("root", "renderer", "mesh", "animator", "avatar")]
     refs.extend([row["controller"]["source"], clip["source"]])
+    if "additional_clips" in row:
+        refs.extend([row["placement_root"], row["renderer_owner"]])
+        refs.extend(c["source"] for c in row["additional_clips"])
     if row["controller"]["override"]:
         refs.append(row["controller"]["override"])
     for part in row["surfaces"]:
@@ -190,7 +364,7 @@ def read_packet(path, sha):
     doc = dots.loads(data)
     rows = doc if isinstance(doc, list) else [doc]
     require(
-        0 < len(rows) <= len(PROFILES) and len({r["profile"] for r in rows}) == len(rows),
+        0 < len(rows) <= 16 and len({r["profile"] for r in rows}) == len(rows),
         "duplicate or absent profile",
     )
     return [check(row) for row in rows]
@@ -198,7 +372,10 @@ def read_packet(path, sha):
 
 def check_delta(fmt, maxima):
     """Strict independent byte bounds for the four reviewed color/mask maps."""
-    require(fmt in (10, 25) and len(maxima) == 4, "unsupported image proof")
+    require(
+        fmt in (10, 25) and len(maxima) == 4 and all(type(x) is int and x >= 0 for x in maxima),
+        "unsupported image proof",
+    )
     # DXT1 RGB565 endpoint expansion/interpolation can round by one code.
     # A nonzero alpha difference is always a failure, including on data maps.
     require(max(maxima[:3]) <= int(fmt == 10) and maxima[3] == 0, "source pixel mismatch")

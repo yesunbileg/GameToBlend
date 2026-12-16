@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 mod binary;
 mod clip;
+mod discovery;
 mod surface;
+mod takes;
 #[cfg(test)]
 mod tests;
 use super::*;
@@ -15,16 +17,16 @@ const BASE: &str = "CAB-402b8a2afe05cda8cb99607455efc87b";
 const ENEMIES: &str = "CAB-6e775b8e51749402fec05c7c80d7493b";
 const STRIDE: i64 = -6228981631371845295;
 
-struct Profile {
-    name: &'static str,
-    member: &'static str,
+struct Profile<'a> {
+    name: &'a str,
+    member: &'a str,
     root: i64,
     renderer: i64,
     animator: i64,
     mesh: i64,
-    raw_renderer: &'static str,
+    raw_renderer: &'a str,
 }
-const PROFILES: [Profile; 4] = [
+const PROFILES: [Profile<'static>; 4] = [
     Profile {
         name: "ruby-springfield",
         member: "BuildPlayer-Springfield",
@@ -65,11 +67,25 @@ const PROFILES: [Profile; 4] = [
 
 pub(crate) fn inspect(root: &Path, name: &str) -> Result<Value> {
     ensure!(
-        name == "all" || name == "census" || PROFILES.iter().any(|p| p.name == name),
+        matches!(name, "all" | "census" | "takes-v2" | "discovery-v2")
+            || PROFILES.iter().any(|p| p.name == name),
         "unsupported rig-source profile"
     );
     let library = Library::open(root).context("verified rig-source player")?;
     let ctx = Source(&library);
+    if name == "takes-v2" {
+        let mut rows = vec![];
+        for p in &PROFILES {
+            let mut row = ctx.rig(p, true)?;
+            ctx.extend_takes(&mut row)?;
+            rows.push(row);
+        }
+        rows.extend(ctx.additional_actors()?);
+        return Ok(Value::Array(rows));
+    }
+    if name == "discovery-v2" {
+        return ctx.discovery();
+    }
     if name == "census" {
         return ctx.census();
     }
@@ -247,6 +263,9 @@ impl<'a> Source<'a> {
     }
     fn controller_clips(&self, anim: Object, data: &Value) -> Result<(Vec<Object>, Value)> {
         let first = self.ptr(anim, &data["controller"], &[91, 221])?;
+        self.controller_table(first)
+    }
+    fn controller_table(&self, first: Object) -> Result<(Vec<Object>, Value)> {
         let mut overrides = BTreeMap::new();
         let controller = if self.row(first)?.class_id == 221 {
             let data = animator::parse(221, self.raw(first, 221)?)?;
@@ -280,7 +299,15 @@ impl<'a> Source<'a> {
             "originals":originals.iter().map(|&k|self.id(k)).collect::<Result<Vec<_>>>()?});
         Ok((selected, info))
     }
-    fn rig(&self, p: &Profile, include_surfaces: bool) -> Result<Value> {
+    fn rig(&self, p: &Profile<'_>, include_surfaces: bool) -> Result<Value> {
+        self.rig_for(p, include_surfaces, None)
+    }
+    fn rig_for(
+        &self,
+        p: &Profile<'_>,
+        include_surfaces: bool,
+        discovered: Option<(Object, &[i64])>,
+    ) -> Result<Value> {
         let i = self.file(p.member)?;
         let root = (i, p.root);
         let rid = (i, p.renderer);
@@ -293,7 +320,7 @@ impl<'a> Source<'a> {
         ensure!(ancestors["active_in_hierarchy"] == true, "inactive root");
         let scene = scene::is_scene(p.member);
         ensure!(
-            scene == !array(&ancestors["parents"])?.is_empty(),
+            discovered.is_some() || scene == !array(&ancestors["parents"])?.is_empty(),
             "scene/prefab scope differs"
         );
         let listing = self.hierarchy(start)?;
@@ -331,6 +358,9 @@ impl<'a> Source<'a> {
                 .iter()
                 .all(|w| w.as_f64().is_some_and(|n| n.is_finite()))
                 && match p.name {
+                    _ if discovered.is_some() =>
+                        (weights.is_empty() || weights.len() == shape_count)
+                            && weights.iter().all(|w| w.as_f64() == Some(0.)),
                     "genericman-a" => weights.is_empty() && shape_count == 7,
                     "rusty" =>
                         shape_count == 0
@@ -359,7 +389,9 @@ impl<'a> Source<'a> {
         );
         let avatar = self.ptr(anim, &a["avatar"], &[90])?;
         let (clips, controller) = self.controller_clips(anim, &a)?;
-        let target = if worm {
+        let target = if let Some((key, _)) = discovered {
+            key
+        } else if worm {
             (i, -2080061739177405686)
         } else {
             (self.file(BASE)?, STRIDE)
@@ -370,7 +402,9 @@ impl<'a> Source<'a> {
             .filter_map(|(n, &k)| (k == target).then_some(n))
             .collect::<Vec<_>>();
         ensure!(
-            if worm {
+            if discovered.is_some() {
+                !positions.is_empty()
+            } else if worm {
                 positions == [1, 2] && clips.len() == 4
             } else {
                 positions == [8] && clips.len() == 35
@@ -379,12 +413,13 @@ impl<'a> Source<'a> {
         );
         let take = self.raw(target, 74)?;
         ensure!(
-            sha256_bytes(take)
-                == if worm {
-                    "09283955014d663e57c8ad175f483bf7aac73fbeed123216fdf2d62a6534e605"
-                } else {
-                    "2aeaa81d337c0b3d9d28d7c7990558a4bdccd8ad5e295e7142912026c5a39899"
-                },
+            discovered.is_some()
+                || sha256_bytes(take)
+                    == if worm {
+                        "09283955014d663e57c8ad175f483bf7aac73fbeed123216fdf2d62a6534e605"
+                    } else {
+                        "2aeaa81d337c0b3d9d28d7c7990558a4bdccd8ad5e295e7142912026c5a39899"
+                    },
             "clip digest mismatch"
         );
         let prefix = format!(
@@ -399,7 +434,12 @@ impl<'a> Source<'a> {
                 paths.push((crc32(path), self.id(*k)?));
             }
         }
-        let mut clip = clip::Clip::read(take)?.bind(&paths, worm)?;
+        let decoded = clip::Clip::read(take)?;
+        let mut clip = if discovered.is_some() {
+            decoded.extra(&paths)?
+        } else {
+            decoded.bind(&paths, worm)?
+        };
         clip["source"] = self.reference(target)?;
         clip["controller_positions"] = json!(positions);
         let joint_ids = joints
@@ -431,7 +471,13 @@ impl<'a> Source<'a> {
           "scope":"single_pass_authored_local_transforms_lod0"
         });
         if include_surfaces {
-            self.surfaces(p, root, &listing, &mut report)?;
+            self.surfaces(
+                p,
+                root,
+                &listing,
+                discovered.map(|(_, parts)| parts),
+                &mut report,
+            )?;
         }
         report["nodes"] = Value::Array(listing.into_iter().map(|(_, v)| v).collect());
         report["clip"] = clip;

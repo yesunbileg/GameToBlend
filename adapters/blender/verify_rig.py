@@ -16,12 +16,20 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1])]
 from rig_contract import (
     BUILD,
+    active_controls,
     check_delta,
     check_packed_path,
+    collection_label,
+    curve_points,
     digest,
     palette_bins,
     read_packet,
+    scalar_samples,
+    select_take,
     shader_edges,
+    standalone_origin,
+    take_set,
+    tracks,
 )
 from rig_oracle import (
     Vertices,
@@ -31,6 +39,7 @@ from rig_oracle import (
     verify_vertices,
     world_pose,
 )
+from verify_geometry import NORMAL_TOLERANCE
 
 from examples.worm_pilot.qa_privacy import matches, plaintext
 from game_direct_api.dots import loads, require, validate
@@ -245,59 +254,164 @@ def check_skin(row, body, rig):
 
 
 def check_action(row, objects):
-    clip = row["clip"]
-    (action,) = bpy.data.actions
+    """Verify the editable Actions, source channels and active NLA slots."""
+    clips = take_set(row)
+    actions = by_id(bpy.data.actions, "source_clip")
     require(
-        action["source_clip"] == clip["source"]["id"]
-        and action["stop_seconds"] == clip["stop"]
-        and len(action.layers) == 1,
-        "wrong local take",
+        len(actions) == len(bpy.data.actions) == len(clips)
+        and set(actions) == {c["source"]["id"] for c in clips},
+        "incorrect Action set",
     )
-    (strip,) = action.layers[0].strips
-    bags = {bag.slot_handle: bag for bag in strip.channelbags}
-    expect = {}
-    for b in clip["bindings"]:
-        name = {1: "location", 2: "rotation_quaternion", 3: "scale"}[b["attribute"]]
-        expect.setdefault(b["node"], set()).update((name, i) for i in range(b["width"]))
-    require(len(action.slots) == len(bags) == len(expect), "incorrect slot count")
-    keys = 0
-    for k, obj in objects.items():
-        if k not in expect:
+    expected = {key: [] for key in objects}
+    bags = {}
+    totals = {}
+    assets = []
+    for index, clip in enumerate(clips):
+        cid = clip["source"]["id"]
+        action = actions[cid]
+        require(
+            action.name == clip["name"]
+            and action["stop_seconds"] == clip["stop"]
+            and action["source_fps"] == clip["sample_rate"]
+            and len(action.layers) == 1
+            and action.is_editable
+            and action.asset_data
+            and action.asset_data.catalog_id
+            == str(uuid.uuid5(uuid.NAMESPACE_URL, "urn:gdatb:preview:1:Animations"))
+            and sorted(t.name for t in action.asset_data.tags) == ["Animations", "PREVIEW"],
+            "wrong local Action identity or browser metadata",
+        )
+        assets.append(
+            {
+                "source_clip": cid,
+                "name": action.name,
+                "catalog_id": action.asset_data.catalog_id,
+                "tags": sorted(t.name for t in action.asset_data.tags),
+                "fps": clip["sample_rate"],
+                "stop": clip["stop"],
+                "start_frame": 1,
+                "end_frame": 1 + clip["stop"] * clip["sample_rate"],
+            }
+        )
+        (strip,) = action.layers[0].strips
+        bags[cid] = {bag.slot_handle: bag for bag in strip.channelbags}
+        by_node = {}
+        for key, field, lane, sign, keys in tracks(clip):
+            by_node.setdefault(key, {})[field, lane] = (keys, sign)
+        require(len(action.slots) == len(bags[cid]) == len(by_node), "wrong slot count")
+        for key, channels in by_node.items():
+            expected[key].append((index, clip, channels))
+        totals[cid] = 0
+    for key, obj in objects.items():
+        if not expected[key]:
             require(obj.animation_data is None, "unexpected animated target")
             continue
         data = obj.animation_data
-        (track,) = data.nla_tracks
-        (nla,) = track.strips
         require(
-            data.use_nla
+            data
+            and data.use_nla
             and data.action is None
             and not data.drivers
-            and not track.mute
-            and not nla.mute
-            and nla.action == action
-            and nla.scale == nla.repeat == 1.0
-            and nla.extrapolation == "NOTHING"
-            and not nla.use_animated_time
-            and nla.frame_start == 1.0
-            and abs(nla.frame_end - (1 + 30 * clip["stop"])) < 1e-5,
-            "NLA mapping",
+            and len(data.nla_tracks) == len(expected[key]),
+            "wrong local track count",
         )
-        bag = bags.pop(nla.action_slot.handle)
-        require(
-            len(bag.fcurves) == len(expect[k])
-            and {(c.data_path, c.array_index) for c in bag.fcurves} == expect[k],
-            "channel mismatch",
-        )
-        for f in bag.fcurves:
-            require(not f.mute and not f.modifiers and not f.sampled_points, "not editable")
-            keys += len(f.keyframe_points)
-    require(
-        not bags
-        and keys
-        == sum(len(t["keys"]) for t in clip["streamed"]) + len(clip["constants"]) - clip["opaque_count"],
-        "not source keys",
-    )
-    return keys
+        for track, (index, clip, channels) in zip(data.nla_tracks, expected[key], strict=True):
+            (nla,) = track.strips
+            cid = clip["source"]["id"]
+            end = 1 + clip["sample_rate"] * clip["stop"]
+            require(
+                track.mute == (index != 0)
+                and not track.is_solo
+                and not nla.mute
+                and nla.action == actions[cid]
+                and nla.scale == nla.repeat == 1.0
+                and nla.extrapolation == "NOTHING"
+                and not nla.use_animated_time
+                and not nla.use_animated_influence
+                and not nla.modifiers
+                and nla.blend_type == "REPLACE"
+                and nla.influence == 1.0
+                and nla.frame_start == nla.action_frame_start == 1.0
+                and abs(nla.frame_end - end) <= max(1e-5, end * 6e-8)
+                and abs(nla.action_frame_end - end) <= max(1e-5, end * 6e-8),
+                f"wrong NLA mapping for {cid}, {key}: {track.name}, {track.mute}, {nla.influence}, {nla.action.name}, {nla.action_frame_end}/{end}",
+            )
+            bag = bags[cid].pop(nla.action_slot.handle)
+            require(
+                len(bag.fcurves) == len(channels)
+                and {(f.data_path, f.array_index) for f in bag.fcurves} == channels.keys(),
+                "channel mismatch",
+            )
+            for f in bag.fcurves:
+                require(
+                    not f.mute
+                    and not f.modifiers
+                    and not f.sampled_points
+                    and f.extrapolation == "CONSTANT",
+                    "not editable",
+                )
+                keys, sign = channels[f.data_path, f.array_index]
+                mode = "BEZIER" if len(keys) > 1 else "CONSTANT"
+                controls = curve_points(keys, clip["sample_rate"], sign)
+                for i, (k, p) in enumerate(zip(f.keyframe_points, controls, strict=True)):
+                    require(
+                        k.interpolation == mode
+                        and k.handle_left_type == k.handle_right_type == "FREE"
+                        and active_controls((k.co, k.handle_left, k.handle_right), i, len(keys))
+                        == active_controls(p, i, len(keys)),
+                        f"changed source key or tangent: {cid}, {key}, {f.data_path}[{f.array_index}] @ {i}",
+                    )
+                totals[cid] += len(keys)
+    require(not any(bags.values()), "unbound animation slot")
+    return assets, totals
+
+
+def evaluate_take(row, nodes, rig, body, sources, meshes, dg, keys, origin):
+    scene = bpy.context.scene
+    clip = row["clip"]
+    maxima = np.zeros(4)
+    scalar_count, vertex_count = 0, 0
+    root_error = 0.0
+    swap = np.eye(4)[[0, 2, 1, 3]]
+    roots = {row["nodes"][0]["id"], row["animator_transform_id"]}
+    samples = clip["samples"] or scalar_samples(clip)
+    for t, sample in zip(clip["times"], samples, strict=True):
+        frame = 1.0 + t * clip["sample_rate"]
+        scene.frame_set(int(frame), subframe=frame - int(frame))
+        values, world = world_pose(row, sample)
+        maxima[:2] = np.maximum(maxima[:2], verify_pose(values, world, nodes, rig, dg, origin=origin))
+        for key in roots:
+            actual = np.array(nodes[key].evaluated_get(dg).matrix_world, dtype=float)
+            actual[:3, 3] += origin
+            root_error = max(
+                root_error, error(actual, swap @ world[key] @ swap, "root placement", 2e-5)
+            )
+        if row["morphs"]["channels"]:
+            require(
+                all(k.value == 0.0 for k in body.data.shape_keys.evaluated_get(dg).key_blocks[1:]),
+                "unexpected animated morph",
+            )
+        for key, native in sources.items():
+            maxima[2:] = np.maximum(
+                maxima[2:], verify_vertices(meshes[key], native, world, dg, origin=origin)
+            )
+            vertex_count += len(native.base)
+        scalar_count += len(sample)
+    return {
+        "source_take": clip["source"]["id"],
+        "authored_keys": keys,
+        "source_points": len(clip["times"]),
+        "root_samples": len(clip["times"]),
+        "morph_samples": len(clip["times"]) * len(row["morphs"]["channels"]),
+        "root_motion_replayed": False,
+        "max_root": root_error,
+        "max_channel": maxima[0],
+        "max_pose": maxima[1],
+        "max_local": maxima[2],
+        "max_world": maxima[3],
+        "checked_vertices": vertex_count,
+        "scalar_checks": scalar_count,
+    }, world
 
 
 def check(row, library, append_source=None):
@@ -307,7 +421,14 @@ def check(row, library, append_source=None):
     external = bpy.utils.blend_paths(absolute=True, packed=False)
     require(
         library.asset_data
+        and library.name == collection_label(row)
         and library.get("source_renderer") == row["renderer_id"]
+        and library.get("source_root") == row["nodes"][0]["id"]
+        and library.get("animator_id") == row["animator"]["id"]
+        and library.get("avatar_id") == row["avatar"]["id"]
+        and library.get("base_controller_id") == row["controller"]["source"]["id"]
+        and library.get("controller_id")
+        == (row["controller"]["override"] or row["controller"]["source"])["id"]
         and all(Path(lib.filepath).resolve() in allowed for lib in bpy.data.libraries)
         and all(Path(p).resolve() in allowed for p in external)
         and all(data.library is None for data in bpy.data.user_map())
@@ -330,14 +451,23 @@ def check(row, library, append_source=None):
     (rig,) = [o for o in library.objects if o.type == "ARMATURE"]
     require(nodes.pop(row["avatar"]["id"]) == rig, "avatar")
     require(set(nodes) == {r["id"] for r in row["nodes"]}, "transform coverage")
+    origin = standalone_origin(row["profile"], row["scene"], row["nodes"][0])
+    require(list(library["standalone_origin"]) == origin, "wrong standalone origin")
     for n in row["nodes"]:
-        require(nodes[n["id"]].parent == nodes.get(n["parent_id"]), "transform parent")
+        obj = nodes[n["id"]]
+        require(obj.parent == nodes.get(n["parent_id"]), "transform parent")
+        expected_delta = tuple(-v for v in origin) if n["parent_id"] is None else (0.0, 0.0, 0.0)
+        require(
+            tuple(obj.delta_location) == expected_delta and tuple(obj.delta_scale) == (1.0, 1.0, 1.0),
+            "unexpected position or scale delta",
+        )
     meshes = by_id(library.objects, "source_renderer")
     require(
         len(meshes) == len(row["surfaces"]) and len(library.objects) == len(nodes) + 1 + len(meshes),
         "visible mesh coverage",
     )
     sources = {}
+    normal_proof = []
     for part in row["surfaces"]:
         key = part["renderer"]["id"]
         obj = meshes[key]
@@ -357,6 +487,15 @@ def check(row, library, append_source=None):
             "UV or normal missing",
         )
         corners = np.asarray([loop.vertex_index for loop in mesh.loops])
+        reference = np.asarray(part["normals"], dtype=float)[:, [0, 2, 1]]
+        magnitude = np.linalg.norm(reference, axis=1)
+        require(np.isfinite(magnitude).all() and (magnitude > 0).all(), "invalid source normal")
+        readback = np.asarray([list(v.vector) for v in mesh.corner_normals], dtype=float)
+        expected = (reference / magnitude[:, None])[corners]
+        require(readback.shape == expected.shape and len(corners) > 0, "normal corner coverage")
+        peak = float(np.max(np.linalg.norm(readback - expected, axis=1)))
+        require(peak <= NORMAL_TOLERANCE, f"source normal mismatch: {peak}")
+        normal_proof.append({"renderer_id": key, "corners": len(corners), "max_error": peak})
         for index, layer in enumerate(part["uv"]):
             actual = mesh.uv_layers["UV" + str(index)]
             error([list(x.uv) for x in actual.data], np.asarray(layer)[corners], "UV order")
@@ -372,34 +511,35 @@ def check(row, library, append_source=None):
     material_proof = check_maps(row, meshes, append_source)
     body = meshes[row["renderer_id"]]
     rest_error = check_skin(row, body, rig)
-    keys = check_action(row, nodes)
-    scene = bpy.context.scene
+    assets, keys = check_action(row, nodes)
     dg = bpy.context.evaluated_depsgraph_get()
-    maxima = np.zeros(4)
-    scalar_count, vertex_count = 0, 0
-    for t, sample in zip(row["clip"]["times"], row["clip"]["samples"], strict=True):
-        frame = 1.0 + t * row["clip"]["sample_rate"]
-        scene.frame_set(int(frame), subframe=frame - int(frame))
-        values, world = world_pose(row, sample)
-        maxima[:2] = np.maximum(maxima[:2], verify_pose(values, world, nodes, rig, dg))
-        for key, native in sources.items():
-            maxima[2:] = np.maximum(maxima[2:], verify_vertices(meshes[key], native, world, dg))
-            vertex_count += len(native.base)
-        scalar_count += len(sample)
-    morph_errors = verify_morph(row, body, sources[row["renderer_id"]], world, dg)
+    motion_checks = []
+    for i, clip in enumerate(take_set(row)):
+        cid = clip["source"]["id"]
+        select_take(nodes.values(), cid)
+        bpy.context.view_layer.update()
+        print("Verifying local take:", row["profile"], clip["name"], len(clip["times"]), flush=True)
+        result, world = evaluate_take(
+            dict(row, clip=clip), nodes, rig, body, sources, meshes, dg, keys[cid], origin
+        )
+        motion_checks.append(result)
+        if i == 0:
+            morph_errors = verify_morph(
+                row, body, sources[row["renderer_id"]], world, dg, origin=origin
+            )
+    select_take(nodes.values(), row["clip"]["source"]["id"])
+    bpy.context.view_layer.update()
+    bpy.context.scene.frame_set(1)
     return {
+        **motion_checks[0],
+        "takes": motion_checks,
+        "action_assets": assets,
         "joints": len(row["joint_ids"]),
         "material_proof": material_proof,
+        "normal_proof": normal_proof,
+        "center_offset": origin,
         "packed": len(row["images"]),
         "rest_error": rest_error,
-        "authored_keys": keys,
-        "source_points": len(row["clip"]["times"]),
-        "max_channel": maxima[0],
-        "max_pose": maxima[1],
-        "max_local": maxima[2],
-        "max_world": maxima[3],
-        "checked_vertices": vertex_count,
-        "scalar_checks": scalar_count,
         "morphs": len(row["morphs"]["channels"]),
         "edit_errors": morph_errors,
     }
@@ -421,12 +561,16 @@ def verify(row, record, path):
     name = record["collection"]
     with bpy.data.libraries.load(str(path), link=False, assets_only=True) as (available, _):
         require(list(available.collections) == [name], "not discoverable as one collection")
+        require(
+            sorted(available.actions) == sorted(c["name"] for c in take_set(row)),
+            "Action not discoverable",
+        )
     bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=True, use_scripts=False)
     scene = bpy.context.scene
     require(
         scene.frame_start == 1
-        and scene.frame_end == 1 + math.floor(30 * row["clip"]["stop"])
-        and scene.render.fps == 30
+        and scene.frame_end == 1 + math.floor(row["clip"]["sample_rate"] * row["clip"]["stop"])
+        and scene.render.fps == row["clip"]["sample_rate"]
         and scene.render.fps_base == 1.0
         and scene.frame_current == 1
         and scene.render.filepath == "//"
@@ -443,7 +587,8 @@ def verify(row, record, path):
     catalog_id = asset.catalog_id
     tags = sorted(t.name for t in asset.tags)
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    bpy.context.scene.render.fps = 30
+    bpy.context.scene.render.fps = int(row["clip"]["sample_rate"])
+    bpy.context.scene.render.fps_base = 1.0
     with tempfile.TemporaryDirectory(prefix="rig-append-") as tmp:
         copy = Path(tmp).resolve() / path.name
         shutil.copyfile(path, copy)
@@ -480,6 +625,7 @@ def verify(row, record, path):
     }
     receipt.update(
         file=path.name,
+        action_assets=reopened["action_assets"],
         collection=name,
         catalog_id=catalog_id,
         asset_tags=tags,
@@ -520,6 +666,6 @@ if __name__ == "__main__":
             check_delta(row["images"][key]["format"], peak)
         receipt["source_max_rgba_delta"] = deltas
         receipts.append(receipt)
-        print("Verified:", row["profile"], receipt["checks"], flush=True)
+        print("Verified:", row["profile"], len(receipt["action_assets"]), "Actions", flush=True)
     with Path(report).open("x") as out:
         json.dump(receipts, out, sort_keys=True)

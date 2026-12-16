@@ -7,6 +7,7 @@ import subprocess
 import zlib
 
 import qa_auto_ledger as qa
+from game_direct_api.static_archive import materialized
 
 MAX_ROWS = 120_000
 MAX_LEDGER_BYTES = 256 << 20
@@ -31,7 +32,8 @@ class Resume:
     artifacts, reopened Blender file, Append, swatches and privacy from scratch.
     """
 
-    def __init__(self, directory, recipe):
+    def __init__(self, directory, recipe, *, partial=None):
+        self.partial = Resume(partial,recipe) if partial is not None else None
         self.recipe = recipe
         self.rows = {}
         self.path = Path(directory) if directory is not None else None
@@ -56,6 +58,8 @@ class Resume:
             self.rows.clear()
 
     def retrying(self, case):
+        if self.partial and self.partial.retrying(case):
+            return True
         old = self.rows.get(case["variant_id"])
         # Unattempted capacity deferrals are a first attempt, not a retry.
         return bool(old and old.get("status") in ("HOLD", "ERROR", "NOT_RUN_BUDGET")
@@ -63,6 +67,15 @@ class Resume:
                     and all(old.get(k) == v for k, v in case.items() if k != "instances"))
 
     def restore(self, case, manifest_sha256, destination):
+        recent = "miss"
+        if self.partial:
+            recent = self.partial.restore(case, manifest_sha256, destination)
+            if recent == "hit":
+                return recent
+        result = self._restore(case, manifest_sha256, destination)
+        return recent if result == "miss" else result
+
+    def _restore(self, case, manifest_sha256, destination):
         variant = case["variant_id"]
         if variant not in self.rows:
             return "miss"
@@ -79,15 +92,24 @@ class Resume:
                     and all(old.get(k) == v for k, v in case.items() if k != "instances"),
                     "different source or variant")
             root = qa.dirpath(self.path)
-            source = qa.dirpath(root / "PREVIEW") / variant / "asset.blend"
+            qa.need(all(old.get(k)==case.get(k) for k in ("typed_slots","cohort","source_scope",
+                        "emission_texture_id","ao_texture_id","supplemental_tint")), "different recipe")
             qa.preview(root, old, dict(build=self.recipe["build"], game="wz2"), scan=True)
         except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
                 RecursionError, OverflowError, EOFError, subprocess.SubprocessError, zlib.error):
             return "invalid"
         # Never hard-link Blender files. A user editing either run must not
         # alter any other run, including one still undergoing independent QA.
-        with source.open("rb") as src, destination.open("xb") as out:
-            shutil.copyfileobj(src, out, 1 << 20)
+        writing = False
+        try:
+            with materialized(root, variant, old["artifact_sha256"], case=old) as source:
+                writing = True
+                with source.open("rb") as src, destination.open("xb") as out:
+                    shutil.copyfileobj(src, out, 1 << 20)
+        except (OSError, ValueError):
+            if writing:
+                raise
+            return "invalid"
         if qa.fh(destination, 64 << 20) != old["artifact_sha256"]:
             destination.unlink()
             return "invalid"

@@ -100,12 +100,13 @@ def run(args, private):
     packet, check = private / "input.json", private / "oracle.json"
     stage, portable = private / "export", private / "delivery"
     with packet.open("xb") as stream:
-        execute("native", [args.cli, "rig-source", args.source, args.profile], stdout=stream)
+        profile = "takes-v2" if getattr(args, "multitake", False) else args.profile
+        execute("native", [args.cli, "rig-source", args.source, profile], stdout=stream)
     sha = checksum(packet)
     execute(
         "oracle",
         [
-            sys.executable,
+            getattr(args, "oracle_python", sys.executable),
             "-B",
             ROOT / "examples/rig_source/check_player.py",
             args.source,
@@ -160,7 +161,8 @@ def run(args, private):
     )
     start = time.monotonic()
     exports = loads((stage / "exports.json").read_bytes())
-    expected = list(PROFILES) if args.profile == "all" else [args.profile]
+    requested = getattr(args, "profile_keys", PROFILES)
+    expected = list(requested) if args.profile == "all" else [args.profile]
     require([r["file"] for r in exports] == [key + ".blend" for key in expected], "output profiles")
     verify_files(stage, exports)
     portable.mkdir(mode=0o700)
@@ -185,7 +187,7 @@ def run(args, private):
         validate(r, BUILD)
         check_material_proof(r)
         require(
-            r["renderer_id"] == PROFILES[key]
+            r["renderer_id"] == requested[key]
             and r["status"] == "PREVIEW"
             and r["profile"] == key
             and r["file"] == key + ".blend"
