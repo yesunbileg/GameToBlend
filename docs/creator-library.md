@@ -1,5 +1,8 @@
 # GDATB Creator Library · v1
 
+For the separate V2 integration command and stricter checks see
+[Building and checking an offline DOTS V2 library](complete-library.md).
+
 Энэ нь **эхээс нь тулгасан, засварлаж болох урьдчилсан сан**. Бүх объектыг
 сэргээсэн, тоглоомын бодит харагдацтай ижил эсвэл READY болсон гэсэн үг биш.
 Объектын хувилбар, байрлал, эхийн материал ба файлын тоог хооронд нь бүү нэм.

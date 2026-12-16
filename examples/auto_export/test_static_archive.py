@@ -211,3 +211,80 @@ class StaticArchive(unittest.TestCase):
         with arc.materialized(nested/"batch",q["variant_id"],q["sha256"],case=q) as check:
             self.assertEqual(gate.file_hash(check),q["sha256"])
         self.assertFalse((nested/q["asset_path"]).exists())
+
+
+class RollingCoordinator(unittest.TestCase):
+    """Exercise the real coordinator/journal, not the quality of a synthetic asset."""
+
+    def run_coordinator(self, folder, *, interrupt=False):
+        from types import SimpleNamespace
+        import time
+        import parallel_limits as limits
+        from test_pool_export import PoolFixture
+        from resume import Resume
+        f=PoolFixture(folder,1)
+        f.output=f.root/"batch"
+        f.output.mkdir(mode=0o700)
+        packets=f.output/"packets"
+        packets.mkdir(mode=0o700)
+        # No child process, server, or Unity asset is needed to test write order.
+        with patch.object(limits,"_kib",return_value=8192*1024):
+            bounds=limits.allocation(1)
+        data=b"synthetic-complete-raw"
+        witness=b"synthetic-proof"
+        def fake_build(blender,case,reply,packet,temp,*args,**kwargs):
+            d=temp/"result"
+            d.mkdir()
+            (d/"asset.blend").write_bytes(data)
+            (d/"receipt.json").write_bytes(witness)
+            (d/"rgb.json").write_bytes(witness)
+            return dict(artifact_sha256=gate.digest(data),receipt_sha256=gate.digest(witness),
+                        rgb_sha256=gate.digest(witness),bytes=len(data)+2*len(witness),
+                        ready=False,runtime_verified=False)
+        calls=[]
+        archive=arc.compact_worker
+        def inspect(**kw):
+            q,=gate.records(f.output,"outcome.jsonl")
+            self.assertEqual(q["artifact_sha256"],kw["row"]["sha256"])
+            self.assertEqual(gate.file_hash(f.output/q["asset_path"]),q["artifact_sha256"])
+            calls.append(q["variant_id"])
+            if interrupt: raise OSError(28,"disk full")
+            return archive(**kw)
+        with (f.output/"concurrency.jsonl").open("xb") as log,limits.Audit(log,bounds) as audit, \
+             f.fake_native(f.engine,f.source,packets,log) as worker, \
+             patch.object(auto_export,"isolated_build",side_effect=fake_build), \
+             patch.object(arc,"compact_worker",side_effect=inspect):
+            worker.close=lambda:None
+            audit.native_start(worker)
+            session=SimpleNamespace(output=f.output,started=time.monotonic(),worker=worker,audit=audit,
+                        limits=bounds,progress=SimpleNamespace(record=lambda *a,**kw:None),
+                        compact_workers=True,cache=Resume(None,{}))
+            def run():
+                return auto_export.export_all(f.engine,f.engine,f.source,f.census,f.output,8,1,20,1,session=session)
+            if interrupt:
+                with self.assertRaisesRegex(auto_export.LedgerWriteError,"journal preserved"): run()
+                self.assertFalse((f.output/"summary.json").exists())
+            else:
+                summary=run()
+                self.assertEqual(summary["retained_bytes"],len(data)+2*len(witness))
+        self.assertEqual(calls,f.ids)
+        row,=gate.records(f.output,"outcome.jsonl")
+        raw=f.output/row["asset_path"]
+        self.assertEqual(raw.exists(),interrupt)
+        with arc.materialized(f.output,row["variant_id"],row["artifact_sha256"],case=row) as file:
+            self.assertEqual(file.read_bytes(),data)
+
+    def test_verified_prefix_retained_when_publication_archival_stops(self):
+        for interrupted in (False,True):
+            with self.subTest(interrupt=interrupted),TemporaryDirectory() as tmp:
+                self.run_coordinator(tmp,interrupt=interrupted)
+
+    def test_only_explicit_retained_batches_enable_rolling_archival(self):
+        from export_batch import options,parser
+        args=parser().parse_args(["--compact-workers"])
+        with self.assertRaises(ValueError):
+            options(args)
+        args.retain_packets=True
+        identity=options(args)
+        args.compact_workers=False
+        self.assertEqual(options(args),identity)

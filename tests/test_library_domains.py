@@ -10,6 +10,78 @@ from game_direct_api.dots import asset_id
 
 
 class CompleteEvidence(unittest.TestCase):
+    def test_replay_actor_summary_and_reject_even_resealed_counter_or_binding_edits(self):
+        from game_direct_api.library_domains import recompose_rigs
+        from unittest.mock import patch
+
+        target = dict(preview_controller_positions=86, preview_avatars=6)
+        data = dict(summary=dict(target), clips=[dict(preview_assignments=64)])
+
+        def derive(rows, docs):
+            rows["clips"][0]["preview_assignments"] = 64
+            return target
+
+        with patch("game_direct_api.rig_complete._summary", side_effect=derive):
+            recompose_rigs(data, [])
+            data["summary"]["preview_controller_positions"] = 85
+            with self.assertRaises(ValueError):
+                recompose_rigs(data, [])
+            data["summary"].update(target)
+            data["clips"][0]["preview_assignments"] = 65
+            with self.assertRaises(ValueError):
+                recompose_rigs(data, [])
+
+    def test_audit_collection_exact_packed_files_and_all_local_action_counts(self):
+        from game_direct_api.library_collections import verify_browser
+        from copy import deepcopy
+
+        vid, sha, tid, img = ("a" * 64, "b" * 64, "c" * 64, "d" * 64)
+        doc = {
+            "sha256": sha,
+            "action_assets": [{}, {}],
+            "exchange": {"job": {"images": {tid: {"output_sha256": img}}, "surfaces": [{}]}},
+        }
+        browser = dict(
+            variant_id=vid,
+            sha256=sha,
+            packed={tid: img},
+            actions=2,
+            meshes=1,
+            fingerprints=["e" * 64],
+            editable=True,
+            scripts_off_reopen=True,
+            fresh_append=True,
+            runtime_verified=False,
+            relocated=True,
+            source_and_staging_hidden=True,
+            blender="5.3.1",
+            blender_build="6dba84d904e6",
+        )
+        verify_browser(vid, "Characters", doc, browser)
+        for key, value in (
+            ("variant_id", sha),
+            ("sha256", vid),
+            ("packed", {tid: vid}),
+            ("actions", 1),
+            ("actions", True),
+            ("meshes", 0),
+            ("fingerprints", []),
+            ("editable", 1),
+            ("runtime_verified", True),
+            ("scripts_off_reopen", False),
+            ("fresh_append", False),
+            ("source_and_staging_hidden", False),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_browser(vid, "Characters", doc, dict(browser, **{key: value}))
+        scene = deepcopy(doc)
+        scene.update(
+            placed=1, checks={"reopen": {"packed_sha256": {tid: img}}}, rigs=[{"clip_ids": [tid, vid]}]
+        )
+        verify_browser(vid, "Maps", scene, browser)
+        with self.assertRaises(ValueError):
+            verify_browser(vid, "Maps", scene, dict(browser, actions=1))
+
     def test_coverage_makes_a_bound_and_any_deferral_visible(self):
         from game_direct_api.library_domains import run_scope
 

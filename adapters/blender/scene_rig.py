@@ -1,6 +1,7 @@
 """Map-scoped actor assembly. Never center, retarget or flatten an actor here."""
 from __future__ import annotations
 
+import json
 import math
 
 import bpy
@@ -10,11 +11,26 @@ import numpy as np
 from verify_geometry import NORMAL_TOLERANCE, require
 
 
+def projection_tags(row):
+    return dict(gdatb_active=row["active"], gdatb_enabled=row["enabled"],
+                gdatb_lod=json.dumps(row["lod"], sort_keys=True, separators=(",", ":")),
+                gdatb_fixed_lod0=any(layer["enabled"] and layer["level"] == 0 for layer in row["lod"]))
+
+
 def verify_map_actions(proof, col):
     """Independent public-collection guard; a standalone asset is not a placement."""
     rigs = proof.get("rigs", [])
     objects = list(col.all_objects)
     actor = [obj for obj in objects if obj.get("gdatb_actor_root")]
+    pivots = [obj.get("gdatb_instance_id") for obj in objects if obj.type == "EMPTY"]
+    require(None not in pivots and len(set(pivots)) == len(pivots), "missing or repeated actor/static pivot")
+    placements = {obj.get("gdatb_renderer_id"):obj for obj in objects if obj.type == "MESH"}
+    require(len(placements) == len(proof["placements"])
+            and col.get("gdatb_fixed_lod0") == (proof["lod_level"] == 0), "map placement/LOD scope")
+    for row in proof["placements"]:
+        obj = placements[row["renderer_id"]]
+        require(all(obj.get(key) == value for key,value in projection_tags(row).items()),
+                "map visibility or LOD changed")
     for obj in objects:
         if obj not in actor:
             require(not obj.animation_data and not obj.modifiers and obj.type in ("EMPTY", "MESH"),

@@ -126,12 +126,12 @@ def sample():
         "mesh_id": mesh["id"],
         "triangles": 1,
         "cull": "Back",
-        "kind": "human",
+        "kind": "wrapped",
         "main_texture_id": tid,
         "main_png_sha256": "e" * 64,
         "main_pixel_sha256": "f" * 64,
         "cycles_backface_linked": True,
-        "tint_property": "synthetic",
+        "tint_property": "_TintColorHack",
         "tint_rgb": [1, 1, 1],
     }
     subject = {
@@ -193,7 +193,14 @@ def sample():
         "profile": profile,
         "sha256": doc["sha256"],
         "surfaces": [
-            {"renderer": rid, "material": mid, "base": 1, "base_error": 0.0, "backface_culled": True}
+            {
+                "renderer": rid,
+                "material": mid,
+                "base": 1,
+                "base_error": 0.0,
+                "chromatic": 0,
+                "backface_culled": True,
+            }
         ],
     }
     result = rc._enrich(doc, row, player, swatches)
@@ -252,6 +259,18 @@ class ReceiptTests(unittest.TestCase):
             (j + (field + "_sha256",), "4" * 64)
             for field in ("hierarchy", "joint_order", "inverse_binds", "vertex_records", "morph")
         )
+        for index, sample in enumerate(doc["swatches"]["surfaces"]):
+            color = ("swatches", "surfaces", index)
+            variants.append((color + ("chromatic",), sample["base"] + 1))
+            if "emission" in sample:
+                variants.append((color + ("nonzero_emission",), -1))
+                variants.append((color + ("emission_control",), 0.0))
+            if "raster_error" in sample:
+                variants.append((color + ("raster_error",), 1.1e-5))
+                variants.append((color + ("raster_uv_absolute_error",), -1))
+                variants.append((color + ("fixed_coordinate_controls",), [0, 0]))
+                if sample["fixed_coordinate_controls"]:
+                    variants.append((color + ("fixed_coordinate_controls",), []))
         for path, value in variants:
             with self.subTest(path=path), self.assertRaises(ValueError):
                 rc.validate_report(changed(doc, path, value))

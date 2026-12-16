@@ -24,6 +24,7 @@ from adapters.blender.rig_contract import (
     validate_clock,
 )
 from adapters.blender.verify_geometry import NORMAL_TOLERANCE
+from examples.rig_source.color_reference import TOLERANCE as RGB_TOLERANCE
 
 from . import dots_v2 as v2
 from .dots import loads, require, validate
@@ -489,19 +490,44 @@ def validate_report(doc):
         require(
             surface["renderer"] == graph["renderer_id"]
             and surface["material"] == graph["material_id"]
-            and surface["base"] == graph["triangles"]
+            and graph["kind"] in ("core", "wrapped", "awake", "worm")
+            and graph["tint_property"]
+            == ("_StandaloneColor" if graph["kind"] == "core" else "_TintColorHack")
+            and type(surface["base"]) is int
+            and surface["base"] == graph["triangles"] > 0
+            and type(surface.get("chromatic")) is int
+            and 0 <= surface["chromatic"] <= surface["base"]
             and surface["backface_culled"] is True
-            and 0 <= surface["base_error"] < 1e-5
+            and 0 <= surface["base_error"] < RGB_TOLERANCE
+            and ("emission" in surface) == (graph["kind"] in ("core", "worm"))
             and (
                 graph["kind"] not in ("core", "worm")
                 or (
                     surface["emission"] == graph["triangles"]
-                    and 0 <= surface["emission_error"] < 1e-5
-                    and surface["emission_control"] > 1e-5
+                    and type(surface.get("nonzero_emission")) is int
+                    and 0 <= surface["nonzero_emission"] <= surface["emission"]
+                    and 0 <= surface["emission_error"] < RGB_TOLERANCE
+                    and surface["emission_control"] > RGB_TOLERANCE
                 )
             ),
             "wrong CPU surface proof",
         )
+        if graph["kind"] == "worm":
+            # check_color compares both actual raster coordinates (bounded
+            # there to three float32 ULPs) and a separate exact-UV control
+            # at every center where the ideal-coordinate error crosses 1e-5.
+            cells = surface.get("fixed_coordinate_controls")
+            require(
+                isinstance(cells, list)
+                and len(cells) <= 32
+                and all(type(i) is int and 0 <= i < surface["base"] for i in cells)
+                and cells == sorted(set(cells))
+                and 0 <= surface["raster_error"] < RGB_TOLERANCE
+                and surface["raster_uv_absolute_error"] >= 0
+                and surface["raster_vs_ideal"] >= 0
+                and bool(cells) == (surface["raster_vs_ideal"] >= RGB_TOLERANCE),
+                "incomplete mask interpolation controls",
+            )
     return doc
 
 

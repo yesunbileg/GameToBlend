@@ -150,7 +150,17 @@ class NativePrefab(unittest.TestCase):
         self.assertEqual(sum(r["texture_id"] is None for r in rows.values()), 10)
         selected, = (r for r in rows.values() if r["texture_id"])
         self.assertEqual(selected["owner_id"], "3d291e28bde3ba6db449e989603d5aba37a35b5bbcfdfa0f0673e4399898cd3e")
+        self.assertEqual(selected["renderer_id"], "ffae5b568446843f52744b9f3bb3e400136ec1040a056a8ca64e0f5b7413ce24")
+        self.assertEqual(selected["root"]["instance_id"], "aced466a88fd5ee6cffa2ac0bbfe6c59d3d239123e505e7e05da403e4121626a")
+        self.assertEqual(selected["root"]["rotation"], [2.1855694143368964e-8,0.,-0.,1.])
+        self.assertEqual(selected["mesh_channels"]["vertices"], 178)
+        self.assertEqual(selected["mesh_channels"]["submeshes"], 1)
+        self.assertEqual(selected["blockers"], [])
+        self.assertEqual([selected["texture"][k] for k in ("format","width","height","color_space")],
+                         [10,2048,2048,1])
         for owner, row in rows.items():
+            if row["texture_id"] is None:
+                self.assertEqual(row["blockers"], ["authored null _MainTex"])
             passed = h.verify_static_hierarchy(row, owner_id=owner, renderer_id=row["renderer_id"],
                                                 mesh_id=row["mesh_id"], material_ids=row["material_ids"])
             self.assertEqual(passed, not row["blockers"])

@@ -218,6 +218,18 @@ def verify_maps(db, root):
     return data["status_counts"]
 
 
+def recompose_rigs(data, docs):
+    """Derive all outcome fields from the original census and verified reports."""
+    from .rig_complete import _summary
+
+    before = gate.digest(gate.encode(data))
+    result = _summary(data, docs)
+    require(
+        gate.encode(result) == gate.encode(data["summary"]) and gate.digest(gate.encode(data)) == before,
+        "recomputed rig coverage or source assignment mismatch",
+    )
+
+
 def verify_rigs(db, root):
     from .rig_complete import validate_discovery
 
@@ -244,11 +256,13 @@ def verify_rigs(db, root):
             "wrong " + table,
         )
     profiles = set()
+    docs = []
     clips = Counter()
     bindings = {}
     represented = defaultdict(set)
     for (receipt,) in db.execute("SELECT receipt FROM collections WHERE category='Characters'"):
         doc = gate.document(root, receipt)["source_report"]
+        docs.append(doc)
         keys = doc["direct_ids"]
         require(doc["profile"] not in profiles, "duplicate character profile")
         profiles.add(doc["profile"])
@@ -288,6 +302,7 @@ def verify_rigs(db, root):
         and len(clips) == summary["preview_unique_clips"],
         "wrong rig assignment counts",
     )
+    recompose_rigs(data, docs)
     return summary
 
 

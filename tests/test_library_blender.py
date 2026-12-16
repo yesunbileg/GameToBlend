@@ -82,14 +82,89 @@ class AssetBrowser(unittest.TestCase):
             self.assertFalse(result["runtime_verified"])
             if shutil.which("bwrap"):
                 from game_direct_api.library_isolation import verification_context
-                probes = {"source":old,"cache":receipt,"stage":final,"review":packet/"manifest.json"}
-                isolated = dict(request, target=str(folder/"verified.blend"))
+
+                probes = {
+                    "source": old,
+                    "cache": receipt,
+                    "stage": final,
+                    "review": packet / "manifest.json",
+                }
+                isolated = dict(request, target=str(folder / "verified.blend"))
                 with verification_context(probes):
                     (detached,) = checked_assets(Path(BLENDER), [isolated], private)
-                self.assertNotIn("error", detached, (private/"library-blender.log").read_text()[-2400:])
+                self.assertNotIn("error", detached, (private / "library-blender.log").read_text()[-2400:])
                 self.assertTrue(detached["checks"]["source_and_staging_hidden"])
                 self.assertTrue(detached["isolation"]["edit_saved_reopened"])
-                self.assertEqual(sorted(probes),detached["isolation"]["denied"])
+                self.assertEqual(sorted(probes), detached["isolation"]["denied"])
+
+            # Independent copies, with fresh file hashes: the semantic check
+            # must catch each edit, not merely the old inventory signature.
+            from game_direct_api.library_blender import _pass
+
+            negatives = folder / "negatives"
+            negatives.mkdir()
+            mutations = ["missing", "absolute", "text", "false-ready"]
+            program = """
+import bpy, sys
+from pathlib import Path
+original, folder, *names = sys.argv[sys.argv.index("--")+1:]
+for name in names:
+    bpy.ops.wm.open_mainfile(filepath=original, load_ui=True, use_scripts=False)
+    if name == 'missing':
+        bpy.data.images.remove(bpy.data.images[0], do_unlink=True)
+    elif name == 'absolute':
+        img = bpy.data.images[0]
+        img.unpack(method='REMOVE')
+        img.filepath = str(Path(folder) / "missing.png")
+    elif name == 'text':
+        bpy.data.texts.new("unreviewed").use_fake_user = True
+    elif name == 'false-ready':
+        bpy.context.scene.objects[0]['gda_state'] = 'STATIC_READY'
+    else:
+        raise ValueError("unexpected fixture")
+    bpy.ops.wm.save_as_mainfile(filepath=str(Path(folder) / (name+".blend")),relative_remap=False)
+"""
+            proc = subprocess.run(
+                [
+                    BLENDER,
+                    "-b",
+                    "--factory-startup",
+                    "--disable-autoexec",
+                    "-t",
+                    "1",
+                    "--python-exit-code",
+                    "91",
+                    "--python-expr",
+                    program,
+                    "--",
+                    final,
+                    negatives,
+                    *mutations,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=90,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            changes = []
+            for name in mutations:
+                altered = negatives / (name + ".blend")
+                sha = gate.file_hash(altered)
+                self.assertNotEqual(sha, result["sha256"])
+                changes.append(
+                    dict(tags, file=str(altered), expected=dict(result, sha256=sha), proof=proof)
+                )
+            logfile = negatives / "verify.log"
+            denied = _pass(Path(BLENDER), "verify", changes, negatives, logfile)
+            self.assertEqual(len(denied), 4)
+            for name, record in zip(mutations, denied, strict=True):
+                with self.subTest(mutated=name):
+                    self.assertIn("error", record)
+                    self.assertEqual(record["error"], "verify: ValueError", logfile.read_text()[-3000:])
+            self.assertTrue((negatives / "results.jsonl").is_file())
+            self.assertEqual(gate.file_hash(final), result["sha256"])
+
             with self.subTest("altered packed evidence rejected and not published"):
                 proof["material"]["packed_sha256"] = "0" * 64
                 broken = dict(request, target=str(folder / "bad.blend"))

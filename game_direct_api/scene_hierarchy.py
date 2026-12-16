@@ -172,7 +172,10 @@ def prefab_hierarchy(*, source, binary):
             and document["verified_sources"] == 77 and document["runtime_verified"] is False,
             "wrong prefab census source")
     counts, roots = document["counts"], document["roots"]
-    n = lambda key: counts.get(key, 0)
+
+    def n(key):
+        return counts.get(key, 0)
+
     require(n("non_scene_renderer") == 21_055 == sum(n(k) for k in
             ("non_single_slot", "unresolved_material", "unresolved_shader", "other_shader", "diffuse"))
             and n("diffuse") == 147 == n("other_components") + n("clean_components")

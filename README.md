@@ -17,7 +17,10 @@ python3 -B -m game_direct_api library --source "$SOURCE_ROOT" --output "$LIBRARY
 
 Read the [Creator Library guide](docs/creator-library.md) for the exact
 supported cohorts, Asset Browser setup, cache recovery and proof limits.
-The current recipes produce **PREVIEW**, not finished READY assets.
+The default V1 recipes produce **PREVIEW**, not finished READY assets.
+For the separate V2 checkpoint, see [complete export and isolated
+verification](docs/complete-library.md). Use `--profile expanded --complete`
+for the expanded, source-checked route; partial outputs remain PREVIEW.
 See the [integrated verification report](docs/dots-integration.md) for
 measured coverage, performance, optional map and rig inputs, and limitations.
 

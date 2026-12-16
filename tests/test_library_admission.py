@@ -15,6 +15,46 @@ from game_direct_api import (
 
 
 class CatalogV2(unittest.TestCase):
+    def test_isolated_prefab_owner_renderer_and_root_are_independently_searchable(self):
+        from game_direct_api import library_links as links
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            catalog.create_tables(db)
+            links.install(db)
+            vid, owner, renderer, transform = [x * 64 for x in "abcd"]
+            db.execute(
+                "INSERT INTO variants VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    vid,
+                    owner,
+                    renderer,
+                    0,
+                    "f" * 64,
+                    "9" * 64,
+                    "v",
+                    "object",
+                    "Props",
+                    "PREVIEW",
+                    "unverified",
+                    "1" * 64,
+                    "artifact",
+                    "2" * 64,
+                    "proof",
+                    "3" * 64,
+                    0,
+                ),
+            )
+            db.execute(
+                "INSERT INTO prefab_roots(owner_id,renderer_id,variant_id,witness,witness_sha256,hold_reason,transform_id) VALUES(?,?,?,?,?,?,?)",
+                (owner, renderer, vid, "{}", "0" * 64, None, transform),
+            )
+            expected = {"owner": owner, "renderer": renderer, "transform": transform}
+            self.assertEqual(
+                dict(db.execute("SELECT role,source_id FROM source_links WHERE artifact=?", (vid,))),
+                expected,
+            )
+            self.assertEqual(list(db.execute("PRAGMA foreign_key_check")), [])
+
     def test_ordered_collection_links_include_the_controller_and_every_clip(self):
         from game_direct_api import library_links as links
 

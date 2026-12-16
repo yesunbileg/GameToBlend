@@ -291,6 +291,45 @@ def add(db, root, executable, scene_reports, rig_reports):
     return folders
 
 
+def verify_browser(vid, category, doc, browser):
+    """A file hash alone does not bind a collection's declared image uses."""
+    if category == "Characters":
+        job = doc["exchange"]["job"]
+        images = {k: v["output_sha256"] for k, v in job["images"].items()}
+        actions = len(doc["action_assets"])
+        meshes = len(job["surfaces"])
+    else:
+        require(category == "Maps", "invalid collection category")
+        images = doc["checks"]["reopen"]["packed_sha256"]
+        actions = sum(len(r["clip_ids"]) for r in doc.get("rigs", []))
+        meshes = doc["placed"]
+    require(
+        browser["variant_id"] == vid
+        and browser["sha256"] == doc["sha256"]
+        and images
+        and images == browser["packed"]
+        and browser["blender"] == "5.3.1"
+        and browser["blender_build"] == "6dba84d904e6"
+        and type(browser["actions"]) is int
+        and browser["actions"] == actions
+        and type(browser["meshes"]) is int
+        and len(browser["fingerprints"]) == meshes == browser["meshes"] > 0
+        and all(gate.hex_id(k) for k in browser["fingerprints"])
+        and browser["runtime_verified"] is False
+        and all(
+            browser[k] is True
+            for k in (
+                "relocated",
+                "editable",
+                "scripts_off_reopen",
+                "fresh_append",
+                "source_and_staging_hidden",
+            )
+        ),
+        "unverified asset count, Action, image, Blender build or Append proof",
+    )
+
+
 def crosscheck(db, root, executable=None):
     files = set()
     for vid, category, path, sha, receipt, receipt_hash in db.execute(
@@ -324,6 +363,7 @@ def crosscheck(db, root, executable=None):
                 "missing collection proof",
             )
             check_receipt(data["browser"]["isolation"], DRIVER)
+            verify_browser(vid, category, doc, data["browser"])
             collection(db, vid, doc, write=False)
             require(
                 db.execute(
@@ -340,6 +380,26 @@ def crosscheck(db, root, executable=None):
         }
         require(refs == dependency_set(doc), "wrong collection dependencies")
         if executable is not None:
-            _portable(executable, root / path, meta, doc)
+            fresh = _portable(executable, root / path, meta, doc)
+            if "exchange" in doc:
+                for key in (
+                    "variant_id",
+                    "sha256",
+                    "packed",
+                    "actions",
+                    "meshes",
+                    "fingerprints",
+                    "editable",
+                    "blender",
+                    "blender_build",
+                    "runtime_verified",
+                    "relocated",
+                    "fresh_append",
+                    "scripts_off_reopen",
+                ):
+                    require(
+                        gate.encode(fresh[key]) == gate.encode(data["browser"][key]),
+                        "fresh collection evidence mismatch",
+                    )
         files.add(path)
     return files

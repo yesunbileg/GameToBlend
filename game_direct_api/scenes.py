@@ -228,7 +228,7 @@ def can_project(row, lod_level=None, *, typed=False):
             or row["static_batch"] != [0, 0] or row["lightmap_indexes"] != [65535, 65535]):
         return False
     permitted = ["multiple_materials"] if count > 1 else []
-    levels = [l["level"] for l in row["lod"] if l["enabled"]]
+    levels = [item["level"] for item in row["lod"] if item["enabled"]]
     if levels:
         if type(lod_level) is not int or levels != [lod_level]:
             return False
@@ -261,6 +261,11 @@ def packet_variant(packet):
     require(materials, "empty packet")
     return variant(dict(build_id=m["build"], mesh_id=m["mesh_id"],
                         material_ids=materials, shader_sha256=shaders))
+
+
+def asset_tags(plan):
+    """A source-bound moving actor invalidates a map's legacy Static tag."""
+    return ("Animated" if plan.get("rigs") else "Static", "PREVIEW", "Maps")
 
 
 def category(names):

@@ -144,7 +144,6 @@ impl<'a> Reader<'a> {
         self.take(total_bytes)
             .with_context(|| format!("reading {} array", label))
     }
-
 }
 
 /// Complete prefix evidence, including descriptors the geometry decoder does not use.
@@ -287,10 +286,13 @@ pub(crate) fn parse_with_skin(raw: &[u8]) -> Result<(MeshPrefix<'_>, SkinPrefix<
     let counts = DeformationCounts {
         morph: [morph_vertices, shape_count, channel_count, full_weights],
         skin: [
-            inverse_bind_bytes.len() / 64, bone_name_hash_bytes.len() / 4,
-            root_bone_name_hash as usize, bone_bounds, variable_bone_weight_bytes.len() / 4,
+            inverse_bind_bytes.len() / 64,
+            bone_name_hash_bytes.len() / 4,
+            root_bone_name_hash as usize,
+            bone_bounds,
+            variable_bone_weight_bytes.len() / 4,
             channels.get(12).map_or(0, |v| v.dimension as usize),
-            channels.get(13).map_or(0, |v| v.dimension as usize)
+            channels.get(13).map_or(0, |v| v.dimension as usize),
         ],
     };
     // Stop before compressed mesh
@@ -489,8 +491,8 @@ mod tests {
     fn deformation_absence_requires_raw_morph_and_skin_prefix() {
         let bytes = build_valid_prefix("source", 3, 2, &[], &[]);
         let counts = deformation_counts(&bytes).unwrap();
-        assert_eq!(counts.morph, [0,3,0,0]);
-        assert_eq!(counts.skin, [0,0,0x1234_5678,0,0,0,0]);
+        assert_eq!(counts.morph, [0, 3, 0, 0]);
+        assert_eq!(counts.skin, [0, 0, 0x1234_5678, 0, 0, 0, 0]);
         assert!(deformation_counts(&bytes[..32]).is_err());
     }
 

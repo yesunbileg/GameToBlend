@@ -29,7 +29,6 @@ from verify_geometry import identity, verify_geometry
 
 
 MAPS_CATALOG = str(uuid.uuid5(uuid.NAMESPACE_URL, "urn:gdatb:preview:1:Maps"))
-TAGS = ("Static", "PREVIEW", "Maps")
 
 
 def title(plan):
@@ -74,12 +73,6 @@ PLACEMENT = ("instance_id", "owner_id", "renderer_id", "renderer_path_id", "mesh
 SCOPE = ("scene_id", "source_sha256", "build_id", "member", "status")
 
 
-def projection_tags(row):
-    return dict(gdatb_active=row["active"], gdatb_enabled=row["enabled"],
-                gdatb_lod=json.dumps(row["lod"], sort_keys=True, separators=(",", ":")),
-                gdatb_fixed_lod0=any(layer["enabled"] and layer["level"] == 0 for layer in row["lod"]))
-
-
 def material(obj, packet, path, cache):
     """Bind authored slots in order; preserve shared mesh/data links."""
     ids = [slot["material_id"] for slot in packet["authored"]["slots"]]
@@ -103,7 +96,7 @@ def make(plan, packets, asset, plan_sha):
     col.asset_data.description = (f"Partial source projection: {len(plan['placements'])}/{plan['selected']} "
                                   "renderer placements. No gameplay, dynamic LOD or lightmaps.")
     col.asset_data.catalog_id = MAPS_CATALOG
-    for label in TAGS:
+    for label in scenes.asset_tags(plan):
         col.asset_data.tags.new(label)
     groups = {}
     for category in scenes.CATEGORIES:
@@ -119,6 +112,8 @@ def make(plan, packets, asset, plan_sha):
         nodes[key] = obj
         set_tags(obj, item, *TRANSFORM)
         obj["gdatb_active_self"] = item["active_self"]
+        obj["gdatb_unity_trs"] = json.dumps([item[k] for k in ("position", "rotation", "scale")],
+                                            separators=(",", ":"), allow_nan=False)
     for key, item in plan["nodes"].items():
         obj = nodes[key]
         obj.parent = nodes.get(item["parent_id"])
@@ -157,7 +152,7 @@ def make(plan, packets, asset, plan_sha):
     projected = {obj["gdatb_renderer_id"]:obj for obj in col.all_objects if obj.type == "MESH"}
     for row in plan["placements"]:
         obj = projected[row["renderer_id"]]
-        for k, value in projection_tags(row).items():
+        for k, value in scene_rig.projection_tags(row).items():
             obj[k] = value
     bpy.context.view_layer.update()
     center, q, span, angle, diagonal = fit(col)
@@ -241,7 +236,7 @@ def readback(plan, packets, plan_sha, asset=None):
     tags_ok(col, plan, *SCOPE)
     if asset is None:
         require(col.preview and min(col.preview.image_size) > 0 and col.asset_data.catalog_id == MAPS_CATALOG
-                and {t.name for t in col.asset_data.tags} == set(TAGS), "missing catalog, tags or preview")
+                and {t.name for t in col.asset_data.tags} == set(scenes.asset_tags(plan)), "missing catalog, tags or preview")
     groups = {child.name: child for child in col.children}
     require(set(groups) == set(scenes.CATEGORIES) and len(bpy.data.collections) == len(groups) + 1,
             "categories")
@@ -256,13 +251,24 @@ def readback(plan, packets, plan_sha, asset=None):
     portability(asset, plan, col)
     source = unity_world(plan["nodes"])
     basis = np.eye(4)[[0, 2, 1, 3]]
-    me = ve = 0.
+    me = ve = qe = 0.
     for key, obj in nodes.items():
         node = plan["nodes"][key]
         tags_ok(obj, node, *TRANSFORM)
         require(obj.get("gdatb_active_self") == node["active_self"]
                 and obj.parent == nodes.get(node["parent_id"]) and tuple(obj.users_collection) == (col,)
                 and obj.rotation_mode == "QUATERNION", "parent or pivot")
+        pos, quat, scale = scenes.local_axes(node)
+        expected_trs = json.dumps([node[k] for k in ("position", "rotation", "scale")],
+                                  separators=(",", ":"), allow_nan=False)
+        require(obj.get("gdatb_unity_trs") == expected_trs
+                and np.array_equal(obj.location, np.asarray(pos, dtype="f4"))
+                and np.array_equal(obj.scale, np.asarray(scale, dtype="f4"))
+                and tuple(obj.delta_location) == (0., 0., 0.) and tuple(obj.delta_scale) == (1., 1., 1.)
+                and tuple(obj.delta_rotation_quaternion) == (1., 0., 0., 0.), "authored local TRS")
+        err = float(np.linalg.norm(np.asarray(obj.rotation_quaternion) - np.asarray(quat)/np.linalg.norm(quat)))
+        require(err < 1e-6, "local source quaternion")
+        qe = max(qe, err)
         expected = basis @ source(key) @ basis
         me = max(me, verified_delta(expected, np.asarray(obj.matrix_world), 2e-5))
     meshes, mats, packed, checked = {}, {}, {}, set()
@@ -271,7 +277,6 @@ def readback(plan, packets, plan_sha, asset=None):
         key, mid = r["instance_id"], r["mesh_id"]
         obj = placements[r["renderer_id"]]
         tags_ok(obj, r, *PLACEMENT)
-        require(all(obj.get(k) == v for k,v in projection_tags(r).items()), "lost active state or LOD")
         if "rig_root_id" in r:
             require(obj.get("gdatb_actor_root") == r["rig_root_id"]
                     and tuple(obj.users_collection) == (groups["Characters"],), "lost actor attachment")
@@ -332,7 +337,7 @@ def readback(plan, packets, plan_sha, asset=None):
     result = dict(transforms=len(nodes), meshes=len(meshes), renderers=len(placements),
                   materials=len(mats), material_overrides=override_count, vertices=verts,
                   triangles=triangles, uv_loops=loops, uv1_loops=secondary_loops,
-                  max_matrix_error=me, max_world_error=ve)
+                  max_matrix_error=me, max_world_error=ve, max_static_quaternion_error=qe)
     image_roles = {(k, "NONE"):v for k,v in packed.items()}
     if plan.get("rigs"):
         rig = scene_rig.readback(plan, col, nodes, source, asset)
@@ -370,7 +375,7 @@ def verify(plan, packets, asset, plan_sha, receipt):
         json.dump(dict(sha256=before, plan_sha256=plan_sha, collection=title(plan),
                        checks=dict(reopen=reopened, append=appended), size=asset.stat().st_size,
                        material_views=views, blender=bpy.app.version_string, catalog_id=MAPS_CATALOG,
-                       asset_tags=list(TAGS), asset_browser_discovered=True), out, allow_nan=False)
+                       asset_tags=list(scenes.asset_tags(plan)), asset_browser_discovered=True), out, allow_nan=False)
 
 
 if __name__ == "__main__":

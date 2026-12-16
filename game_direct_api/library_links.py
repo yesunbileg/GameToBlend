@@ -36,7 +36,7 @@ def install(db):
       CREATE TABLE prefab_roots(
         owner_id TEXT PRIMARY KEY, renderer_id TEXT UNIQUE NOT NULL,
         variant_id TEXT UNIQUE REFERENCES variants(id), witness TEXT NOT NULL,
-        witness_sha256 TEXT NOT NULL, hold_reason TEXT
+        witness_sha256 TEXT NOT NULL, hold_reason TEXT, transform_id TEXT NOT NULL UNIQUE
       ) WITHOUT ROWID;
       CREATE VIEW artifact_receipts AS
         SELECT id,status,path,sha256,receipt,receipt_sha256 FROM variants UNION ALL
@@ -47,6 +47,9 @@ def install(db):
         UNION ALL SELECT collection_id,'component',asset_id FROM collection_dependencies
         UNION ALL SELECT variant_id,'owner',owner_id FROM placements WHERE variant_id IS NOT NULL
         UNION ALL SELECT variant_id,'renderer',renderer_id FROM placements WHERE variant_id IS NOT NULL
+        UNION ALL SELECT variant_id,'owner',owner_id FROM prefab_roots WHERE variant_id IS NOT NULL
+        UNION ALL SELECT variant_id,'renderer',renderer_id FROM prefab_roots WHERE variant_id IS NOT NULL
+        UNION ALL SELECT variant_id,'transform',transform_id FROM prefab_roots WHERE variant_id IS NOT NULL
         UNION ALL SELECT collection_id,'owner',owner_id FROM map_placements
         UNION ALL SELECT collection_id,'renderer',renderer_id FROM map_placements
         UNION ALL SELECT collection_id,'transform',instance_id FROM map_placements
@@ -126,7 +129,7 @@ def add_roots(db, roots, outputs, known):
         vid = cases.get(owner)
         require((vid is None) == (root["texture_id"] is None), "missing textured prefab")
         db.execute(
-            "INSERT INTO prefab_roots VALUES (?,?,?,?,?,?)",
+            "INSERT INTO prefab_roots VALUES (?,?,?,?,?,?,?)",
             (
                 owner,
                 root["renderer_id"],
@@ -134,6 +137,7 @@ def add_roots(db, roots, outputs, known):
                 gate.encode(root).decode(),
                 root["witness_sha256"],
                 None if vid else "authored null _MainTex",
+                gate.hex_id(root["root"]["instance_id"]),
             ),
         )
     return variants, receipts
@@ -143,11 +147,14 @@ def verify_roots(db):
     from .scene_hierarchy import verify_static_hierarchy
 
     published, held = 0, 0
-    for owner, renderer, vid, serialized, sha, reason in db.execute("SELECT * FROM prefab_roots"):
+    for owner, renderer, vid, serialized, sha, reason, transform in db.execute(
+        "SELECT * FROM prefab_roots"
+    ):
         root = loads(serialized)
         require(
             root["source_scope"] == "prefab"
             and root["witness_sha256"] == sha
+            and root["root"]["instance_id"] == transform
             and root["build_id"] == gate.BUILD
             and root["game_id"] == gate.GAME
             and not db.execute("SELECT 1 FROM placements WHERE owner_id=?", (owner,)).fetchone(),

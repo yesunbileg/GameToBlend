@@ -5,6 +5,9 @@ The four reviewed scopes below belong to the offline build pinned in
 runtime simulation or READY gate. Do not treat the 555 Avatar records or the
 2,538 catalogued AnimationClips as exported files.
 
+For automatic multi-Action discovery, sparse-take switching and the V2 evidence
+ledger, see [V2 character and Action checks](rig-source-v2.md).
+
 ## Run
 
 Use Rust with the checked-in lock, Python 3.11+ with UnityPy 1.25.4 and Pillow

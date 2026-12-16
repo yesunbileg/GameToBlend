@@ -1,5 +1,7 @@
 """Cross-lane V2 map custody. A matching name or mesh is not a placement."""
 import copy
+import io
+import json
 import unittest
 
 from game_direct_api import scenes
@@ -7,6 +9,13 @@ from test_scenes import aid, decode, fixture, node, placement
 
 
 class Custody(unittest.TestCase):
+    def test_actor_map_not_advertised_as_static(self):
+        legacy = ("Static", "PREVIEW", "Maps")
+        self.assertEqual(scenes.asset_tags({}), legacy)
+        self.assertEqual(scenes.asset_tags({"rigs": []}), legacy)
+        self.assertEqual(scenes.asset_tags({"rigs": [{"root_id": aid(1)}]}),
+                         ("Animated", "PREVIEW", "Maps"))
+
     def test_unreachable_transform_and_wrong_owner(self):
         for parent in (0,4242):
             rows = fixture()
@@ -96,6 +105,33 @@ class BatchCoverage(unittest.TestCase):
                                   by_renderer={aid(4):(status,"renderer unverified")})
             self.assertFalse(plan["placements"])
             self.assertEqual(plan["omitted"][0]["status"],status)
+
+    def test_null_mesh_and_empty_slots_are_not_external_failures(self):
+        base = dict(self.row, class_id=137, flags=["missing_mesh","rig"],
+                    mesh_id=None, mesh_file_id=0, mesh_path_id="0")
+        self.assertEqual(self.api.missing(base)["cause"], "null_skinned_mesh")
+        self.assertEqual(self.api.missing(dict(base,mesh_file_id=1))["cause"], "unresolved_mesh_reference")
+        empty = dict(self.row,flags=["missing_material"],material_ids=[],
+                     material_path_ids=[],material_file_ids=[])
+        self.assertEqual(self.api.missing(empty)["cause"], "empty_material_array")
+        self.assertEqual(self.api.missing(dict(empty,material_ids=[None]))["cause"],
+                         "unresolved_material_reference")
+
+    def test_ledger_contains_each_placed_or_omitted_renderer_exactly_once(self):
+        for verified in (False, True):
+            packets = {scenes.variant(self.row):{"sha256":"b"*64}} if verified else {}
+            plan = scenes.project(self.scene,None,0,packets,{})
+            checks = dict(checks={"reopen":{},"append":{}},plan_sha256="d"*64,sha256="e"*64) if verified else {}
+            report = self.api._report(plan, checks)
+            stream, seen = io.BytesIO(), set()
+            self.api._emit_ledger(stream,report,seen)
+            line, = stream.getvalue().splitlines()
+            row = json.loads(line)
+            self.assertEqual(seen, {self.row["renderer_id"]})
+            self.assertEqual(row["status"],"PREVIEW" if verified else "NOT_RUN_BUDGET")
+            self.assertEqual(row["owner_id"],self.row["owner_id"])
+            self.assertTrue(row["reason"])
+            self.assertRaises(ValueError,self.api._emit_ledger,stream,report,seen)
 
     def test_receipt_rejects_missing_placement_or_ready_claim(self):
         plan = scenes.project(self.scene,None,0,{scenes.variant(self.row):{"sha256":"c"*64}}, {})
