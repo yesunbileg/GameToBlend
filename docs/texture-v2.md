@@ -61,6 +61,36 @@ a null input nor an unresolved/empty texture is substituted with white.
 | `e76c2f6cf5dde65de56ead34be1549b8276bf5c8e645c96bf31659474ba17f19` | 177 | `db2999c0eccbeff229e63caea8ca06fc68f8b1caf65e511ea4fe27d90155f49f` |
 | `fcb41afefcf914c1ff4cc28d13b923b58a8d08fce68f197edcf51365c0f7abe4` | 30 | `4975fbb42450d5d922b2193f6a56e662b607e94da772da68c2e66d953d8fcd15` |
 
+## Fresh reconstruction checks
+
+- Rust release and adapter from the recreated branch: 57/57 Python tests,
+  2/2 focused Rust tests, invalid-source native command failed before output.
+  All 77 selected source path/size/hash checks passed before and after.
+- Native census and warm cache: 669 decoded, 5 HOLD,
+  1,913 mips, canonical full report byte-for-byte identical across
+  both paths. Cold 93.186 s, warm
+  1.576 s, peak child RSS 2,895,688 KiB.
+  The recreated 661/13 control was derived from the exact report, not a
+  second 661-image native run. Both digest mutations and use of 661 in
+  complete mode were rejected.
+- Fresh read-only v1 replay on the recreated checked catalog: 179/179 native
+  packets, 326/326 exact source roles and nine texture IDs. Corrupted one
+  disposable PNG copy, then recovered correct bytes from Source in the same
+  worker. Worker and checks 19.146 s, warm verification
+  1.401 s. Still not a final material-bearing library count.
+- Restored the official Linux Blender 5.3.1 build 6dba84d904e6. Archive SHA
+  32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe; executable
+  SHA f2def588f8a4e0e1c3f01216ea705779ea4a033d96714e6e9b6e1d86f8651998.
+- On that Blender, 19/19 PNG/EXR
+  controls passed again (57 trials; 11 distinct v1-used texture IDs). Raw
+  RGBA buffer delta zero, max sampled shader error 2.09e-07. DDS
+  matched 8/19. The paired sample scan checked
+  19,689,472 base texels.
+  The same eight successful inputs cost 3.768/2.778 s
+  first composite/reused for PNG/EXR, versus 3.898/3.477 s
+  for DDS. Blender trials 40.634 s, peak RSS 696,756 KiB.
+  These 19 controls are not a full new all-image result.
+
 ## Before workspace recovery (historical observation)
 
 - Cold native/codec/source checks 95.804 s, peak 2,874,648 KiB; warm
@@ -97,9 +127,10 @@ the exact source layout matched the earlier DDS digest
 Replay of the pinned native integer RGB565 / BC1 recipe versus OpenImageIO
 3.1.16.0 found 944,392 / 4,194,304 differing texels (22.516%).
 Maximum RGBA differences **[1, 1, 1, 0]** in raw 8-bit codes; zero texels
-differ by more than one. No display transform, no Blender rendering and
-no new frozen Rust PNG tested in that comparison. The earlier canonical
-PNG digest is `b404d07b0054c7f1f1ed9eacec956d7510ec0996c2422c17a07ed77b33264c6b`.
+differ by more than one. No display transform or Blender rendering. The
+recovered frozen Rust PNG and archive were then regenerated and matched
+both prior encoded SHA values; all 4,194,304 native RGBA texels matched
+the arithmetic replay. The canonical PNG digest is `b404d07b0054c7f1f1ed9eacec956d7510ec0996c2422c17a07ed77b33264c6b`.
 This is evidence against exact DDS interoperation, not proof that any
 material has the correct slots, sample graph, or source shader.
 
@@ -136,6 +167,13 @@ LD_LIBRARY_PATH="$DIR/lib" "$DIR/5.3/python/bin/python3.13" -B \
 python3 -B examples/texture_engine/verify_cache.py --binary "$CLI" --source "$SOURCE_ROOT" \
   --cache "$WORK/cache" --work "$WORK" --library "$V1LIB"
 ~~~
+
+To rerun only the 19 diagnostic pairs instead of full base level QA, add
+the option --controls-census with the canonical census path to verify.py
+(keep --samples). The resulting scope is paired-controls, not full coverage.
+
+The cache replay accepts a separately verified rebuilt v1 SQLite catalog
+with --catalog-sha256. The default expects the original sealed v1 catalog.
 
 Keep generated files and native/Blender executable receipts outside
 Git. Report separately: decoded IDs, exact/near comparisons, individual

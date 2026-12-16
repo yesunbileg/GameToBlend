@@ -24,16 +24,60 @@ def copy_report(source, dest):
     return sha
 
 
+def verify_private_maps(base, summary):
+    """Prove the compact, public ledger is a lossless per-placement projection."""
+    from .scene_complete import _emit_ledger
+
+    class Compare:
+        def write(self, raw):
+            require(
+                len(raw) <= 1 << 20 and stream.read(len(raw)) == raw, "scene ledger differs from report"
+            )
+
+    written = set()
+    compare = Compare()
+    with gzip.open(gate.confined(base, "placements.jsonl.gz"), "rb") as stream:
+        for item in summary["scenes"]:
+            key = gate.hex_id(item["scene_id"])
+            path = gate.confined(base, key + "/report.json")
+            require(
+                gate.file_hash(path) == item["report_sha256"] and 0 < path.stat().st_size <= MAX_REPORT,
+                "unverified scene report",
+            )
+            report = dots.loads(path.read_bytes())
+            require(
+                report["scene_id"] == key
+                and report["member"] == item["member"]
+                and len(report["placements"]) + len(report["omitted"]) == item["renderer_count"]
+                and len(written) + item["renderer_count"] <= 117268,
+                "wrong scene report length",
+            )
+            _emit_ledger(compare, report, written)
+        require(
+            not stream.read(1) and len(written) == summary["placements"], "extra scene ledger entries"
+        )
+
+
 def stage_reports(plan, stage):
+    base = plan.scene / "scenes"
+    summary_sha = gate.file_hash(gate.confined(base, "summary.json"))
+    summary = gate.document(base, "summary.json")
+    verify_private_maps(base, summary)
     files = (
         plan.texture_report,
         plan.rig / "rig-census.json",
         plan.scene / "scenes" / "summary.json",
         plan.scene / "scenes" / "placements.jsonl.gz",
     )
-    return {
+    staged = {
         name: copy_report(src, stage / "Reports" / name) for src, name in zip(files, REPORTS, strict=True)
     }
+    require(
+        staged["scene-census.json"] == summary_sha
+        and staged["scene-placements.jsonl.gz"] == summary["ledger_sha256"],
+        "scene records changed at staging",
+    )
+    return staged
 
 
 def textures(db, root):
@@ -251,6 +295,7 @@ def coverage(db, root, texture_rows):
     """Count actual packed uses separately from successfully decoded source textures."""
     represented = set()
     exact = set()
+    alternate = set()
     uses = 0
     for (rel,) in db.execute("SELECT receipt FROM variants WHERE path IS NOT NULL"):
         uses_for_asset = gate.document(root, rel)["inputs"]["exchange"]["job"]["texture_roles"]
@@ -267,6 +312,8 @@ def coverage(db, root, texture_rows):
             require(texture_rows[key]["status"] == "DECODED", "unproved collection image")
             if texture_rows[key]["descriptor"]["sha256"] == sha:
                 exact.add(key)
+            else:
+                alternate.add(key)
             represented.add(key)
     require(
         represented
@@ -285,7 +332,22 @@ def coverage(db, root, texture_rows):
         distinct_static_images=static,
         static_role_uses=uses,
         distinct_exact_encoded_images=len(exact),
-        alternate_encoding_ids=sorted(represented - exact),
+        alternate_encoding_ids=sorted(alternate),
+    )
+
+
+def run_scope(stats):
+    """A --complete request does not by itself prove an unbounded run."""
+    cap = stats["static_job_limit"]
+    require(cap is None or (type(cap) is int and cap > 0), "wrong static job limit")
+    deferred = any(
+        stats[label].get(state, 0)
+        for label in ("variants", "maps")
+        for state in ("FAILED", "NOT_RUN_BUDGET")
+    )
+    return dict(
+        bounded=cap is not None,
+        all_supported_attempted=bool(cap is None and stats["profile"] == "expanded" and not deferred),
     )
 
 
@@ -300,7 +362,23 @@ def verified_totals(db, root, stats):
     )
     metadata = dict(db.execute("SELECT key,value FROM metadata"))
     require(
-        metadata and all(gate.encode(stats[k]).decode().strip() == v for k, v in metadata.items()),
+        {
+            "schema",
+            "game_id",
+            "build_id",
+            "tools",
+            "batch_sha256",
+            "profile",
+            "workers",
+            "runtime_verified",
+            "catalog_version",
+            "recipes",
+            "complete",
+            "static_job_limit",
+            "domain_reports",
+        }
+        == set(metadata)
+        and all(gate.encode(stats[k]).decode().strip() == v for k, v in metadata.items()),
         "wrong catalog metadata",
     )
     reports = stats["domain_reports"]
@@ -327,9 +405,11 @@ def verified_totals(db, root, stats):
         and stats["scenes"] == 50,
         "inconsistent or incomplete domain accounting",
     )
+    verified_maps = verify_maps(db, root)
     return dict(
+        **run_scope(dict(stats, maps=verified_maps)),
         prefabs=links.verify_roots(db),
-        maps=verify_maps(db, root),
+        maps=verified_maps,
         rigs=verify_rigs(db, root),
         textures=coverage(db, root, textures(db, root)),
     )

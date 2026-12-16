@@ -10,6 +10,64 @@ from game_direct_api import cli, library, library_blender as lb, library_gate as
 
 
 class CompleteMode(unittest.TestCase):
+    def test_restore_only_this_window_before_mark_and_release_on_exception(self):
+        from game_direct_api import library_catalog as catalog, static_archive
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        active = set()
+
+        @contextmanager
+        def restore(*, batch, row):
+            vid = row["variant_id"]
+            self.assertNotIn(vid, active)
+            active.add(vid)
+            try:
+                yield batch / row["asset_path"]
+            finally:
+                active.remove(vid)
+
+        def verify(_db, batch, stage, blender, rows, receipts, started, *, plan):
+            self.assertLessEqual(len(rows), 8)
+            self.assertEqual(active, {vid for vid, row in rows.items() if row["status"] == "PREVIEW"})
+            self.assertEqual(set(rows), set(receipts))
+            return len(rows)
+
+        cases = {
+            str(i): dict(variant_id=str(i), status="HOLD" if i == 8 else "PREVIEW", asset_path=str(i))
+            for i in range(17)
+        }
+        plan = SimpleNamespace(compact=True)
+        args = (None, Path("private"), None, None, cases, cases, 0)
+        with (
+            patch.object(static_archive, "present", side_effect=restore),
+            patch.object(catalog, "_window", side_effect=verify) as window,
+        ):
+            self.assertEqual(catalog.finalize(*args, plan=plan), 8)
+            self.assertEqual(window.call_count, 3)
+            self.assertFalse(active)
+            window.side_effect = ValueError("interrupted")
+            with self.assertRaisesRegex(ValueError, "interrupted"):
+                catalog.finalize(*args, plan=plan)
+            self.assertFalse(active)
+
+    def test_compression_is_opt_in_and_storage_only(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("subprocess.run") as run,
+            patch.dict(os.environ, GDATB_COMPACT_PRIVATE="1"),
+        ):
+            run.return_value.returncode = 0
+            root = Path(tmp)
+            args = (root, root / "batch", Path("binary"), Path("blender"), 1, "expanded", 1, None)
+            library.run_batch(*args, complete=True, textures=root / "cache")
+            self.assertIn("--compact-workers", run.call_args_list[0].args[0])
+            self.assertNotIn("--compact-workers", run.call_args_list[1].args[0])
+            self.assertNotIn("--resume", run.call_args_list[0].args[0])
+            (root / "worker.log").unlink()
+            library.run_batch(*args, complete=False)
+            self.assertNotIn("--compact-workers", run.call_args_list[2].args[0])
+
     def test_user_command(self):
         with patch.object(library, "build", return_value={}) as launch:
             self.assertEqual(

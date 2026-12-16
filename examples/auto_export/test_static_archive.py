@@ -135,3 +135,79 @@ class StaticArchive(unittest.TestCase):
         encoded.symlink_to(backup)
         with self.assertRaises(ValueError):
             self.materialize(q)
+
+    def test_rolling_worker_archive_before_records_and_canonical_staging(self):
+        q=self.rows[1]
+        (self.root/"records.jsonl").unlink()
+        raw=self.raw(q)
+        proof=arc.compact_worker(batch=self.root,row=q)
+        self.assertFalse(raw.exists())
+        self.assertFalse((self.root/"records.jsonl").exists())
+        (self.root/"records.jsonl").write_bytes(gate.encode(q))
+        with arc.present(batch=self.root,row=q) as current:
+            self.assertEqual(current,raw)
+            self.assertEqual(gate.file_hash(current),q["sha256"])
+            self.assertEqual(arc.archive(batch=self.root,row=q),proof)
+        self.assertFalse(raw.exists())
+        with arc.present(batch=self.root,row=q) as again:
+            self.assertEqual(gate.file_hash(again),q["sha256"])
+            again.unlink()  # already retired by the library owner
+        self.assertFalse(raw.exists())
+        with self.assertRaises(RuntimeError):
+            with arc.present(batch=self.root,row=q):
+                raise RuntimeError("abort marking")
+        self.assertFalse(raw.exists())
+        self.materialize(q)
+
+    def test_present_never_removes_an_existing_raw_or_edited_copy(self):
+        q=self.rows[0]
+        raw=self.raw(q)
+        with arc.present(batch=self.root,row=q) as found:
+            self.assertEqual(found,raw)
+        self.assertTrue(raw.exists())
+        arc.archive(batch=self.root,row=q)
+        raw.unlink()
+        with self.assertRaises(ValueError):
+            with arc.present(batch=self.root,row=q) as edited:
+                edited.chmod(0o600)
+                edited.write_bytes(b'edited')
+        self.assertEqual(raw.read_bytes(),b'edited')
+
+    def test_archive_partial_publication_recovered_without_losing_raw(self):
+        q=self.rows[0]
+        raw=self.raw(q)
+        (self.root/"records.jsonl").unlink()
+        publish=arc._publish
+        def fail_proof(src,dest):
+            if dest.suffix=='.json': raise OSError(28,"disk full")
+            return publish(src,dest)
+        with patch.object(arc,"_publish",side_effect=fail_proof),self.assertRaises(OSError):
+            arc.compact_worker(batch=self.root,row=q)
+        self.assertEqual(gate.file_hash(raw),q["sha256"])
+        self.assertEqual(self.materialize(q),raw)
+        proof=arc.compact_worker(batch=self.root,row=q)
+        self.assertEqual(proof["sha256"],q["sha256"])
+        self.assertFalse(raw.exists())
+        self.materialize(q)
+
+    def test_disk_expansion_budget_and_previous_publication_fence(self):
+        from types import SimpleNamespace
+        q=self.rows[1]
+        raw=self.raw(q)
+        arc.archive(batch=self.root,row=q)
+        raw.unlink()
+        with patch("shutil.disk_usage",return_value=SimpleNamespace(free=575<<20)):
+            with self.assertRaises(OSError):
+                with arc.present(batch=self.root,row=q): self.fail("insufficient disk")
+            with self.assertRaises(OSError): self.materialize(q)
+        self.assertFalse(raw.exists())
+        nested=self.root/"prior"
+        nested.mkdir()
+        for n in ("batch","records.jsonl","static-archive"):
+            (self.root/n).rename(nested/n)
+        (self.root/"sealed.sha256").write_bytes(b"sealed")
+        with self.assertRaises(ValueError):
+            with arc.present(batch=nested,row=q): self.fail("previous publication")
+        with arc.materialized(nested/"batch",q["variant_id"],q["sha256"],case=q) as check:
+            self.assertEqual(gate.file_hash(check),q["sha256"])
+        self.assertFalse((nested/q["asset_path"]).exists())

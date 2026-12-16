@@ -23,6 +23,7 @@ from rig_contract import (
     digest,
     hierarchy,
     read_packet,
+    sparse_defaults,
     standalone_origin,
     take_set,
     tracks,
@@ -248,7 +249,10 @@ def build(row):
     create_skin(collection, meshes[0], row, targets)
     collection["source_root"] = row["nodes"][0]["id"]
     for index, clip in enumerate(take_set(row)):
-        create_action(clip, targets, index)
+        action = create_action(clip, targets, index)
+        action["source_unkeyed_trs"] = json.dumps(
+            sparse_defaults(row, clip), sort_keys=True, separators=(",", ":")
+        )
     return collection, meshes
 
 

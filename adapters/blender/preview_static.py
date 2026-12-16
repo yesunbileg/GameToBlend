@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import struct
 import tempfile
 
 import bpy
@@ -121,6 +122,12 @@ def validate(packet, root, packet_sha, geometry, append_source=None):
     for key, expected in tags(packet["manifest"], packet_sha).items():
         require(obj.get(key) == expected, key)
     verify_geometry(obj, packet["geometry"], geometry)
+    if prefab or m.get("profile") == SLOT_PROFILE:
+        # Do not accept a near match on a steep texture discontinuity.
+        layer = obj.data.uv_layers["UV0"].data
+        require(all(struct.pack("<2f", *layer[loop.index].uv)
+                    == struct.pack("<2f", *geometry[1][loop.vertex_index])
+                    for loop in obj.data.loops), "source UV0 float32 bits")
     result = preview_material.verify(obj, packet["manifest"], root)
     return obj.name, result
 

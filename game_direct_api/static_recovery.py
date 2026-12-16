@@ -20,7 +20,10 @@ def find_partial(cache, *, exclude_run):
             if not all(stat.S_ISDIR(i.st_mode) and i.st_uid == os.getuid()
                        and not i.st_mode & 0o077 for i in dirs):
                 continue
-            if os.path.lexists(batch/"summary.json"):
+            # Worker sealing precedes marking, relocation and final QA. A
+            # completed worker set interrupted in those later stages is still
+            # an eligible hint until the *library* seal is committed.
+            if os.path.lexists(root/"sealed.sha256"):
                 continue
             info = ledger.lstat()
             if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()

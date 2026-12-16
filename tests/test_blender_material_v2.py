@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import sys
 
-import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from adapters.blender import material_ready as checker
@@ -96,6 +95,7 @@ def run(folder):
 
 
 if __name__ == "__main__":
+    import bpy
     index = sys.argv.index("--")
     assert bpy.app.background and "--disable-autoexec" in sys.argv[:index]
     assert "--factory-startup" in sys.argv[:index] and not bpy.context.preferences.filepaths.use_scripts_auto_execute

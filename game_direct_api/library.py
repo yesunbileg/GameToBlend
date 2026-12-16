@@ -193,6 +193,8 @@ def run_batch(
                 "8192",
             )
         )
+        if os.environ.get("GDATB_COMPACT_PRIVATE") == "1":
+            launch.append("--compact-workers")
         if profile == "expanded":
             launch.extend(("--supplemental", "--supplemental-tint"))
         environment["GDATB_TEXTURE_CACHE"] = str(textures)
@@ -269,7 +271,7 @@ def build(
         if complete:
             from .library_complete import CompleteRun, check_results
 
-            plan = CompleteRun(source, binary, blender, private)
+            plan = CompleteRun(source, binary, blender, private, max_jobs=max_jobs)
             plan.prepare_textures()
         with plan.clock("static") if plan else nullcontext():
             run_batch(

@@ -27,6 +27,7 @@ from rig_contract import (
     scalar_samples,
     select_take,
     shader_edges,
+    sparse_defaults,
     standalone_origin,
     take_set,
     tracks,
@@ -271,6 +272,7 @@ def check_action(row, objects):
         action = actions[cid]
         require(
             action.name == clip["name"]
+            and loads(action["source_unkeyed_trs"]) == sparse_defaults(row, clip)
             and action["stop_seconds"] == clip["stop"]
             and action["source_fps"] == clip["sample_rate"]
             and len(action.layers) == 1

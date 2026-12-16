@@ -10,6 +10,7 @@ from .dots import require
 from .library_gate import encode, file_hash
 
 _active = ContextVar("library_isolation", default=None)
+_log_dir = ContextVar("library_log_dir", default=None)
 PROBES = ("cache", "review", "source", "stage")
 RUNTIME = ("/usr", "/lib", "/lib64", "/bin", "/etc/fonts", "/etc/ld.so.cache")
 
@@ -39,12 +40,45 @@ def probe_targets(targets, exposed=()):
     return paths
 
 
+def capture_failure(source):
+    """Preserve a bounded traceback in the creating private run only, never in the library."""
+    import stat
+
+    directory = _log_dir.get()
+    if directory is None or not source.is_file() or source.is_symlink():
+        return
+    require(
+        directory.resolve(strict=True) == directory
+        and directory.is_dir()
+        and directory.stat().st_uid == os.getuid()
+        and not directory.stat().st_mode & 0o077,
+        "private log root changed",
+    )
+    with source.open("rb") as handle:
+        handle.seek(max(0, os.fstat(handle.fileno()).st_size - 8192))
+        raw = handle.read(8192)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(directory / "isolation.log", flags, 0o600), "ab") as out:
+        st = os.fstat(out.fileno())
+        require(
+            stat.S_ISREG(st.st_mode)
+            and st.st_nlink == 1
+            and st.st_uid == os.getuid()
+            and not st.st_mode & 0o077,
+            "unexpected private log",
+        )
+        if st.st_size < (1 << 20):
+            out.write(raw + b"\n")
+
+
 @contextmanager
-def verification_context(targets):
+def verification_context(targets, *, log_dir=None):
     token = _active.set(probe_targets(targets))
+    log_token = _log_dir.set(log_dir)
     try:
         yield
     finally:
+        _log_dir.reset(log_token)
         _active.reset(token)
 
 

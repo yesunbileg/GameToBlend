@@ -121,10 +121,24 @@ with Path(sys.argv[1]).open('xb') as out:
                 (root/"batch/batch").mkdir(mode=0o700)
                 (root/"batch/batch/outcome.jsonl").write_bytes(b'{}\n')
             (p/('2'*32)/"batch/summary.json").write_text("{}")
+            (p/('2'*32)/"sealed.sha256").write_text("published")
             (p/('3'*32)).chmod(0o755)
             (p/('5'*32)).symlink_to(p/('1'*32))
             (p/('0'*32)/'batch/batch/outcome.jsonl').unlink()
             self.assertEqual(find_partial(p,exclude_run='4'*32),p/('1'*32)/'batch')
+
+    def test_sealed_worker_before_interrupted_library_is_only_a_hint(self):
+        from game_direct_api.static_recovery import find_partial
+        with TemporaryDirectory() as name:
+            cache=Path(name)
+            run=cache/("a"*32)
+            for p in (run,run/"batch",run/"batch/batch"):
+                p.mkdir(mode=0o700)
+            (run/"batch/batch/outcome.jsonl").write_bytes(b'{}\n')
+            (run/"batch/summary.json").write_bytes(b'{}')
+            self.assertEqual(find_partial(cache,exclude_run="b"*32),run/"batch")
+            (run/"sealed.sha256").write_text("already published")
+            self.assertIsNone(find_partial(cache,exclude_run="b"*32))
 
     def test_compact_streams_are_lossless_and_bounded(self):
         from game_direct_api import static_streams as streams

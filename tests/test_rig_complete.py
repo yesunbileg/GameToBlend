@@ -1,6 +1,7 @@
 """Synthetic regressions for V2 source-only clip routing; never counted as exports."""
 
 import copy
+import json
 import struct
 import unittest
 import zlib
@@ -255,3 +256,41 @@ class PlaybackTests(unittest.TestCase):
         label = contract.collection_label(data)
         self.assertLessEqual(len(label.encode()), 63)
         self.assertTrue(label.endswith("8" * 12))
+
+    def test_sparse_switch_restores_only_source_properties_absent_from_target(self):
+        class Bag(dict):
+            pass
+
+        key = "a" * 64
+        sparse = {"bindings": [{"node": key, "attribute": 2}]}
+        full = {"bindings": [{"node": key, "attribute": k} for k in (1, 2, 3)]}
+        row = {
+            "nodes": [
+                {"id": key, "position": [1, 2, -0.025], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]}
+            ],
+            "clip": full,
+            "additional_clips": [sparse],
+        }
+        self.assertEqual(contract.sparse_defaults(row, full), {})
+        missing = contract.sparse_defaults(row, sparse)
+        self.assertEqual(missing, {key: {"location": [1, -0.025, 2], "scale": [1, 1, 1]}})
+        slot = Box(handle=1)
+        action = Bag(source_clip="x", source_unkeyed_trs=json.dumps(missing))
+        action.slots = [slot]
+        track = Box(strips=[Box(action=action, action_slot=slot)], mute=True)
+        obj = Bag(source_id=key)
+        obj.animation_data = Box(nla_tracks=[track])
+        obj.location = [0, 0, 0]
+        obj.rotation_quaternion = [1, 2, 3, 4]
+        obj.scale = [2, 3, 4]
+        contract.select_take(iter([obj]), "x")
+        self.assertFalse(track.mute)
+        self.assertEqual(obj.location, [1, -0.025, 2])
+        self.assertEqual(obj.rotation_quaternion, [1, 2, 3, 4])
+        self.assertEqual(obj.scale, [1, 1, 1])
+        for bad in ({key: {"name": "wrong"}}, {"d" * 64: missing[key]}, {key: {"scale": [0, 0]}}):
+            track.mute = True
+            action["source_unkeyed_trs"] = json.dumps(bad)
+            with self.assertRaises(ValueError):
+                contract.select_take([obj], "x")
+            self.assertTrue(track.mute)

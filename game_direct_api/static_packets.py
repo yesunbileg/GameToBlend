@@ -40,7 +40,7 @@ def texture_catalog(batch, recipe):
     path = gate.confined(batch, "texture-census.json")
     require(gate.file_hash(path) == gate.hex_id(expected), "changed texture source census")
     data = gate.document(batch, "texture-census.json")
-    validate_census(data)
+    validate_census(data,complete=True)
     rows = {gate.hex_id(row["texture_id"]): row for row in data["rows"]}
     require(len(rows) == len(data["rows"]) and gate.file_hash(path) == expected,
             "duplicate or changing texture source")

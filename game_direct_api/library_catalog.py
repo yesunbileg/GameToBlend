@@ -291,6 +291,30 @@ def _receipt(row, state, reason, checks, asset, output_hash, sources):
 
 
 def finalize(db, batch, stage, blender, variants, receipts, started, *, plan=None):
+    """Restore at most the next group of eight private inputs through marking."""
+    from contextlib import ExitStack
+    from .static_archive import present
+
+    if plan is None or not plan.compact:
+        return _window(db, batch, stage, blender, variants, receipts, started, plan=plan)
+    first = None
+    keys = list(variants)
+    for offset in range(0, len(keys), 8):
+        window = keys[offset : offset + 8]
+        rows = {key: variants[key] for key in window}
+        jobs = {key: receipts[key] for key in window}
+        with ExitStack() as inputs:
+            for row in rows.values():
+                if row["status"] == "PREVIEW" and row.get("source_scope") != "prefab":
+                    path = inputs.enter_context(present(batch=batch, row=row))
+                    require(path == batch / row["asset_path"], "unexpected restored path")
+            elapsed = _window(db, batch, stage, blender, rows, jobs, started, plan=plan)
+            if first is None:
+                first = elapsed
+    return first
+
+
+def _window(db, batch, stage, blender, variants, receipts, started, *, plan=None):
     from . import library_admission as admission
 
     requests, outputs, producer = [], {}, {}
@@ -564,7 +588,12 @@ def assemble(
                 vid not in variants and vid not in plan.exchange, "prefab collides with another variant"
             )
             plan.exchange[vid] = exchange
-        meta.update(catalog_version=2, complete=True, domain_reports=domains.stage_reports(plan, stage))
+        meta.update(
+            catalog_version=2,
+            complete=True,
+            static_job_limit=plan.max_jobs,
+            domain_reports=domains.stage_reports(plan, stage),
+        )
     try:
         with closing(sqlite3.connect(stage / "library.db")) as db:
             create_tables(db)

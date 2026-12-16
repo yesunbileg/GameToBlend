@@ -38,7 +38,7 @@ def inspect(shader):
     return dict(name=shader.m_Name, passes=passes)
 
 
-def census(source, shaders):
+def census(source, shaders, *, inspector=inspect):
     # Deliberately isolated. The normal producer requires neither this package
     # nor a copy of the game on the machine that verifies Blender packets.
     import UnityPy
@@ -73,7 +73,7 @@ def census(source, shaders):
                 continue
             dots.require(hashlib.sha256(obj.get_raw_data()).hexdigest() == item["sha256"]
                          and item["id"] not in found, "ambiguous or changed shader")
-            found[item["id"]] = dict(sha256=item["sha256"], **inspect(obj.read().m_ParsedForm))
+            found[item["id"]] = dict(sha256=item["sha256"], **inspector(obj.read().m_ParsedForm))
         del env, data
         gc.collect()
     dots.require(len(found) == len(shaders), "incomplete shader census")

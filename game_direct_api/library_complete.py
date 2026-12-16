@@ -94,6 +94,7 @@ class CompleteRun:
     binary: Path
     blender: Path
     private: Path
+    max_jobs: int | None = None
     timings: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -175,7 +176,9 @@ class CompleteRun:
             )
 
     def detached(self, stage):
-        return verification_context(probes(self.source, self.private, self.review, stage))
+        return verification_context(
+            probes(self.source, self.private, self.review, stage), log_dir=self.private
+        )
 
     def retire(self, row, target, sha):
         if not self.compact or row.get("source_scope") == "prefab":

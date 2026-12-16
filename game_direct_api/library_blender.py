@@ -135,8 +135,12 @@ def _pass(executable, mode, requests, directory, logfile):
             for result in results:
                 if "error" not in result:
                     isolation.check_receipt(result.get("isolation"), DRIVER)
+        if sandbox is not None and any("error" in result for result in results):
+            isolation.capture_failure(logfile)
         return results
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as e:
+        if sandbox is not None:
+            isolation.capture_failure(logfile)
         return [dict(variant_id=q["variant_id"], error=mode + ": " + type(e).__name__) for q in requests]
 
 

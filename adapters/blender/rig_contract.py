@@ -157,8 +157,37 @@ def take_set(row):
     return [row["clip"], *row.get("additional_clips", [])]
 
 
+def sparse_defaults(row, clip):
+    """Original TRS where another take animates an otherwise static property.
+
+    Muting an NLA track can leave its last evaluated value on an object.
+    Carry the exact serialized rest value separately, never as an invented
+    constant curve, key or action. Properties absent from *all* takes stay
+    untouched so normal user edits are not lost.
+    """
+
+    def channels(c):
+        return {(b["node"], b["attribute"]) for b in c["bindings"]}
+
+    union = set().union(*(channels(c) for c in take_set(row)))
+    nodes = {d["id"]: d for d in row["nodes"]}
+    result = {}
+    for key, attr in sorted(union - channels(clip)):
+        item = nodes[key]
+        if attr == 2:
+            x, y, z, w = item["rotation"]
+            field, values = "rotation_quaternion", [w, -x, -z, -y]
+        else:
+            source, field = {1: ("position", "location"), 3: ("scale", "scale")}[attr]
+            x, y, z = item[source]
+            values = [x, z, y]
+        result.setdefault(key, {})[field] = values
+    return result
+
+
 def select_take(objects, source_clip):
     """Switch a collection's NLA tracks only after proving all target slots."""
+    objects = list(objects)
     tracks, selected = [], []
     for obj in objects:
         if not obj.animation_data:
@@ -179,8 +208,29 @@ def select_take(objects, source_clip):
         and {s.action_slot.handle for s in selected} == {slot.handle for slot in action.slots},
         "incomplete or ambiguous Action slots",
     )
+    defaults = dots.loads(action.get("source_unkeyed_trs", "{}"))
+    require(isinstance(defaults, dict), "invalid sparse defaults")
+    updates = []
+    sizes = {"location": 3, "rotation_quaternion": 4, "scale": 3}
+    for key, fields in defaults.items():
+        targets = [o for o in objects if o.get("source_id") == key]
+        require(
+            len(targets) == 1 and isinstance(fields, dict) and fields,
+            "missing or duplicate source target",
+        )
+        for field, values in fields.items():
+            require(
+                field in sizes
+                and isinstance(values, list)
+                and len(values) == sizes[field]
+                and all(type(v) in (float, int) and math.isfinite(v) for v in values),
+                "invalid static source property",
+            )
+            updates.append((targets[0], field, values))
     for track, active in tracks:
         track.mute = not active
+    for target, field, values in updates:
+        setattr(target, field, values)
     return action
 
 

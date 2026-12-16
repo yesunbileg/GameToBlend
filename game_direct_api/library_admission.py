@@ -46,6 +46,7 @@ def read_scopes(plan, variants):
     )
     require(set(scopes) == {r["owner_id"] for r in rows}, "incomplete static witnesses")
     root = plan.review / "verified-surfaces"
+    root.mkdir(mode=0o700)
     jobs = b"".join(
         gate.encode(dict(owner_id=r["owner_id"], renderer_id=r["renderer_id"], slots=True)) for r in rows
     )

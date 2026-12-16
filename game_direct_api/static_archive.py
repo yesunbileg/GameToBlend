@@ -6,6 +6,7 @@ the public library nor any receipt depends on a cache path.
 """
 from contextlib import contextmanager
 import os
+import shutil
 from pathlib import Path
 import stat
 import subprocess
@@ -19,6 +20,18 @@ MAX_RAW = 64 << 20
 MAX_ENCODED = 65 << 20
 MAX_DICT = 8 << 20
 MAX_DICTIONARIES = 8
+DISK_FLOOR = 512 << 20
+
+
+def _budget(path, overhead):
+    if shutil.disk_usage(path).free < DISK_FLOOR + overhead:
+        raise OSError(28, "insufficient worker archive space")
+
+
+def _unpublished(batch):
+    require(not os.path.lexists(batch.parent/"sealed.sha256"),
+            "never write inside a previously published library run")
+
 
 
 def _directory(path):
@@ -95,14 +108,14 @@ def _dictionary(store, group):
     return store / ("dictionary.bin" if group == "primary" else f"dictionary-{group}.bin")
 
 
-def _initialize(batch, store, row, directory):
+def _initialize(batch, store, row, directory, *, rolling):
     group = _group(row)
     dictionary = _dictionary(store, group)
     if not os.path.lexists(dictionary):
         require(sum(1 for _ in store.glob("dictionary*.bin")) < MAX_DICTIONARIES,
                 "too many detached dictionaries")
         candidate = row
-        if group == "primary":
+        if group == "primary" and not rolling:
             first = None
             for other in gate.records(batch, "records.jsonl"):
                 if other.get("status") == "PREVIEW" and _group(other) == group:
@@ -138,8 +151,13 @@ def _decode(store, record, case, target):
 
 def archive(*, batch: Path, row: dict) -> dict:
     """No deletion. Return the proof only after independent bounded decode and full SHA verification."""
+    return _archive(batch,row,rolling=False)
+
+
+def _archive(batch,row,*,rolling):
     batch = _directory(Path(batch))
-    raw = _raw(batch, row)
+    _unpublished(batch)
+    raw = _raw(batch,row)
     vid, sha = row["variant_id"], row["sha256"]
     store = batch / "static-archive"
     if not os.path.lexists(store):
@@ -147,9 +165,11 @@ def archive(*, batch: Path, row: dict) -> dict:
     _directory(store)
     require(store.stat().st_uid == os.getuid() and not store.stat().st_mode & 0o077, "shared archive")
     encoded, receipt = store/(vid + ".zst"), store/(vid + ".json")
+    extra = 0 if os.path.lexists(encoded) and os.path.lexists(receipt) else MAX_DICT + MAX_ENCODED
+    _budget(batch,MAX_RAW+extra)
     with tempfile.TemporaryDirectory(dir=store) as scratch:
         scratch = Path(scratch)
-        dictionary = _initialize(batch, store, row, scratch)
+        dictionary = _initialize(batch, store, row, scratch,rolling=rolling)
         if not os.path.lexists(encoded):
             require(not os.path.lexists(receipt), "missing archived payload")
             _codec(raw, scratch/"payload", dictionary, decode=False)
@@ -183,5 +203,66 @@ def materialized(worker, variant_id, sha256, *, case=None):
     require(receipt.read_bytes() == gate.encode(proof), "wrong archive metadata")
     with tempfile.TemporaryDirectory(prefix="gdatb-restore-") as tmp:
         target = Path(tmp) / "asset.blend"
+        _budget(Path(tmp), MAX_RAW)
         _decode(store, proof, case, target)
         yield target
+
+
+def compact_worker(*,batch: Path,row: dict) -> dict:
+    """Called only on the current job after fsync of its verified outcome.
+
+    Until the first group member exists no better reference can be selected;
+    unlike archive() this never assumes a final record stream. Each group has
+    an independent detached reference. No archived asset can rely on a link
+    to a loose file or to any previous publication.
+    """
+    batch = _directory(Path(batch))
+    _unpublished(batch)
+    require(not any(os.path.lexists(batch/n) for n in ("records.jsonl","summary.json")),
+            "not an in-progress worker run")
+    proof = _archive(batch,row,rolling=True)
+    raw = _raw(batch,row)
+    require(gate.file_hash(raw) == proof["sha256"] and proof["variant_id"] == row["variant_id"],
+            "worker changed during archival")
+    raw.unlink()
+    return proof
+
+
+@contextmanager
+def present(*,batch: Path,row: dict):
+    """Expose a bounded loose input while marking a NEW, unpublished run.
+
+    Never changes existing raw inputs. Existing archived cache hints must use
+    materialized() instead, which decodes outside their previous run.
+    """
+    batch = _directory(Path(batch))
+    vid = gate.hex_id(row["variant_id"])
+    expected = f"batch/PREVIEW/{vid}/asset.blend"
+    require(row.get("status") == "PREVIEW" and row.get("asset_path") == expected,
+            "wrong worker preview")
+    raw = batch/expected
+    leaf = _directory(raw.parent)
+    if os.path.lexists(raw):
+        yield _raw(batch,row)
+        return
+    _unpublished(batch)
+    store = _directory(batch/"static-archive")
+    proof = _record(store,vid,gate.hex_id(row["sha256"]),row)
+    receipt = _regular(store/(vid+".json"),2048)
+    require(receipt.read_bytes() == gate.encode(proof),"wrong archive metadata")
+    _budget(leaf,MAX_RAW)
+    with tempfile.TemporaryDirectory(dir=leaf) as tmp:
+        fresh = Path(tmp)/"asset.blend"
+        _decode(store,proof,row,fresh)
+        _publish(fresh,raw)
+    own = raw.lstat()
+    try:
+        yield _raw(batch,row)
+    finally:
+        # The integration owner may already have verified and retired it.
+        # Never delete a replacement, edited file, symlink or foreign inode.
+        if os.path.lexists(raw):
+            _unpublished(batch)
+            current = _raw(batch,row).lstat()
+            require(os.path.samestat(current,own),"restored raw was replaced")
+            raw.unlink()

@@ -492,7 +492,7 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
             return {"status":state, "reason":why, "attempted":was_attempted}
 
         def collect(entry):
-            nonlocal used, cleanup_warnings
+            nonlocal used, cleanup_warnings, ledger_broken
             case, ordinal, result, future, temp, packet = entry
             if future is None:
                 journal(case, ordinal, result)
@@ -566,7 +566,20 @@ def export_all(binary, blender, source, census, output, max_mib, max_jobs, max_s
                     # committed preview as an ERROR with a hidden artifact.
                     cleanup_warnings += 1
             if committed:
+                # Keep the byte cap on original output even if stored compactly.
                 used += result["bytes"]
+                if getattr(session,"compact_workers",False):
+                    from game_direct_api.static_archive import compact_worker
+                    row = dict(case, status="PREVIEW",sha256=result["artifact_sha256"],
+                               asset_path="batch/"+result["asset_path"])
+                    try:
+                        # A torn archive still has a durable row referencing the
+                        # original verified loose file. Never unpublish that row.
+                        os.fsync(ledger.fileno())
+                        compact_worker(batch=output.parent,row=row)
+                    except (OSError,ValueError,subprocess.SubprocessError) as exc:
+                        ledger_broken = True
+                        raise LedgerWriteError("archive interrupted; journal preserved") from exc
 
         def run_cases(worker, audit, pool):
             nonlocal attempted

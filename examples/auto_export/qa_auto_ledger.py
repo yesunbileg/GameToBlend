@@ -347,7 +347,7 @@ def _preview(p,q,base,scan,asset):
              "typed packed role mismatch")
     else:
         need(proof["texture_id"]==q["texture_id"] and mat["material_id"]==q["material_id"],
-             "wrong legacy material")
+             "Blender proof belongs to a different build/source/mat variant")
         emission(q, proof, color)
         base_color(mat, color)
         dual = "emission_texture_id" in q

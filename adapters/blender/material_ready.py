@@ -20,6 +20,7 @@ if __package__:
     from . import prefab_root
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     import proof_static as static
     import prefab_root
 
@@ -30,6 +31,27 @@ PROFILE = "gdatb.material.diffuse.v2"
 SCOPE = "Object-local WzDiffuse opaque diffuse inputs at mip 0; no lighting or runtime claim."
 ROLES = ("mesh_id", "material_id", "shader_id", "texture_id")
 TOLERANCE = 1.e-5
+# ID and serialized digest are separate identities. A claimed row and a
+# matching receipt with the same swapped roles are still invalid.
+SUPPLEMENTAL_SHADERS = {
+    static.CORE_SHADER: "45a7331c4e5fce321e30b9b0b4bfa20a6ddcde1998ef12b5faf71b440af338bb",
+    static.NOFOG_SHADER: "ef19425b348adb05e65bb1d6e749343f1340274b501d071ba08d55639a9ad491",
+    static.AO_SHADER: "ac18b55751f19708c37199b2eb6c9271ed6d0242097b9c72ec934bf1eeaf26ea",
+}
+NOFOG_ID = "ad5ba3cbef4cf84a579b62647e5e230e9c0d4cb885bc710d4886220aac6b60dc"
+AO_MATERIALS = {
+    "1720123b44d7963209b027458c00c0fbd8e7475c52ac8a7905d6f7b0eab62299":
+        "b788008bb8bd2d759be005bc773fcdaf0763453976a5bf6418389f9f9cfec6bb",
+    "30ca6612c04071abc1b3ac15defc2947a919e1252edbb537c145444949441b85":
+        "ceeac95e8941ec070184af5028a47176d9b3354dc0af8b7d278e3f63805f515a",
+    "3d5e401fed9e60a584f7df2903be64102f85607c56d357335e53b8e2be60f3dd":
+        "83bf372a27b1deeadcf78eb61c7d91ec30775c38dd477eb09c2ca3e7f0e49e06",
+    "5228d3e677cb902dc7c6ca134745b80ca43157238e6013bea67345d4587a0d94":
+        "2f2eeb5271b950f144e27af6b0104bbd2eef27813cd969d099c6bb4235b91267",
+    "b39771941bbfbdfd173022341d9842e4f3eb3d1dfb1e616d032dbe006c5f65ba":
+        "7cdfddb44e96b72243f0fb2e0af23098476f143b4c1b33c35f7ee14b187250bc",
+}
+
 # Pinned DXBC and serialized keyword directory re-read by
 # examples/material_pilot/prefab_keywords.py. Not inferred from shader names.
 PROGRAMS = {'DEFERRED': {'fragment_sha256': '67b8382893bd706f76f9785ba7da735218caf920f12ddf7466eeefd0f8029a1a',
@@ -159,6 +181,12 @@ def verify_typed_receipt(row, proof, rgb):
     ambient = row["shader_sha256"] == static.AO_SHADER
     tinted = row["shader_sha256"] == static.CORE_SHADER and row["material_id"] == static.TINT_ID
     _check(ambient or tinted or row["shader_sha256"] == static.NOFOG_SHADER, "unapproved typed shader")
+    base_tint = .6274510025978088 if ambient else .529411792755127
+    _check(SUPPLEMENTAL_SHADERS[row["shader_sha256"]] == slot["shader_id"]
+           and slot["texture_id"] == (static.TINT_MAIN if tinted else static.AO_BASE)
+           and slot["emission"]["texture_id"] == static.AO_GLOW
+           and _numeric(slot["tint"], [base_tint]*3 + [1.])
+           and (ambient or tinted or slot["material_id"] == NOFOG_ID), "unreviewed source roles or tint")
     suffix = "ao-v1" if ambient else "tint-v2" if tinted else "nofog-v1"
     _check(slot["mapping"] == "wzcorewar-" + suffix, "typed mapping")
     images = [slot, slot["emission"]]
@@ -186,7 +214,7 @@ def verify_typed_receipt(row, proof, rgb):
                and ao["property"] == "_AO" and ao["channel"] == "R"
                and static._integer(ao["uv_set"]) and ao["uv_set"] == 1
                and ao["texture_id"] == row["ao_texture_id"] and static._number(ao["power"])
-               and [ao["power"], ao["texture_id"]] in static.AO_RECIPES.values()
+               and [ao["power"], ao["texture_id"]] == static.AO_RECIPES[AO_MATERIALS[slot["material_id"]]]
                and static._number(control["power"]) and control["power"] == ao["power"]
                and static._digest(ao["uv_sha256"]) == control["uv_sha256"]
                and static._number(control["minimum"]) and static._number(control["maximum"])
@@ -314,6 +342,7 @@ def _validate_job(job, row, proof, rgb):
     _check(job["kind"] == "material" and job["slot"] == 0 and job["recipe_version"] == PROFILE
            and job["programs"] == PROGRAMS and row["game_id"] == proof["game"] == "wz2"
            and row["build_id"] == proof["build"] == BUILD and proof["status"] == "STATIC_PREVIEW"
+           and row["status"] == "PREVIEW" and row["runtime_verified"] is False
            and proof["schema"] == "gdatb.static.receipt.v1" and proof["ready"] is False
            and proof["runtime_verified"] is False and proof["texture_id"] == row["texture_id"]
            and proof["checks"] == ["scripts_off_reopen", "fresh_object_append"]
@@ -360,6 +389,17 @@ def _validate_job(job, row, proof, rgb):
         _check(slot[key] == value, "source and saved " + key)
 
 
+def _exclusions(job, proof):
+    blockers = _blockers(job)
+    slot = proof["material"]
+    # Old V1 files have no explicit zero-specular response and lack both
+    # new fields. Incomplete new receipts are invalid, not legacy evidence.
+    _check(("shader_id" in slot) == ("serialized_slot_sha256" in slot), "partial shader binding")
+    if "shader_id" not in slot:
+        blockers.append("legacy_glossy_preview")
+    return blockers
+
+
 def _receipt(evidence, row, proof, rgb):
     from game_direct_api import dots_v2
     job = evidence["job"]
@@ -389,7 +429,7 @@ def verify_diffuse_evidence(evidence, *, row, proof, rgb):
            and evidence["runtime_verified"] is False
            and evidence["binding"] == _binding(evidence, row, proof, rgb), "changed evidence")
     static._digest(evidence["typed_manifest_sha256"])
-    _check(evidence["blockers"] == _blockers(job), "changed material exclusions")
+    _check(evidence["blockers"] == _exclusions(job, proof), "changed material exclusions")
     _check(evidence["receipt"] == _receipt(evidence, row, proof, rgb), "material worker receipt")
     sample = evidence["observation"]
     if evidence["blockers"]:
@@ -580,7 +620,15 @@ def inspect_typed_object(obj, proof, append_source=None):
 @_guard
 def verify_diffuse_object(obj, evidence, append_source=None):
     """Repeat node, packed ID, geometry, normal, UV and root checks after publishing."""
+    from mathutils import Matrix
+    from game_direct_api import dots_v2
+
     job, sample = evidence["job"], evidence["observation"]
+    dots_v2.validate_job(job, "wz2", BUILD)
+    _identity(obj, dict(owner_id=dots_v2.source_id(job["owner"], "wz2", BUILD),
+                        renderer_id=dots_v2.source_id(job["renderer"], "wz2", BUILD),
+                        mesh_id=job["dependencies"][0]["id"], manifest_sha256=sample["legacy_manifest_sha256"],
+                        vertices=job["vertices"], triangles=job["triangles"]))
     _check(not _blockers(job) and evidence["blockers"] == [] and sample["job_sha256"] == _sha(job)
            and job["programs"] == PROGRAMS and obj["gda_obj_sha256"] == job["mesh_sha256"]
            and obj["gdatb_manifest_sha256"] == sample["legacy_manifest_sha256"]
@@ -589,6 +637,8 @@ def verify_diffuse_object(obj, evidence, append_source=None):
     _check(_surface(obj.data) == sample["surface_sha256"], "changed surface")
     if "prefab_root" in job:
         prefab_root.verify(obj, job["prefab_root"])
+    else:
+        _check(obj.matrix_world == Matrix.Identity(4) and "gdatb_source_scope" not in obj, "local frame")
     return True
 
 
@@ -679,7 +729,7 @@ def assess_diffuse(*, source, binary, row, proof, rgb, private, asset, blender, 
         packet = static.check_packet(directory)
         job = _job(packet)
         _validate_job(job, row, proof, rgb)
-        result = dict(schema=PROFILE, scope=SCOPE, runtime_verified=False, job=job, blockers=_blockers(job),
+        result = dict(schema=PROFILE, scope=SCOPE, runtime_verified=False, job=job, blockers=_exclusions(job, proof),
                       typed_manifest_sha256=_hash(directory / "manifest.json"), observation=None)
         if not result["blockers"]:
             run = subprocess.run([blender, "-b", "--factory-startup", "--disable-autoexec", "--threads", "1",

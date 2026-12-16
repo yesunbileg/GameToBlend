@@ -28,6 +28,7 @@ def parser():
     p.add_argument("--max-mib", type=int)
     p.add_argument("--compact-census", action="store_true", help="lossless private gzip streams")
     p.add_argument("--retain-packets",action="store_true",help="keep verified native packets privately")
+    p.add_argument("--compact-workers",action="store_true",help="private lossless rolling archive, requires --retain-packets")
     p.add_argument("--texture-report",type=Path,help="fresh checked Agent 1 census; requires --retain-packets")
     p.add_argument("--supplemental",action="store_true",help="reviewed additional AO and NoFog witnesses")
     p.add_argument("--supplemental-tint",action="store_true",help="also allow exact reviewed Core tint")
@@ -42,6 +43,7 @@ def options(args):
     qa.need(not args.supplemental or args.profile == "expanded", "expanded supplemental profile required")
     qa.need(not args.supplemental_tint or args.supplemental, "tint requires supplemental scope")
     qa.need(not args.texture_report or args.retain_packets, "texture report requires retained packets")
+    qa.need(not args.compact_workers or args.retain_packets, "worker compaction requires retained packets")
     flags = {}
     if args.retain_packets or args.supplemental:
         flags["retain_packets"] = True
@@ -255,7 +257,7 @@ def process(args):
         qa.need(init == dict(status="CENSUS_READY", build=qa.KNOWN_BUILD, verified_sources=77),
                 "not the pinned offline census protocol")
         progress.write("census", pages=0)
-        mode = _current_census(worker, root, old, args.profile, recipe, progress, deadline,
+        mode = _current_census(worker, root, old or partial, args.profile, recipe, progress, deadline,
                                compact=args.compact_census)
         resident = audit._rss(audit.native_pid)
         qa.need(audit.native_pid is None or resident > 0, "cannot measure native index")
@@ -263,6 +265,7 @@ def process(args):
         worker.finish_census()
         session = SimpleNamespace(worker=worker, output=out, audit=audit, limits=limits,
                                   started=started, progress=progress, store=store,
+                                  compact_workers=args.compact_workers,
                                   cache=Resume(old / "batch" if old else None, recipe,
                                                partial=partial/"batch" if partial else None))
         progress.write("planning")
@@ -282,7 +285,7 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.verify:
         if any((args.source, args.output, args.resume, args.partial, args.binary, args.blender,
-                args.supplemental,args.supplemental_tint,args.retain_packets,args.texture_report,args.compact_census)):
+                args.supplemental,args.supplemental_tint,args.retain_packets,args.texture_report,args.compact_census,args.compact_workers)):
             p.error("--verify accepts only an existing run")
         result = verify(args.verify)
     else:

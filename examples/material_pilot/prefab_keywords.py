@@ -116,3 +116,44 @@ def programs(shader, *, core):
         programs[mode] = dict(fragment_sha256=_program(raw, ps), vertex_sha256=_program(raw, vs))
     require(set(programs) == {"FORWARDBASE", "DEFERRED"}, "missing shader program")
     return programs
+
+
+def audit(source):
+    """Reproduce the exact reviewed resources and reject a real variant keyword."""
+    import UnityPy
+    from adapters.blender import material_ready as gate
+
+    source = source.resolve(strict=True)
+    path = source / "mognol/StreamingAssets/Standalone/Bundles/aldaengine"
+    require(path == path.resolve(strict=True) and path.is_file(), "untrusted source path")
+    raw = path.read_bytes()
+    require(sha256(raw).hexdigest() == "d5e0fe2374d0a1f0af018e82d8129021488df7b31419cccdd5086f3d6938a9d2",
+            "wrong shader bundle")
+    env = UnityPy.load(raw)
+    result = {}
+    for key, pid in ((SHADER, -2073647712445656134), (CORE, -8123546032519442327)):
+        obj, = [o for o in env.objects if o.class_id == 48 and o.path_id == pid]
+        require(sha256(obj.get_raw_data()).hexdigest() == key, "wrong raw shader")
+        shader = obj.read()
+        record = dict(programs=programs(shader, core=key == CORE), path_id=str(pid))
+        if key == SHADER:
+            require(record["programs"] == gate.PROGRAMS, "wrong diffuse programs")
+            tokens = gate.static._CORE_KEYWORDS
+            record["keywords"] = inspect(shader, tokens)
+            require(record["keywords"] == gate.PREFAB_KEYWORDS, "wrong keyword directory")
+            try:
+                inspect(shader, tokens.replace("_EMISSION", "FOG_LINEAR"))
+            except ValueError as exc:
+                require("unreviewed effective keyword" in str(exc), "keyword control inconclusive")
+            else:
+                raise ValueError("accepted a live compiled keyword")
+        result[key] = record
+    return result
+
+
+if __name__ == "__main__":
+    from pathlib import Path
+    import sys
+
+    root, = sys.argv[1:]
+    print(json.dumps(audit(Path(root)), sort_keys=True, allow_nan=False))
