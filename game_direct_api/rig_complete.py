@@ -7,6 +7,7 @@ must pass a separate player read, Blender motion checks and CPU swatches.
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import time
@@ -16,11 +17,15 @@ from types import SimpleNamespace
 
 from adapters.blender.rig_contract import (
     PROFILES,
+    active_controls,
     check_delta,
     collection_label,
+    curve_points,
     read_packet,
+    sparse_defaults,
     standalone_origin,
     take_set,
+    tracks,
     validate_clock,
 )
 from adapters.blender.verify_geometry import NORMAL_TOLERANCE
@@ -221,6 +226,7 @@ def _evidence(doc):
             "placement",
             "direct_ids",
             "action_assets",
+            "source_layout_sha256",
         )
     }
 
@@ -306,6 +312,75 @@ def _validate_surfaces(job, doc, ids):
     )
 
 
+def action_layout(row):
+    """Derive a compact readback witness from the independent, player-checked packet.
+
+    The isolated Blender reader has no packet. Bind each target's source ID,
+    ordered channels, every operative float32 control and every sparse default
+    instead of trusting Action names or retained NLA counts alone.
+    """
+    layouts = []
+    for clip in take_set(row):
+        groups = {}
+        for node, field, axis, sign, keys in tracks(clip):
+            groups.setdefault(node, []).append((field, axis, sign, keys))
+        slots = []
+        controls = hashlib.sha256()
+        for node, lanes in groups.items():
+            channels = []
+            for field, axis, sign, keys in lanes:
+                channels.append([field, axis, len(keys)])
+                for i, points in enumerate(curve_points(keys, clip["sample_rate"], sign)):
+                    # Blender is free to canonicalize negative zero on save.
+                    values = active_controls(points, i, len(keys))
+                    controls.update(struct.pack("<6f", *(v or 0.0 for v in values)))
+            slots.append([node, channels])
+        layouts.append(
+            {
+                "source_clip": clip["source"]["id"],
+                "slots": len(slots),
+                "channels": sum(len(s[1]) for s in slots),
+                "layout_sha256": v2.digest(slots),
+                "controls_sha256": controls.hexdigest(),
+                "sparse_sha256": v2.digest(sparse_defaults(row, clip)),
+            }
+        )
+    samplers = {
+        mid: {name: [b["texture_id"], b["uv"]] for name, b in mat["bindings"].items() if b["active"]}
+        for mid, mat in row["materials"].items()
+    }
+    return {
+        "schema": "gdatb.rig-action-layout.v1",
+        "parents_sha256": v2.digest([[n["id"], n["parent_id"]] for n in row["nodes"]]),
+        "samplers_sha256": v2.digest(samplers),
+        "takes": layouts,
+    }
+
+
+def _validate_layout(doc, job):
+    layout = job.get("portable_actions")
+    require(
+        isinstance(layout, dict)
+        and layout.get("schema") == "gdatb.rig-action-layout.v1"
+        and doc.get("source_layout_sha256") == v2.digest(layout),
+        "missing or changed portable Action witness; regenerate from source",
+    )
+    hex_id(layout["parents_sha256"])
+    hex_id(layout["samplers_sha256"])
+    for proof, take in zip(layout["takes"], job["takes"], strict=True):
+        require(
+            proof["source_clip"] == take["id"]
+            and type(proof["slots"]) is int
+            and type(proof["channels"]) is int
+            and 0 < proof["slots"] <= job["transform_count"]
+            and 3 * proof["slots"] <= proof["channels"] <= 10 * proof["slots"]
+            and proof["channels"] * take["points"] == take["scalars"],
+            "incorrect source Action layout",
+        )
+        for k in ("layout_sha256", "controls_sha256", "sparse_sha256"):
+            hex_id(proof[k])
+
+
 def validate_report(doc):
     """Check portable cross-links, not just the receipt and dependency digests."""
     validate(doc, BUILD)
@@ -318,6 +393,7 @@ def validate_report(doc):
     exchange = doc["exchange"]
     job, receipt = exchange["job"], exchange["receipt"]
     v2.validate(job, receipt, GAME, BUILD)
+    _validate_layout(doc, job)
     require(
         job["kind"] == "rig"
         and job["recipe_version"] == doc["recipe_version"]
@@ -636,6 +712,7 @@ def _enrich(doc, row, player, swatches):
         "controller_table": row["clip_ids"],
         "original_table": controller["originals"],
         "takes": takes,
+        "portable_actions": action_layout(row),
         "held_clips": row["held_clips"],
         "action_catalog_id": catalog("Animations"),
         "source_apply_root_motion": row["apply_root_motion"],
@@ -655,6 +732,7 @@ def _enrich(doc, row, player, swatches):
             for k, img in row["images"].items()
         },
     }
+    doc["source_layout_sha256"] = v2.digest(job["portable_actions"])
     doc.update(placement=placement, direct_ids=_direct_ids(deps), player=player, swatches=swatches)
     receipt = {
         "schema": "gdatb.receipt.v2",

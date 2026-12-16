@@ -78,7 +78,7 @@ def _program(data, section):
     return sha256(blob[:length]).hexdigest()
 
 
-def programs(shader, *, core):
+def programs(shader, *, core, ao=False):
     """Check the reviewed opaque responses and resource positions."""
     from UnityPy.helpers import CompressionHelper
 
@@ -107,9 +107,17 @@ def programs(shader, *, core):
         fields = vectors(ps)
         require(tex["_MainTex"] == 0 and fields["_StandaloneColor"] == 64
                 and fields["_MainTex_ST"] == 80, "base variable layout changed")
-        if core:
+        if ao:
+            require(tex["_AO"] == 1 and tex["_EmissivieTexture"] == 2
+                    and fields["_AO_ST"] == 96 and fields["_AOIntensity"] == 112
+                    and fields["_EmissivieTexture_ST"] == 128 and fields["_EmisColor"] == 144
+                    and fields["_EmissiveIntensity"] == 160
+                    and vectors(vs)["_texcoord_ST"] == 176 and vectors(vs)["_texcoord2_ST"] == 192,
+                    "AO resource or UV layout changed")
+        elif core:
             require(tex["_EmissivieTexture"] == 1 and fields["_EmissivieTexture_ST"] == 96
-                    and fields["_EmisColor"] == 112 and fields["_EmissiveIntensity"] == 128,
+                    and fields["_EmisColor"] == 112 and fields["_EmissiveIntensity"] == 128
+                    and vectors(vs)["_texcoord_ST"] == 144,
                     "Core emission variable layout changed")
         else:
             require(vectors(vs)["_texcoord_ST"] == 96, "diffuse UV variable layout changed")
@@ -131,11 +139,13 @@ def audit(source):
             "wrong shader bundle")
     env = UnityPy.load(raw)
     result = {}
-    for key, pid in ((SHADER, -2073647712445656134), (CORE, -8123546032519442327)):
+    for key, pid in ((SHADER, -2073647712445656134), (CORE, -8123546032519442327),
+                     (gate.static.NOFOG_SHADER, 4743593192616584458), (gate.static.AO_SHADER, 2667501761807375052)):
         obj, = [o for o in env.objects if o.class_id == 48 and o.path_id == pid]
         require(sha256(obj.get_raw_data()).hexdigest() == key, "wrong raw shader")
         shader = obj.read()
-        record = dict(programs=programs(shader, core=key == CORE), path_id=str(pid))
+        record = dict(programs=programs(shader, core=key != SHADER, ao=key == gate.static.AO_SHADER),
+                      path_id=str(pid))
         if key == SHADER:
             require(record["programs"] == gate.PROGRAMS, "wrong diffuse programs")
             tokens = gate.static._CORE_KEYWORDS
@@ -148,6 +158,9 @@ def audit(source):
             else:
                 raise ValueError("accepted a live compiled keyword")
         result[key] = record
+    base, nofog = result[CORE]["programs"], result[gate.static.NOFOG_SHADER]["programs"]
+    require(base["DEFERRED"] == nofog["DEFERRED"] and base["FORWARDBASE"] != nofog["FORWARDBASE"],
+            "unexpected Core/NoFog resource relationship")
     return result
 
 

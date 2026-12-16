@@ -151,12 +151,45 @@ class Isolation(unittest.TestCase):
         self.assertIn("--clearenv", cmd)
         self.assertNotIn(str(self.files["source"]), " ".join(map(str, cmd)))
         self.assertEqual("/work/sample.blend", reqs[0]["file"])
+        self.assertIn("/trusted/adapters/blender/library_asset.py", cmd)
+        # The standalone verifier calls v2 source_id; mounting the project
+        # root would accidentally re-expose unrelated files.
+        package = gate.ROOT / "game_direct_api"
+        self.assertNotIn(str(gate.ROOT), cmd)
+        self.assertNotIn(str(package), cmd)
+        for name in ("__init__.py", "dots.py", "dots_v2.py"):
+            dest = "/trusted/game_direct_api/" + name
+            self.assertIn(dest, cmd)
+            self.assertEqual(
+                cmd[cmd.index(dest) - 2 : cmd.index(dest)], ["--ro-bind", str(package / name)]
+            )
+        self.assertNotIn(str(package / "cli.py"), cmd)
+
+    def test_trusted_digest_excludes_unmounted_code_but_binds_every_adapter(self):
+        from game_direct_api.library_isolation import trusted_digest, trusted_files
+
+        copy = self.root / "trusted"
+        for script in trusted_files(lb.DRIVER):
+            dest = copy / script.relative_to(gate.ROOT)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(script.read_bytes())
+        clone = copy / lb.DRIVER.relative_to(gate.ROOT)
+        expected = trusted_digest(lb.DRIVER)
+        self.assertEqual(trusted_digest(clone), expected)
+        (copy / "unmounted.py").write_bytes(b"other")
+        self.assertEqual(trusted_digest(clone), expected)
+        for script in trusted_files(clone):
+            original = script.read_bytes()
+            script.write_bytes(original + b"\n")
+            self.assertNotEqual(trusted_digest(clone), expected)
+            script.write_bytes(original)
 
     def test_receipt_binds_challenge(self):
-        from game_direct_api.library_isolation import check_receipt
+        from game_direct_api.library_isolation import check_receipt, trusted_digest
 
         valid = dict(
             driver_sha256=gate.file_hash(lb.DRIVER),
+            trusted_sha256=trusted_digest(lb.DRIVER),
             mount_namespace_changed=True,
             denied=sorted(self.files),
             edit_saved_reopened=True,
@@ -166,6 +199,8 @@ class Isolation(unittest.TestCase):
             dict(valid, denied=["source"]),
             dict(valid, edit_saved_reopened=1),
             dict(valid, driver_sha256="a" * 64),
+            dict(valid, trusted_sha256="b" * 64),
+            {k: v for k, v in valid.items() if k != "trusted_sha256"},
             dict(valid, mount_namespace_changed=False),
         ):
             with self.assertRaises(ValueError):

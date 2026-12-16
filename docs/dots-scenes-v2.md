@@ -155,61 +155,62 @@ the time to generate the census, run Blender, or publish the library.
 - Strict checks exclude enabled LOD groups. The next column admits exact
   fixed ordinal 0. V1 key matches additionally require a matching visual
   tuple from the 179 V1 variants; this tests a **candidate**, not standalone
-  eligibility, successful rendering or release. The columns overlap.
+  eligibility, successful rendering or release. Expanded eligibility uses
+  the separate, larger cohort described below. The columns overlap.
 
-| Member | Renderers | Pivots | Missing | Inactive/disabled | Strict | With fixed LOD0 | V1 key matches |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| BuildPlayer-TrainStation | 1762 | 2309 | 0 | 156 | 315 | 383 | 372 |
-| BuildPlayer-FiveAvenue | 6456 | 7205 | 0 | 1932 | 342 | 370 | 238 |
-| BuildPlayer-AbandonedFactory | 3230 | 4235 | 3 | 558 | 463 | 495 | 134 |
-| BuildPlayer-AceHome | 1553 | 1850 | 0 | 41 | 567 | 727 | 63 |
-| BuildPlayer-Airport | 2181 | 2813 | 0 | 306 | 476 | 607 | 162 |
-| BuildPlayer-BanditsShelter | 1619 | 1957 | 0 | 97 | 499 | 693 | 97 |
-| BuildPlayer-BioSec4 | 5096 | 6087 | 0 | 399 | 310 | 317 | 117 |
-| BuildPlayer-BioSecFront | 2376 | 2898 | 0 | 88 | 77 | 77 | 28 |
-| BuildPlayer-BioSecIn | 2018 | 2425 | 0 | 118 | 184 | 184 | 34 |
-| BuildPlayer-BioSecIn2 | 5346 | 6306 | 0 | 224 | 380 | 392 | 166 |
-| BuildPlayer-BioSecIn3 | 5631 | 6738 | 0 | 208 | 330 | 357 | 172 |
-| BuildPlayer-Castle | 4397 | 4920 | 0 | 383 | 356 | 395 | 188 |
-| BuildPlayer-Cemetery | 1876 | 2353 | 0 | 176 | 161 | 192 | 110 |
-| BuildPlayer-Church | 2137 | 2593 | 0 | 171 | 410 | 443 | 140 |
-| BuildPlayer-CityOfSun | 2225 | 2953 | 1 | 152 | 487 | 612 | 175 |
-| BuildPlayer-Dam | 2671 | 3156 | 0 | 215 | 517 | 549 | 235 |
-| BuildPlayer-DeadZone | 2123 | 2408 | 0 | 213 | 433 | 433 | 185 |
-| BuildPlayer-Desert | 1744 | 2217 | 0 | 158 | 122 | 150 | 86 |
-| BuildPlayer-DestroyedFactory | 1422 | 1730 | 0 | 41 | 184 | 278 | 74 |
-| BuildPlayer-EastSide | 3105 | 3507 | 1 | 837 | 163 | 191 | 116 |
-| BuildPlayer-FieldsOfSolarPanels | 1628 | 2015 | 0 | 105 | 470 | 553 | 385 |
-| BuildPlayer-Forest | 4 | 10 | 0 | 0 | 0 | 0 | 0 |
-| BuildPlayer-GasStation | 1519 | 1806 | 0 | 73 | 415 | 549 | 58 |
-| BuildPlayer-GrindCity | 1423 | 1833 | 0 | 75 | 324 | 547 | 48 |
-| BuildPlayer-MilitaryBase | 1475 | 1705 | 0 | 125 | 119 | 121 | 54 |
-| BuildPlayer-MountainHotel | 2789 | 3041 | 0 | 122 | 624 | 631 | 196 |
-| BuildPlayer-NormanFarm | 1538 | 1888 | 0 | 130 | 339 | 382 | 110 |
-| BuildPlayer-Northtown | 2654 | 3939 | 2 | 566 | 433 | 446 | 145 |
-| BuildPlayer-NuclearPowerPlant | 2022 | 2464 | 0 | 158 | 151 | 168 | 91 |
-| BuildPlayer-OldHouse | 1966 | 2677 | 0 | 291 | 368 | 659 | 71 |
-| BuildPlayer-OldWoodlands | 844 | 1076 | 0 | 87 | 125 | 216 | 5 |
-| BuildPlayer-Prison | 3157 | 3475 | 0 | 83 | 311 | 359 | 199 |
-| BuildPlayer-Quarry | 2202 | 2837 | 0 | 213 | 385 | 500 | 105 |
-| BuildPlayer-RadioTower | 1665 | 2000 | 0 | 75 | 80 | 80 | 60 |
-| BuildPlayer-RoadCityOfSun | 532 | 742 | 0 | 9 | 80 | 194 | 150 |
-| BuildPlayer-RoadNorthtown | 1470 | 1632 | 0 | 44 | 76 | 88 | 61 |
-| BuildPlayer-RoadSpringfield | 1380 | 1719 | 0 | 31 | 347 | 487 | 14 |
-| BuildPlayer-RoadWoodlands | 1940 | 2438 | 0 | 213 | 388 | 614 | 21 |
-| BuildPlayer-Sewers | 6220 | 7422 | 0 | 652 | 226 | 246 | 114 |
-| BuildPlayer-Shelter | 4304 | 4983 | 0 | 422 | 505 | 513 | 142 |
-| BuildPlayer-ShootingRange | 1826 | 2282 | 0 | 53 | 365 | 596 | 77 |
-| BuildPlayer-SpaceCenter | 4133 | 4445 | 0 | 109 | 555 | 555 | 165 |
-| BuildPlayer-Springfield | 2639 | 3355 | 1 | 182 | 669 | 687 | 114 |
-| BuildPlayer-TransportShip | 1982 | 2314 | 0 | 161 | 298 | 304 | 131 |
-| BuildPlayer-Tunnel | 3563 | 4120 | 0 | 174 | 230 | 246 | 116 |
-| BuildPlayer-Void | 5 | 8 | 0 | 0 | 0 | 0 | 0 |
-| BuildPlayer-WinterForest | 2406 | 2870 | 0 | 211 | 131 | 138 | 107 |
-| BuildPlayer-Woodlands | 1014 | 1324 | 0 | 33 | 98 | 98 | 6 |
-| level0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| level1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| **Total** | **117,268** | **141,080** | **8** | **10,870** | **14,888** | **17,822** | **5,637** |
+| Member | Renderers | Pivots | Missing | Inactive/disabled | Strict | With fixed LOD0 | V1 key matches | Expanded eligible |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| BuildPlayer-TrainStation | 1762 | 2309 | 0 | 156 | 315 | 383 | 372 | 376 |
+| BuildPlayer-FiveAvenue | 6456 | 7205 | 0 | 1932 | 342 | 370 | 238 | 370 |
+| BuildPlayer-AbandonedFactory | 3230 | 4235 | 3 | 558 | 463 | 495 | 134 | 495 |
+| BuildPlayer-AceHome | 1553 | 1850 | 0 | 41 | 567 | 727 | 63 | 727 |
+| BuildPlayer-Airport | 2181 | 2813 | 0 | 306 | 476 | 607 | 162 | 606 |
+| BuildPlayer-BanditsShelter | 1619 | 1957 | 0 | 97 | 499 | 693 | 97 | 693 |
+| BuildPlayer-BioSec4 | 5096 | 6087 | 0 | 399 | 310 | 317 | 117 | 311 |
+| BuildPlayer-BioSecFront | 2376 | 2898 | 0 | 88 | 77 | 77 | 28 | 77 |
+| BuildPlayer-BioSecIn | 2018 | 2425 | 0 | 118 | 184 | 184 | 34 | 180 |
+| BuildPlayer-BioSecIn2 | 5346 | 6306 | 0 | 224 | 380 | 392 | 166 | 392 |
+| BuildPlayer-BioSecIn3 | 5631 | 6738 | 0 | 208 | 330 | 357 | 172 | 350 |
+| BuildPlayer-Castle | 4397 | 4920 | 0 | 383 | 356 | 395 | 188 | 393 |
+| BuildPlayer-Cemetery | 1876 | 2353 | 0 | 176 | 161 | 192 | 110 | 192 |
+| BuildPlayer-Church | 2137 | 2593 | 0 | 171 | 410 | 443 | 140 | 429 |
+| BuildPlayer-CityOfSun | 2225 | 2953 | 1 | 152 | 487 | 612 | 175 | 543 |
+| BuildPlayer-Dam | 2671 | 3156 | 0 | 215 | 517 | 549 | 235 | 541 |
+| BuildPlayer-DeadZone | 2123 | 2408 | 0 | 213 | 433 | 433 | 185 | 419 |
+| BuildPlayer-Desert | 1744 | 2217 | 0 | 158 | 122 | 150 | 86 | 149 |
+| BuildPlayer-DestroyedFactory | 1422 | 1730 | 0 | 41 | 184 | 278 | 74 | 277 |
+| BuildPlayer-EastSide | 3105 | 3507 | 1 | 837 | 163 | 191 | 116 | 191 |
+| BuildPlayer-FieldsOfSolarPanels | 1628 | 2015 | 0 | 105 | 470 | 553 | 385 | 545 |
+| BuildPlayer-Forest | 4 | 10 | 0 | 0 | 0 | 0 | 0 | 0 |
+| BuildPlayer-GasStation | 1519 | 1806 | 0 | 73 | 415 | 549 | 58 | 549 |
+| BuildPlayer-GrindCity | 1423 | 1833 | 0 | 75 | 324 | 547 | 48 | 592 |
+| BuildPlayer-MilitaryBase | 1475 | 1705 | 0 | 125 | 119 | 121 | 54 | 120 |
+| BuildPlayer-MountainHotel | 2789 | 3041 | 0 | 122 | 624 | 631 | 196 | 631 |
+| BuildPlayer-NormanFarm | 1538 | 1888 | 0 | 130 | 339 | 382 | 110 | 382 |
+| BuildPlayer-Northtown | 2654 | 3939 | 2 | 566 | 433 | 446 | 145 | 444 |
+| BuildPlayer-NuclearPowerPlant | 2022 | 2464 | 0 | 158 | 151 | 168 | 91 | 168 |
+| BuildPlayer-OldHouse | 1966 | 2677 | 0 | 291 | 368 | 659 | 71 | 659 |
+| BuildPlayer-OldWoodlands | 844 | 1076 | 0 | 87 | 125 | 216 | 5 | 217 |
+| BuildPlayer-Prison | 3157 | 3475 | 0 | 83 | 311 | 359 | 199 | 359 |
+| BuildPlayer-Quarry | 2202 | 2837 | 0 | 213 | 385 | 500 | 105 | 500 |
+| BuildPlayer-RadioTower | 1665 | 2000 | 0 | 75 | 80 | 80 | 60 | 80 |
+| BuildPlayer-RoadCityOfSun | 532 | 742 | 0 | 9 | 80 | 194 | 150 | 194 |
+| BuildPlayer-RoadNorthtown | 1470 | 1632 | 0 | 44 | 76 | 88 | 61 | 88 |
+| BuildPlayer-RoadSpringfield | 1380 | 1719 | 0 | 31 | 347 | 487 | 14 | 487 |
+| BuildPlayer-RoadWoodlands | 1940 | 2438 | 0 | 213 | 388 | 614 | 21 | 614 |
+| BuildPlayer-Sewers | 6220 | 7422 | 0 | 652 | 226 | 246 | 114 | 238 |
+| BuildPlayer-Shelter | 4304 | 4983 | 0 | 422 | 505 | 513 | 142 | 497 |
+| BuildPlayer-ShootingRange | 1826 | 2282 | 0 | 53 | 365 | 596 | 77 | 592 |
+| BuildPlayer-SpaceCenter | 4133 | 4445 | 0 | 109 | 555 | 555 | 165 | 502 |
+| BuildPlayer-Springfield | 2639 | 3355 | 1 | 182 | 669 | 687 | 114 | 687 |
+| BuildPlayer-TransportShip | 1982 | 2314 | 0 | 161 | 298 | 304 | 131 | 304 |
+| BuildPlayer-Tunnel | 3563 | 4120 | 0 | 174 | 230 | 246 | 116 | 246 |
+| BuildPlayer-Void | 5 | 8 | 0 | 0 | 0 | 0 | 0 | 0 |
+| BuildPlayer-WinterForest | 2406 | 2870 | 0 | 211 | 131 | 138 | 107 | 138 |
+| BuildPlayer-Woodlands | 1014 | 1324 | 0 | 33 | 98 | 98 | 6 | 98 |
+| level0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| level1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **Total** | **117,268** | **141,080** | **8** | **10,870** | **14,888** | **17,822** | **5,637** | **17,642** |
 
 Six inactive class-137 renderers have a null mesh PPtr `(0,0)`. Two active
 owners have disabled class-23 renderers with a bound mesh
@@ -290,3 +291,105 @@ The positive editable Append succeeded; the same diagnostic artifact
 failed independent Append with a changed parent, changed instance,
 changed mesh, missing material slot, or repeated renderer. That temporary
 test artifact was not a library publication.
+
+## Expanded joins and Blender diagnostics
+
+The expanded eligibility column above refers to a frozen, sealed one-job
+pilot with supplemental AO, NoFog and tint enabled. Its worker summary
+digest was `049883df2281e9f230c9fd67af77f0cf420219e9a6b4aed246fb9774a2ba7031`.
+The source reader matched all 36,493 candidate owners and their ordered
+Transform chains plus 80,775 metadata HOLDs against the independently
+emitted scene stream. The join and actor matching took 63.667 seconds,
+404,604 KiB peak RSS, excluding census generation, Blender and publication.
+
+| Scope | Upstream links | Structurally eligible | Eligible variants | Eligible meshes | Members |
+|---|---:|---:|---:|---:|---:|
+| Expanded base | 33,472 | 17,235 | 928 | 927 | 46 |
+| Extra AO and NoFog | 51 | 46 | 46 | 46 | 2 |
+| Extra reviewed tint | 2,970 | 361 | 27 | 27 | 10 |
+| Union | 36,493 | 17,642 | 1,001 | 1,000 | 46 |
+
+These are **upper bounds for this cohort**, not exports. The union has
+16,641 repeated links by variant. Members overlap, and the 1,001 variants
+are globally distinct rather than the sum of members' distinct counts.
+The bounded pilot's plan had exactly one eligible, verified static link
+in Sewers plus four separate actor surfaces in Springfield. It had 99,622
+placement HOLDs and 17,641 NOT_RUN_BUDGET. No failed or unattempted
+variant was borrowed from a visual match. The final production ledger
+is authoritative for a separate full run.
+
+We also ran raw packet diagnostics, independently of the one-job pilot.
+The following rows are **different bounded previews**, not a single
+library or complete map set. All four passed Blender 5.3.1
+`--factory-startup --disable-autoexec`, relocation, reopen and fresh
+Collection Append. The same world checks ran on each readback.
+
+| Member | Selected/total | Pivots | Meshes | Materials | Texture IDs / datablocks | Max world error | Blender seconds |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Springfield | 32/2,639 | 76 | 5 | 3 | 3 / 5 | 8.307e-6 | 53.606 |
+| GrindCity | 5/1,423 | 24 | 5 | 5 | 7 / 7 | 1.631e-6 | 11.217 |
+| TrainStation | 4/1,762 | 9 | 1 | 1 | 2 / 2 | 1.944e-7 | 6.823 |
+| FiveAvenue | 2/6,456 | 13 | 1 | 2 | 3 / 3 | 1.089e-8 | 7.680 |
+
+- **Springfield** used 28 instances of one static source tuple plus a
+  scene-native rig attached once to its source chain (four surfaces, 39
+  actor pivots, 18 authored takes). Each readback evaluated all 2,790
+  supplied source instants and 22,967,280 actor vertices. Peak actor pose
+  error was 7.653e-6, peak corner normal error 4.489e-8. One placement was
+  original fixed LOD0. The collection is labeled `Animated`, not `Static`.
+- **GrindCity** used five verified AO packets. All 14,661 loops had their
+  authored UV0 and UV1 checked, with 8,680 placed vertices.
+- **TrainStation** repeated the eleven legacy HOLDs through the V2 ordered
+  worker. Four instances of `500ec7db…` passed the typed source gate
+  and reopened using the same mesh. Three `60517e29…` remained unreviewed;
+  four `43e07b28…` failed the combined mesh gate. This is in addition to,
+  not a repeat count of, the four-placement legacy subtree diagnostic.
+- **FiveAvenue** used the only structurally projectable mixed-material
+  pair found by checking all four duplicate-mesh keys in this cohort.
+  Renderers `9eab62d123923955ad0e576637f1fe5e4f1cb0e6f6034ea8ec4af353c0fc0067`
+  and `40abc51692de89028604cef64a99c55e8bde9230db7c392e47b4ce0b4ee4f30e`
+  share mesh `0eff19898ec2c86707d2d08eec9e2a3ac57fb522cfded2cb491a92220e3b9402`.
+  Their two distinct material IDs remained intact through one DATA and
+  one OBJECT material link, not copied geometry.
+
+Two more scene actors were tested unshifted, each under all six real
+parent pivots. Their standalone files use a documented precision offset;
+no such workaround was introduced in maps. Both failed direct world-space
+skinning validation at the existing 2e-5 absolute gate, so **their map
+placements only** remain HOLD with reason
+`scene_world_precision_requires_standalone_offset`.
+
+| Member | Renderer ID | Observed error |
+|---|---|---:|
+| MountainHotel | `5b49a70c487882468a4d692adcfe2ce0c3ea1de007eabd475794864cb9f841b5` | 3.341595804e-5 |
+| SpaceCenter | `c505c914c297721c3ddceecc505af78c6030ffc5258ca064382aad5a813636d9` | 2.025288195e-5 |
+
+A detached integration check on the **Springfield, GrindCity and
+TrainStation** diagnostic files passed all three: changed mount namespace,
+actual access denials for source, review, cache and staging, scripts-off
+reopen, fresh Append, editable copy, save and reopen. It rejected three
+altered Springfield receipts (clip set, active state, fixed LOD). Neither
+this nor partial lighting and motion coverage makes these maps READY.
+
+### Detached packed-image roles
+
+The V2 map verifier does not count Blender image datablocks as unique
+source textures. It verifies the packed digest, color space and alpha
+interpretation of each distinct role, and checks the actual texture nodes
+of every used material, including OBJECT-linked overrides. The same
+source ID may supply both static `NONE` and actor `CHANNEL_PACKED`
+images; their encoded payloads must agree. Duplicate roles, unused
+datablocks, a wrong material link or a silently replaced byte fail the
+gate. V1 reports without a V2 exchange retain the old library path.
+
+We regenerated Springfield from the same bound plan and packet hashes.
+Readback yielded **three** texture IDs, each with the expected actor
+role, and two also with static roles (five image datablocks). Their
+payload digests and maximum world error matched the first generation.
+The new file's SHA-256 was
+`c8b13aed5ba6fc11dbba0fe5bd939d24c95ea896f678e47b78bec3b480d4d51c`.
+Reopen, Append, isolated editing, save/reopen and four isolated negative
+checks took 62.473 seconds including generation. A removed role,
+changed alpha mode, changed color space and changed digest each failed
+the role check independently. Four new pure tests passed (42 pure
+scene tests; the three native opt-ins are counted separately above).

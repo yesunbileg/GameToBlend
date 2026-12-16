@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from functools import lru_cache
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -338,7 +337,7 @@ def readback(plan, packets, plan_sha, asset=None):
                   materials=len(mats), material_overrides=override_count, vertices=verts,
                   triangles=triangles, uv_loops=loops, uv1_loops=secondary_loops,
                   max_matrix_error=me, max_world_error=ve, max_static_quaternion_error=qe)
-    image_roles = {(k, "NONE"):v for k,v in packed.items()}
+    static_packed = dict(packed)
     if plan.get("rigs"):
         rig = scene_rig.readback(plan, col, nodes, source, asset)
         result["rig_check"] = rig
@@ -348,12 +347,13 @@ def readback(plan, packets, plan_sha, asset=None):
             result[k] = max(result[k], rig[k])
         for key, sha in rig["packed"].items():
             require(packed.setdefault(key, sha) == sha, "conflicting static and rig pixels")
-            image_roles[key, "CHANNEL_PACKED"] = sha
+    roles = scene_rig.image_roles(bpy.data.images, col.all_objects)
+    static = {r["texture_id"]: r["packed_sha256"] for r in roles if r["alpha_mode"] == "NONE"}
     require(result["meshes"] == len(bpy.data.meshes) and result["materials"] == len(bpy.data.materials)
-            and len(image_roles) == len(bpy.data.images)
-            and image_roles == {(im["gdatb_texture_id"], im.alpha_mode):hashlib.sha256(im.packed_file.data).hexdigest()
-                                for im in bpy.data.images}, "surplus or wrong dependencies")
-    return dict(result, images=len(packed), packed_sha256=packed, image_datablocks=len(image_roles))
+            and static == static_packed, "surplus or wrong dependencies")
+    result.update(images=len(packed), packed_sha256=packed, image_datablocks=len(roles), image_roles=roles)
+    scene_rig.check_roles(result, roles)
+    return result
 
 
 def verify(plan, packets, asset, plan_sha, receipt):

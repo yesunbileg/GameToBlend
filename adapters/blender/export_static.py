@@ -132,6 +132,13 @@ def check_color_proof(packet, report, sha256):
                 and row["backface_culled"] is True and error(row["max_linear_rgb_error"])
                 and type(count) is int and count > 0 and type(row["chromatic"]) is int
                 and 0 <= row["chromatic"] <= count, "wrong color proof")
+        require(("native_uv" in row) == (m.get("source_scope") == "prefab"), "prefab proof scope")
+        if "native_uv" in row:
+            if __package__:
+                from .material_ready import verify_prefab_color
+            else:
+                from material_ready import verify_prefab_color
+            verify_prefab_color(row, m["mesh"]["triangles"])
         require(("ao" in row) == ("ao" in m["slots"][i]), "missing or extra AO proof")
         if "ao" in row:
             branch = row["ao"]

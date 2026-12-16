@@ -217,6 +217,41 @@ def preview(root, row):
     return path, proof, rgb
 
 
+def _prefab_producer(row, proof, rgb):
+    """Enforce the pinned worker scope even before the independent material pass."""
+    from adapters.blender import prefab_root, proof_static
+    from adapters.blender.material_ready import verify_prefab_color
+
+    root = proof.get("prefab_root")
+    mat = proof.get("material")
+    require(
+        row.get("source_scope") == proof.get("source_scope") == "prefab"
+        and row.get("recipe_version") == "object-local-prefab.1"
+        and type(row.get("instances")) is int
+        and row["instances"] == 1
+        and type(row.get("slot")) is int
+        and row["slot"] == 0
+        and not row.get("typed_slots")
+        and all(row.get(k) == v for k, v in proof_static.PREFAB_IDS.items())
+        and isinstance(mat, dict)
+        and mat.get("mapping") == "wzdiffuse-v1"
+        and mat.get("packed_sha256") == proof_static.PREFAB_PNG
+        and mat.get("chromatic_samples") == rgb.get("chromatic") == proof["triangles"]
+        and type(rgb["chromatic"]) is int,
+        "prefab producer scope",
+    )
+    require(
+        isinstance(root, dict)
+        and type(root.get("world_corners")) is int
+        and root["world_corners"] == 3 * proof["triangles"]
+        and type(root.get("max_world_error")) in (float, int)
+        and 0 <= root["max_world_error"] < 1e-5,
+        "incomplete prefab root",
+    )
+    prefab_root.basis(root.get("source"))
+    verify_prefab_color(rgb, proof["triangles"])
+
+
 def validate_producer(row, proof, rgb):
     """Shared fresh and portable readback; typed and single-slot checks remain disjoint."""
     require(
@@ -237,6 +272,14 @@ def validate_producer(row, proof, rgb):
     for key in ("vertices", "triangles"):
         require(type(proof.get(key)) is int and proof[key] > 0, "invalid mesh counts")
     mat = proof.get("material")
+    if (
+        "source_scope" in row
+        or "source_scope" in proof
+        or "prefab_root" in proof
+        or "native_uv" in rgb
+        or row.get("recipe_version") == "object-local-prefab.1"
+    ):
+        _prefab_producer(row, proof, rgb)
     if row.get("typed_slots") is True:
         from adapters.blender.material_ready import verify_typed_receipt
 

@@ -1,14 +1,60 @@
 """Map-scoped actor assembly. Never center, retarget or flatten an actor here."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 
-import bpy
-from mathutils import Matrix
-import numpy as np
+if __package__:
+    from .verify_geometry import NORMAL_TOLERANCE, require
+else:
+    from verify_geometry import NORMAL_TOLERANCE, require
 
-from verify_geometry import NORMAL_TOLERANCE, require
+
+def image_roles(images, objects):
+    """Bind every packed image to its actual static or actor node usage."""
+    records, payloads, modes = {}, {}, {}
+    for image in images:
+        key = image.get("gdatb_texture_id")
+        mode = image.alpha_mode
+        space = image.colorspace_settings.name
+        require(key and mode in ("NONE", "CHANNEL_PACKED") and image.source == "FILE"
+                and not image.is_dirty and len(image.packed_files) == 1 and image.packed_file,
+                "missing map image role or payload")
+        value = hashlib.sha256(image.packed_file.data).hexdigest()
+        role = (key, mode, space)
+        require(role not in records and payloads.setdefault(key, value) == value,
+                "duplicate map role or conflicting source image")
+        records[role] = dict(texture_id=key, alpha_mode=mode, color_space=space, packed_sha256=value)
+        modes[image] = mode
+    checked, used = set(), set()
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        expected = "CHANNEL_PACKED" if obj.get("gdatb_actor_root") else "NONE"
+        for slot in obj.material_slots:
+            material = slot.material
+            require(material and material.node_tree, "missing map material")
+            key = (material.as_pointer(), expected)
+            if key in checked:
+                continue
+            checked.add(key)
+            for node in material.node_tree.nodes:
+                if node.type == "TEX_IMAGE":
+                    require(node.image and not node.mute and modes.get(node.image) == expected,
+                            "misbound actor or static map texture")
+                    used.add(node.image)
+    require(records and set(modes) == used, "unused map texture")
+    return [records[k] for k in sorted(records)]
+
+
+def check_roles(evidence, roles):
+    """A texture ID may have two alpha interpretations, never two payloads."""
+    packed = {r["texture_id"]: r["packed_sha256"] for r in roles}
+    actor = {r["texture_id"]: r["packed_sha256"] for r in roles if r["alpha_mode"] == "CHANNEL_PACKED"}
+    require(roles == evidence.get("image_roles") and len(roles) == evidence["image_datablocks"]
+            and evidence["images"] == len(packed) and packed == evidence["packed_sha256"]
+            and actor == evidence.get("rig_check", {}).get("packed", {}), "map image role proof")
 
 
 def projection_tags(row):
@@ -19,8 +65,12 @@ def projection_tags(row):
 
 def verify_map_actions(proof, col):
     """Independent public-collection guard; a standalone asset is not a placement."""
+    import bpy
+    from mathutils import Matrix
     rigs = proof.get("rigs", [])
     objects = list(col.all_objects)
+    if "exchange" in proof:
+        check_roles(proof["checks"]["reopen"], image_roles(bpy.data.images, objects))
     actor = [obj for obj in objects if obj.get("gdatb_actor_root")]
     pivots = [obj.get("gdatb_instance_id") for obj in objects if obj.type == "EMPTY"]
     require(None not in pivots and len(set(pivots)) == len(pivots), "missing or repeated actor/static pivot")
@@ -89,6 +139,7 @@ def verify_map_actions(proof, col):
 
 
 def build(plan, nodes, group):
+    import bpy
     import rig_contract
     import rig_source
     row, = plan["actors"]
@@ -129,6 +180,7 @@ def build(plan, nodes, group):
 
 
 def _geometry(mesh, part):
+    import numpy as np
     require(len(mesh.uv_layers) == len(part["uv"]) and mesh.has_custom_normals
             and [tuple(f.vertices) for f in mesh.polygons] == [(a, c, b) for a,b,c in part["faces"]]
             and np.array_equal([list(v.co) for v in mesh.vertices],
@@ -152,6 +204,8 @@ def _geometry(mesh, part):
 
 def readback(plan, col, nodes, source, asset):
     """Rebuild each expected sample from native local TRS and source bind matrices."""
+    import bpy
+    import numpy as np
     import rig_contract as contract
     import rig_oracle as oracle
     import verify_rig as checks

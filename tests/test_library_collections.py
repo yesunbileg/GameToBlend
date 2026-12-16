@@ -86,6 +86,8 @@ class Supplements(unittest.TestCase):
 
     def test_full_scene_claims_and_cross_build_not_allowed(self):
         self.assertEqual(extra.describe(self.db, self.scene)["category"], "Maps")
+        with self.assertRaisesRegex(ValueError, "collection exchange"):
+            extra.describe(self.db, self.scene | {"rigs": []})
         for patch in (
             dict(build_id="6" * 64),
             dict(full_scene=True),
@@ -178,6 +180,9 @@ class Supplements(unittest.TestCase):
         with self.assertRaises(ValueError):
             extra.describe(self.db, actor | dict(recipe_version="rig-local-1"))
         self.assertEqual(extra.describe(self.db, actor)["category"], "Characters")
+        for added in ("action_assets", "direct_ids", "source_layout_sha256"):
+            with self.subTest(stripped=added), self.assertRaisesRegex(ValueError, "collection exchange"):
+                extra.describe(self.db, actor | {added: []})
         for invalid in (
             [],
             [graph, graph],

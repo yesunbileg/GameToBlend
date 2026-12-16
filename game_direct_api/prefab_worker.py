@@ -93,7 +93,9 @@ def _readback(result,h,texture_sha):
     case = checked_case(check_packet(packet),h)
     require(all(row[key] == case[key] for key in static_packets.FIELDS)
             and gate.encode(case) == gate.encode(record["case"]), "wrong prefab source binding")
-    _,proof,_ = gate.preview(result,row)
+    from adapters.blender.material_ready import verify_prefab_color
+    _,proof,rgb = gate.preview(result,row)
+    verify_prefab_color(rgb,proof["triangles"])
     outcome,recipe = record["outcome"],record["recipe"]
     require(recipe["recipe_version"] == RECIPE and recipe["texture_census_sha256"] == texture_sha
             and proof.get("source_scope") == "prefab" and row["sha256"] == outcome["artifact_sha256"]

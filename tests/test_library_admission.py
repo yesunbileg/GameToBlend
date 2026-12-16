@@ -172,3 +172,97 @@ class CatalogV2(unittest.TestCase):
         inputs["witness_bytes"]["static"] = inputs["witness_bytes"]["rgb"]
         with self.assertRaises(ValueError):
             verify_bytes(inputs)
+
+
+class PrefabAdmission(unittest.TestCase):
+    def test_standalone_producer_requires_both_uv_grids_and_one_real_root(self):
+        # Schema-boundary fixture only, not an authorization for READY.
+        from adapters.blender import proof_static as static, prefab_root
+
+        ids = static.PREFAB_IDS
+        row = dict(
+            ids,
+            sha256="1" * 64,
+            slot=0,
+            instances=1,
+            source_scope="prefab",
+            recipe_version="object-local-prefab.1",
+        )
+        root = dict(source=prefab_root._SOURCE, world_corners=288, max_world_error=0.0)
+        mapping = "wzdiffuse-v1"
+        tint = [0.6274510025978088] * 3
+        material = dict(
+            mapping=mapping,
+            property="_MainTex",
+            cull="Back",
+            material_id=ids["material_id"],
+            shader_sha256=gate.RECIPES[mapping],
+            texture_id=ids["texture_id"],
+            packed_sha256=static.PREFAB_PNG,
+            tint_property="_StandaloneColor",
+            tint=tint + [1.0],
+            centroid_samples=96,
+            chromatic_samples=96,
+        )
+        proof = dict(
+            ids,
+            sha256=row["sha256"],
+            schema="gdatb.static.receipt.v1",
+            status="STATIC_PREVIEW",
+            runtime_verified=False,
+            ready=False,
+            build=gate.BUILD,
+            game=gate.GAME,
+            checks=["scripts_off_reopen", "fresh_object_append"],
+            material_views=1,
+            manifest_sha256="2" * 64,
+            vertices=178,
+            triangles=96,
+            material=material,
+            source_scope="prefab",
+            prefab_root=root,
+        )
+        uv = dict(
+            samples_per_pixel=64,
+            uv_centroids=96,
+            obj_rgb_error=1e-6,
+            decimal_rgb_error=2e-6,
+            stored_rgb_error=3e-6,
+            source_rgb_error=4e-6,
+        )
+        rgb = dict(
+            blend_sha256=row["sha256"],
+            backface_culled=True,
+            uv_centroids=96,
+            chromatic=96,
+            tint=tint,
+            max_linear_rgb_error=4e-6,
+            native_uv=uv,
+        )
+        gate.validate_producer(row, proof, rgb)
+        for key, value in (
+            ("source_scope", None),
+            ("recipe_version", "ordinary"),
+            ("instances", True),
+            ("mesh_id", "c" * 64),
+            ("shader_id", "b" * 64),
+            ("slot", 1),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                gate.validate_producer(dict(row, **{key: value}), proof, rgb)
+        for altered in (
+            dict(root, world_corners=285),
+            dict(root, max_world_error=1e-5),
+            dict(root, source=dict(root["source"], rotation=[0.0, 0.0, 0.0, 1.0])),
+        ):
+            with self.subTest(root=altered), self.assertRaises(ValueError):
+                gate.validate_producer(row, dict(proof, prefab_root=altered), rgb)
+        for altered_rgb in (
+            dict(rgb, native_uv=None),
+            dict(rgb, chromatic=0),
+            dict(rgb, max_linear_rgb_error=1e-6),
+            dict(rgb, native_uv=dict(uv, samples_per_pixel=1)),
+            dict(rgb, native_uv=dict(uv, source_rgb_error=1e-5)),
+        ):
+            with self.subTest(rgb=altered_rgb), self.assertRaises(ValueError):
+                gate.validate_producer(row, proof, altered_rgb)

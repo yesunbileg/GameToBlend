@@ -745,6 +745,9 @@ def collection_data(request, appended):
             "wrong rig or clip",
         )
         if "exchange" in proof:
+            from rig_portable import verify_actor
+
+            check(verify_actor(col, proof, appended=appended), "invalid local Action, channel or rig")
             actions = {a["source_clip"]: a for a in bpy.data.actions}
             check(
                 set(actions) == set(proof["direct_ids"]["clip"])
@@ -790,6 +793,11 @@ def verify_collection(request):
     check(digest(path) == request["sha256"], "relocated collection hash")
     with bpy.data.libraries.load(str(path), link=False, assets_only=True) as (assets, _):
         check(assets.collections == [name], "expected one discoverable Asset Browser collection")
+        if request["category"] == "Characters" and "exchange" in request["proof"]:
+            check(
+                sorted(assets.actions) == sorted(t["name"] for t in request["proof"]["action_assets"]),
+                "missing or extra Action assets",
+            )
     check(
         "FINISHED" in bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=True, use_scripts=False),
         "collection scripts-off reopen",
@@ -839,8 +847,18 @@ def challenge(jobs):
     if not path.exists():
         return None
     payload = json.loads(path.read_bytes())
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from game_direct_api import dots_v2
+
     check(
-        payload["driver_sha256"] == digest(Path(__file__))
+        Path(dots_v2.__file__) == Path("/trusted/game_direct_api/dots_v2.py"),
+        "unexpected contract origin",
+    )
+    root = Path("/trusted")
+    mounted = {str(f.relative_to(root)): digest(f) for f in root.rglob("*.py")}
+    check(
+        payload["trusted_sha256"] == dots_v2.digest(mounted)
+        and payload["driver_sha256"] == digest(Path(__file__))
         and os.readlink("/proc/self/ns/mnt") != payload["namespace"],
         "mount isolation missing",
     )
@@ -854,7 +872,10 @@ def challenge(jobs):
             continue
         raise ValueError("unexpected access to private input")
     return dict(
-        driver_sha256=payload["driver_sha256"], mount_namespace_changed=True, denied=sorted(targets)
+        driver_sha256=payload["driver_sha256"],
+        trusted_sha256=payload["trusted_sha256"],
+        mount_namespace_changed=True,
+        denied=sorted(targets),
     )
 
 
@@ -898,6 +919,13 @@ def saved_edit(job):
             and digest(original) == original_sha,
             "edit persistence or link check failed",
         )
+        if job.get("category") == "Characters" and "exchange" in job["proof"]:
+            from rig_portable import verify_actor
+
+            check(
+                verify_actor(bpy.data.collections[job["name"]], job["proof"], appended=True),
+                "Action or rig changed after local edit",
+            )
     return True
 
 

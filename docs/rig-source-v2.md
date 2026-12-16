@@ -38,7 +38,7 @@ verify_source(source)
 PY
 export GDATB_TEST_RIG_V2="$RIG_PRIVATE/delivery/rig-v2-receipts.json"
 python3 -B -m unittest -v tests.test_rig_run tests.test_rig_adapter tests.test_rig_complete \
-  tests.test_rig_receipt_v2 examples.rig_source.test_color tests.test_library_rig
+  tests.test_rig_receipt_v2 tests.test_rig_portable examples.rig_source.test_color tests.test_library_rig
 ```
 
 The catalog alone is available from
@@ -269,3 +269,37 @@ saved-edit isolation and any READY decision remain separate gates.
   final run emitted 8 PREVIEW files, 0 technical failures and 0 deferred
   actor exports. Unsupported bindings stay HOLD; this is not a claim that
   all 555 Avatars have complete Blender equivalents.
+
+## Supplemental portable-Action gate
+
+A V2 worker now derives a `gdatb.rig-action-layout.v1` witness directly
+from the player-checked source packet. Each actor binds its parent chain,
+active material-to-image/UV bindings and ordered per-take layout. The layout
+identifies the original Transform of each slot, channel path, component,
+key count, all operative float32 control coordinates and the sparse-default
+map. No source names are used to select motion. Missing or unversioned
+V2 witnesses fail the new gate; the original V2 digest above is historical
+PREVIEW evidence only. Legacy V1 import is a separate path.
+
+For this supplemental test the original eight files were not rebuilt.
+The original packet (`527c89f57e76f5deba89500ce9f2212c1efd5d895609c63c9ff4e43419b42647`)
+was checked, the new witness was derived and the rest of each receipt was
+compared with its original. The census recomputed identically. The separate
+report SHA-256 was `3c5d70bd3fac904b817d5d449435abef7681e30068b6e258dd8fd9fa1d9c3d5f`.
+Use fresh output and reports for any new run; this is not a receipt migration
+or a substitute for source playback and CPU checks.
+
+- Blender 5.3.1, scripts off: Actions in all eight files were discoverable.
+  All originals reopened and appended into fresh empty scenes with the same 64 Action assignments,
+  1,844 slots, 17,945 scalar curves and 443,881 source keys. Checks include
+  exact key timing, strip bounds, active/muted tracks, target identity,
+  sparse defaults, vertex groups, ordered bind/weight records, constraints and all packed maps.
+  Original file hashes matched before and after.
+- Rejected eight in-memory faults: missing sparse defaults, muted active
+  track, reassigned slot, changed controller, disabled skin modifier,
+  substituted non-base image digest, wrong non-base sampler and changed
+  source key. This test never saves an edit. The library's separate
+  isolation run must verify persistence on a private copy.
+- Passed 32 Python tests including the new witness requirement, rejecting
+  366/366 rehashed mutations on real reports and 44/44 on synthetic data.
+  No change in PREVIEW/READY status or source tolerances.

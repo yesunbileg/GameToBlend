@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 
 from .dots import require
+from .dots_v2 import digest
 from .library_gate import encode, file_hash
 
 _active = ContextVar("library_isolation", default=None)
@@ -82,6 +83,37 @@ def verification_context(targets, *, log_dir=None):
         _active.reset(token)
 
 
+def trusted_files(driver):
+    """Exact source allowlist kept outside the data and review volumes."""
+    package = driver.parents[2] / "game_direct_api"
+    adapter_names = (
+        "library_asset",
+        "preview_static",
+        "material_ready",
+        "proof_static",
+        "prefab_root",
+        "scene_rig",
+        "verify_geometry",
+        "preview_mesh",
+        "preview_material",
+        "slot_packet",
+        "material_sampling",
+        "rig_contract",
+        "rig_portable",
+        "rig_source",
+        "rig_oracle",
+        "rig_material",
+        "verify_rig",
+    )
+    script_paths = [package / name for name in ("__init__.py", "dots.py", "dots_v2.py")]
+    script_paths.extend(driver.parent / (name + ".py") for name in adapter_names)
+    return script_paths
+
+
+def trusted_digest(driver):
+    return digest({str(f.relative_to(driver.parents[2])): file_hash(f) for f in trusted_files(driver)})
+
+
 def command(executable, driver, mode, requests, directory):
     """Only verified copies, pinned checker scripts and runtime data are visible."""
     require(isolated() and mode in ("verify", "collection"), "invalid detached verification")
@@ -114,6 +146,7 @@ def command(executable, driver, mode, requests, directory):
                     targets=targets,
                     namespace=os.readlink("/proc/self/ns/mnt"),
                     driver_sha256=file_hash(driver),
+                    trusted_sha256=trusted_digest(driver),
                 )
             )
         )
@@ -147,11 +180,20 @@ def command(executable, driver, mode, requests, directory):
     else:
         cmd.extend(("--ro-bind", str(executable.parent), "/blender"))
         exe = "/blender/" + executable.name
+    # Preserve the checkout-relative package boundary without exposing the
+    # project, caches or user profile. Blender scripts import siblings, and
+    # the independent material/rig checks import only the two DOTS contracts.
+    trusted = Path("/trusted")
+    for script in trusted_files(driver):
+        require(
+            script.is_file()
+            and script.resolve(strict=True) == script
+            and str(script) not in targets.values(),
+            "unexpected trusted verifier script",
+        )
+        cmd.extend(("--ro-bind", str(script), str(trusted / script.relative_to(driver.parents[2]))))
     cmd.extend(
         (
-            "--ro-bind",
-            str(driver.parent),
-            "/trusted",
             "--bind",
             str(directory),
             "/work",
@@ -182,7 +224,7 @@ def command(executable, driver, mode, requests, directory):
             "--python-exit-code",
             "91",
             "--python",
-            "/trusted/" + driver.name,
+            "/trusted/adapters/blender/" + driver.name,
             "--",
             mode,
             "/work/jobs.json",
@@ -196,6 +238,7 @@ def check_receipt(receipt, driver):
     require(
         isinstance(receipt, dict)
         and receipt.get("driver_sha256") == file_hash(driver)
+        and receipt.get("trusted_sha256") == trusted_digest(driver)
         and receipt.get("denied") == list(PROBES)
         and receipt.get("mount_namespace_changed") is True
         and receipt.get("edit_saved_reopened") is True,

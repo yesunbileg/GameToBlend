@@ -155,6 +155,12 @@ def _actor(db, d):
 
 
 def describe(db, doc):
+    # A legacy envelope never had V2 actor identities, layout or map rigs.
+    require(
+        "exchange" in doc
+        or not ({"action_assets", "direct_ids", "source_layout_sha256", "rigs"} & doc.keys()),
+        "stripped collection exchange",
+    )
     checks = doc.get("checks")
     require(
         doc.get("status") == "PREVIEW"

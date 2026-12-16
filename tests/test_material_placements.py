@@ -17,10 +17,10 @@ class OrderedPlacements(unittest.TestCase):
             dict(scope, schema="gdatb.transform.v1", instance_id=identity(2), path_id="2"),
             dict(scope, schema="gdatb.scene.v1", renderer_id=identity(3), renderer_path_id="3",
                  owner_id=identity(1), path_id="1", instance_id=identity(2), transform_path_id="2",
-                 mesh_id="c"*64, material_ids=["f"*64, "e"*64, "f"*64], submeshes=3, runtime_verified=False,
+                 mesh_id="c"*64, material_ids=["f"*64, "e"*64, "f"*64], submeshes=3, flags=[], runtime_verified=False,
                  shader_sha256=["d"*64, "b"*64, "d"*64]),
             dict(scope, schema="gdatb.scene_summary.v1", renderer_count=1, transforms=1, verified_sources=77,
-                 runtime_verified=False, duplicates=0, missing=0),
+                 runtime_verified=False, duplicates=0, missing=0, resolved=1, unowned_renderers=0, owners=1),
         ]
         self.materials = {"e"*64: dict(material_id="e"*64, shader_sha256="b"*64, shader_kind="shader",
                                         recipe=None, reason="unreviewed_shader_hash"),
@@ -53,3 +53,11 @@ class OrderedPlacements(unittest.TestCase):
         for sidecars in ([], [uv, uv], [dict(uv, uv=[[1.]])]):
             with self.assertRaises(ValueError):
                 review.placements([self.rows[0], *sidecars, self.rows[1], summary], self.materials)
+
+    def test_zero_slot_hold_is_an_observed_renderer_not_an_absent_row(self):
+        node, renderer, summary = self.rows
+        renderer = dict(renderer, material_ids=[], shader_sha256=[], flags=["missing_material"])
+        result = review.placements([node, renderer, dict(summary, missing=1, resolved=0)], self.materials)
+        self.assertEqual(result["unbound"][0]["status"], "HOLD")
+        with self.assertRaises(ValueError):
+            review.placements([node, renderer, summary], self.materials)

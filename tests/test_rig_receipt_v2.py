@@ -34,7 +34,8 @@ def sample():
         "loop_time": False,
         "opaque_count": 0,
         "streamed": [],
-        "bindings": [{"width": 3}],
+        "dense": {"curves": 0},
+        "bindings": [{"width": 3, "attribute": 1, "offset": 0, "node": root["id"]}],
         "constants": [0.0, 1.0, 2.0],
     }
     profile = "actor-" + rid[:24]
@@ -73,7 +74,14 @@ def sample():
                 "positions": [0, 1, 2],
             }
         ],
-        "materials": {mid: {"source": material, "shader": ref(12, 48), "palette": None}},
+        "materials": {
+            mid: {
+                "source": material,
+                "shader": ref(12, 48),
+                "palette": None,
+                "bindings": {"_MainTex": {"active": True, "uv": 0, "texture_id": tid}},
+            }
+        },
         "images": {
             tid: {
                 "source": image,
@@ -252,6 +260,14 @@ class ReceiptTests(unittest.TestCase):
             (j + ("takes", 0, "positions"), [654321]),
             (j + ("takes", 0, "binding_sha256"), "4" * 64),
             (j + ("profile",), "other"),
+            (j + ("portable_actions",), {}),
+            (j + ("portable_actions", "schema"), "unversioned"),
+            (j + ("portable_actions", "takes", 0, "source_clip"), "4" * 64),
+            (j + ("portable_actions", "takes", 0, "slots"), 0),
+            (j + ("portable_actions", "takes", 0, "channels"), 1),
+            (j + ("portable_actions", "takes", 0, "sparse_sha256"), "4" * 64),
+            (j + ("portable_actions", "takes", 0, "layout_sha256"), "4" * 64),
+            (j + ("portable_actions", "takes", 0, "controls_sha256"), "4" * 64),
             (j + ("source_apply_root_motion",), not doc["exchange"]["job"]["source_apply_root_motion"]),
             (j + ("root_motion_replayed",), True),
         ]
@@ -274,6 +290,18 @@ class ReceiptTests(unittest.TestCase):
         for path, value in variants:
             with self.subTest(path=path), self.assertRaises(ValueError):
                 rc.validate_report(changed(doc, path, value))
+
+    def test_versioned_action_proof_is_mandatory(self):
+        doc = sample()
+        job = doc["exchange"]["job"]
+        self.assertEqual(job.get("portable_actions", {}).get("schema"), "gdatb.rig-action-layout.v1")
+        proof = job.pop("portable_actions")
+        self.assertEqual(proof["takes"][0]["slots"], 1)
+        self.assertEqual(proof["takes"][0]["channels"], 3)
+        self.assertEqual(proof["takes"][0]["sparse_sha256"], rc.v2.digest({}))
+        doc["exchange"]["receipt"]["job_sha256"] = rc.v2.digest(job)
+        with self.assertRaises(ValueError):
+            rc.validate_report(doc)
 
     def test_rehashed_failures_rejected(self):
         doc = sample()

@@ -1,5 +1,16 @@
 """Offline linear-RGB reference. No Blender, no inferred material parameters."""
 from math import floor, isfinite
+from struct import pack, unpack
+
+
+def native_centers(points, faces):
+    """Restore the exact binary32 vertex values before averaging in binary64.
+
+    Rust emits shortest-roundtrip OBJ decimals for source f32 UVs. Averaging
+    the decimal spellings directly can move a centroid by an entire f32 ULP.
+    """
+    vertices = [unpack("<ff", pack("<ff", *point)) for point in points]
+    return [tuple(sum(vertices[v][axis] for v in face) / 3 for axis in (0, 1)) for face in faces]
 
 
 def mapped_uv(uv, scale, offset, orientation):

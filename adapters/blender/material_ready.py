@@ -231,6 +231,21 @@ def verify_typed_receipt(row, proof, rgb):
 
 
 @_guard
+def verify_prefab_color(rgb, count):
+    """All controls are mandatory. The reported error is the worst, not the best."""
+    native = rgb.get("native_uv")
+    _check(static._integer(count) and count == 96 and isinstance(native, dict)
+           and static._integer(native.get("samples_per_pixel"))
+           and native["samples_per_pixel"] == 64 and static._integer(native.get("uv_centroids"))
+           and static._integer(rgb.get("uv_centroids")) and native["uv_centroids"] == rgb["uv_centroids"] == count,
+           "prefab CPU coverage")
+    errors = [native.get(key) for key in (
+        "obj_rgb_error", "decimal_rgb_error", "stored_rgb_error", "source_rgb_error")]
+    _check(all(_below(v) for v in errors) and _below(rgb.get("max_linear_rgb_error"))
+           and rgb["max_linear_rgb_error"] == max(errors), "prefab CPU RGB error")
+
+
+@_guard
 def _prefab_scope(job, row, proof):
     _check(all(item.get("source_scope") == "prefab" for item in (job, row, proof))
            and row["recipe_version"] == "object-local-prefab.1" and static._integer(row["instances"])
@@ -362,6 +377,7 @@ def _validate_job(job, row, proof, rgb):
     if (any("source_scope" in x for x in (job, row, proof)) or row["material_id"] == static.PREFAB_IDS["material_id"]
             or deps[1]["sha256"] == static.PREFAB_MATERIAL):
         _prefab_scope(job, row, proof)
+        verify_prefab_color(rgb, job["triangles"])
         prefab_root.basis(job["prefab_root"])
         root = proof["prefab_root"]
         _check(_sha(root["source"]) == _sha(job["prefab_root"]) and _below(root["max_world_error"])
@@ -451,6 +467,8 @@ def verify_diffuse_evidence(evidence, *, row, proof, rgb):
                "tint", "sampling", "chromatic", "uv_centroids", "backface_culled")),
            "opaque and culled RGB coverage")
     if "prefab_root" in job:
+        verify_prefab_color(witness, job["triangles"])
+        _check(_sha(witness["native_uv"]) == _sha(rgb["native_uv"]), "independent prefab CPU evidence")
         _check(_sha(sample["prefab_root"]) == _sha(proof["prefab_root"]), "changed root")
     return True
 
@@ -689,7 +707,9 @@ def _probe(directory, asset):
     else:
         _check(obj.matrix_world == Matrix.Identity(4) and "gdatb_source_scope" not in obj, "local frame")
     centers = [tuple(sum(geometry[1][v][axis] for v in face) / 3 for axis in (0, 1)) for face in geometry[3]]
-    report["swatch"] = sw._sample_slot(packet, m["slots"][0], 0, obj, centers, directory, include_alpha=True)
+    source_uv = sw.native_centers(geometry[1], geometry[3]) if "prefab_root" in job else None
+    report["swatch"] = sw._sample_slot(packet, m["slots"][0], 0, obj, centers, directory,
+                                       include_alpha=True, source_uv=source_uv)
     _check(_hash(asset) == saved and _hash(directory / "manifest.json") == report["manifest_sha256"],
            "stable source")
     print("DIFFUSE_WITNESS", json.dumps(report, allow_nan=False))

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from preview_static import digest, parse_obj, validate
 from proof_static import AO_SHADER, CORE_SCHEMA, CORE_SHADER, NOFOG_SHADER, SLOT_PROFILE, check_packet, emission_strength
 from verify_geometry import require
-from material_sampling import expected
+from material_sampling import expected, native_centers
 
 WZ_DIFFUSE = "75fb554d3eddaff21fc48493db5992d8dedcaab8c6386c660384d002ccdb8143"
 TOLERANCE = 1e-5
@@ -77,7 +77,7 @@ def sample(n, count, *, spp=1):
     scene.camera.location = (n / 2, n / 2, 3)
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
-    require(type(spp) is int and spp in (1, 16), "unreviewed sample count")
+    require(type(spp) is int and spp in (1, 16, 64), "unreviewed sample count")
     scene.cycles.samples = spp
     scene.cycles.use_adaptive_sampling = False
     scene.cycles.use_denoising = False
@@ -129,7 +129,8 @@ def main():
             uv1 = m["mesh"]["uv1"]["uv"]
             secondary = [tuple(sum(uv1[v][axis] for v in face) / 3 for axis in (0, 1))
                          for face, group in zip(geometry[3], geometry[4], strict=True) if group == index]
-        report = _sample_slot(packet, view, index, obj, centers, root, secondary)
+        source_uv = native_centers(geometry[1], geometry[3]) if m.get("source_scope") == "prefab" else None
+        report = _sample_slot(packet, view, index, obj, centers, root, secondary, source_uv=source_uv)
         if m.get("profile") == SLOT_PROFILE:
             report.update(slot=index, material_id=m["material_ids"][index])
         reports.append(report)
@@ -150,7 +151,7 @@ def _params(info):
     return {k: info[k] for k in ("scale", "offset", "orientation", "sampler") if k in info}
 
 
-def _sample_slot(packet, m, index, obj, centers, root, secondary=None, *, include_alpha=False):
+def _sample_slot(packet, m, index, obj, centers, root, secondary=None, *, include_alpha=False, source_uv=None):
     tint = recipe(packet, m, index)
     require(centers, "empty submesh")
     srgb = m["texture"]["color_space"] == 1
@@ -186,12 +187,14 @@ def _sample_slot(packet, m, index, obj, centers, root, secondary=None, *, includ
             factors.append(sample_rgb[0] ** m["ao_intensity"])
         mesh.uv_layers.active = mesh.uv_layers["UV0"]
         mesh.uv_layers["UV0"].active_render = True
-    # Every AO sample, including controls, uses the same fixed ray count.
-    # No retries or UV substitution based on the error of an individual face.
-    spp = 16 if secondary is not None else 1
+    # Fixed by verified source profile before sampling; no per-face retries.
+    prefab = packet["manifest"].get("source_scope") == "prefab"
+    require((source_uv is not None) == prefab, "prefab source controls")
+    spp = 64 if prefab else (16 if secondary is not None else 1)
     shader, emit = emission(obj.active_material)
-    actual, error, sensitivity = check_channel(n, samples, read_pixels(root / m.get("texture_file", "texture.png")),
-                                               srgb, tint, factors=factors, spp=spp, **_params(m["texture"]))
+    pixels = read_pixels(root / m.get("texture_file", "texture.png"))
+    actual, error, sensitivity = check_channel(n, samples, pixels, srgb, tint, factors=factors,
+                                               spp=spp, **_params(m["texture"]))
     sampler = m["texture"].get("sampler", "repeat")
     report = {
         "uv_centroids": len(centers), "max_linear_rgb_error": error,
@@ -201,9 +204,31 @@ def _sample_slot(packet, m, index, obj, centers, root, secondary=None, *, includ
         "chromatic": sum(max(a[:3]) - min(a[:3]) > TOLERANCE for a in actual[:len(centers)]),
         "scope": "Base color and culling only; not gameplay, lighting or shader parity.",
     }
+    if prefab:
+        # Preserve every existing OBJ probe. Independently evaluate the
+        # centroid of the *source f32 vertices* on a second complete grid.
+        require(not factors and "emission" not in m and len(source_uv) == len(centers), "prefab slot")
+        bpy.data.objects.remove(target, do_unlink=True)
+        target, points = grid(obj, source_uv, n)
+        params = _params(m["texture"])
+        controls, stored, _ = check_channel(n, points, pixels, srgb, tint, spp=spp, **params)
+
+        def unrounded(values, coordinates):
+            ref = [expected(*pixels, srgb, uv, tint, **params)[0] for uv in coordinates]
+            delta = max(abs(a[c] - b[c]) for a, b in zip(values[:-1], ref, strict=True) for c in range(3))
+            require(isfinite(delta) and delta < TOLERANCE, f"unrounded UV RGB error {delta:.8g}")
+            return delta
+
+        decimal = unrounded(actual, centers)
+        native = unrounded(controls, source_uv)
+        report["native_uv"] = dict(samples_per_pixel=spp, uv_centroids=len(source_uv), obj_rgb_error=error,
+                                   decimal_rgb_error=decimal, stored_rgb_error=stored, source_rgb_error=native)
+        report["max_linear_rgb_error"] = max(error, decimal, stored, native)
+    del pixels
     if include_alpha:
-        report["front_alpha_error"] = max(abs(a[3] - 1.) for a in actual[:-1])
-        report["back_rgba_error"] = max(abs(a) for a in actual[-1])
+        groups = (actual, controls) if prefab else (actual,)
+        report["front_alpha_error"] = max(abs(a[3] - 1.) for group in groups for a in group[:-1])
+        report["back_rgba_error"] = max(abs(a) for group in groups for a in group[-1])
     if "emission" in m:
         color = shader.inputs["Emission Color"].links[0].from_socket
         obj.active_material.node_tree.links.new(color, emit.inputs["Color"])

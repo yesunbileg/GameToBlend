@@ -56,7 +56,10 @@ def placements(rows, materials):
             continue
         require(row["runtime_verified"] is False, "offline evidence only")
         if row["schema"] == "gdatb.scene_summary.v1":
-            require(row["verified_sources"] == 77 and row["missing"] == row["duplicates"] == 0
+            require(row["verified_sources"] == 77 and row["duplicates"] == 0
+                    and row["unowned_renderers"] == 0 and row["owners"] == row["renderer_count"]
+                    and row["missing"] == by_scene[key]["missing"]
+                    and row["resolved"] == row["renderer_count"] - row["missing"]
                     and all(row[k] == by_scene[key][k] for k in ("renderer_count", "transforms")),
                     "wrong scene summary")
             require(row.get("uv1_meshes", 0) == by_scene[key]["uv1_meshes"]
@@ -68,9 +71,14 @@ def placements(rows, materials):
                 and row["owner_id"] == asset("path_id") and row["instance_id"] == asset("transform_path_id")
                 and row["instance_id"] in transforms and row["renderer_id"] not in renderers, "renderer binding")
         renderers.add(row["renderer_id"])
+        # "missing" counts renderer dependencies, not absent census rows.
+        # It includes the two real zero-slot renderers, which must remain HOLD.
+        if any(flag.startswith("missing_") for flag in row["flags"]):
+            by_scene[key]["missing"] += 1
         by_scene[key]["renderer_count"] += 1
         ids, shaders = row["material_ids"], row["shader_sha256"]
-        require(len(ids) == len(shaders), "shader order")
+        require(len(ids) == len(shaders) and (ids or "missing_material" in row["flags"]),
+                "shader order or missing-material evidence")
         slots = []
         for index, (ident, shader) in enumerate(zip(ids, shaders, strict=True)):
             require(ident in materials, "missing material")
@@ -95,6 +103,7 @@ def placements(rows, materials):
             (multiple if ids else unbound).append(entry)
     require(closed and set(by_scene) == closed, "unclosed scene stream")
     return dict(scenes=len(closed), transforms=len(transforms), renderers=len(renderers),
+                missing_dependencies=sum(c["missing"] for c in by_scene.values()),
                 uv1_sidecars=len(secondary), ao_uv1=ao, references=refs, placed_materials=len(counts), counts=counts, unbound=unbound, multiple=multiple)
 
 
