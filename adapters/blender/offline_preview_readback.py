@@ -14,7 +14,7 @@ import bpy
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from game_direct_api.dots import require
-from game_direct_api.offline_preview_index import BATCH, READBACK, _json, _relative, _sha, file_record
+from game_direct_api.offline_preview_index import BATCH, READBACK, _json, _relative, _sha, file_record, scene_evidence
 from game_direct_api.library_gate import BUILD, GAME
 from adapters.blender import preview_static, rig_portable, scene_rig
 
@@ -81,13 +81,16 @@ def _mesh_key(obj):
     return obj.get("gdatb_renderer_id") or obj.get("source_renderer")
 
 
-def _collection_digest(row, proof, appended):
+def _collection_digest(row, proof, appended, scene=None):
     col = bpy.data.collections.get(proof["collection"])
     require(col and col.asset_data and col in list(bpy.context.scene.collection.children), "missing local Collection")
     if row["kind"] == "actor":
         rig_portable.verify_actor(col,proof,appended=appended)
-    else:
+    elif scene is None:
         scene_rig.verify_map_actions(proof,col)
+    else:
+        from adapters.blender.offline_map_readback import check
+        check(col,*scene,proof)
     meshes = [o for o in col.all_objects if o.type == "MESH"]
     require(meshes and all(_mesh_key(o) for o in meshes), "unidentified mesh")
     require(len({_mesh_key(o) for o in meshes}) == len(meshes), "duplicate renderer")
@@ -117,6 +120,7 @@ def observe(root, row):
     proof = _json(_relative(root,row["source_receipt"]),row["source_receipt_sha256"])
     require(proof.get("sha256") == row["sha256"] and proof.get("runtime_verified") is False,
             "unmatched source readback proof")
+    scene = scene_evidence(root,row,proof) if proof.get("schema") == "gdatb.offline.partial-scene-receipt.v1" else None
     require("FINISHED" in bpy.ops.wm.open_mainfile(filepath=str(asset),load_ui=True,use_scripts=False),
             "ordinary Blender reopen did not finish")
     if row["kind"] == "object":
@@ -126,14 +130,14 @@ def observe(root, row):
         name, first = _object_digest(row,proof,manifest.parent,None)
     else:
         group, name = "Collection", proof["collection"]
-        first = _collection_digest(row,proof,False)
+        first = _collection_digest(row,proof,False,scene)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     require(not bpy.data.objects and not bpy.data.materials and not bpy.data.images, "fresh Append setup")
     require("FINISHED" in bpy.ops.wm.append(directory=str(asset/group)+"/",filename=name,
                                              link=False,do_reuse_local_id=False,use_recursive=True,
                                              clear_asset_data=False), "ordinary Blender Append did not finish")
     after = (_object_digest(row,proof,manifest.parent,asset)[1] if row["kind"] == "object"
-             else _collection_digest(row,proof,True))
+             else _collection_digest(row,proof,True,scene))
     require(first == after and _sha(asset) == row["sha256"],"Append differs from reopened asset")
     return dict(schema=READBACK,status="PASS",key=row["key"],kind=row["kind"],sha256=row["sha256"],
                 reopen=True,append=True,geometry_sha256=after,packed=row["packed"],

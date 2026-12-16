@@ -66,12 +66,9 @@ def projection_tags(row):
 def verify_map_actions(proof, col):
     """Independent public-collection guard; a standalone asset is not a placement."""
     import bpy
-    from mathutils import Matrix
-    rigs = proof.get("rigs", [])
     objects = list(col.all_objects)
     if "exchange" in proof:
         check_roles(proof["checks"]["reopen"], image_roles(bpy.data.images, objects))
-    actor = [obj for obj in objects if obj.get("gdatb_actor_root")]
     pivots = [obj.get("gdatb_instance_id") for obj in objects if obj.type == "EMPTY"]
     require(None not in pivots and len(set(pivots)) == len(pivots), "missing or repeated actor/static pivot")
     placements = {obj.get("gdatb_renderer_id"):obj for obj in objects if obj.type == "MESH"}
@@ -81,6 +78,15 @@ def verify_map_actions(proof, col):
         obj = placements[row["renderer_id"]]
         require(all(obj.get(key) == value for key,value in projection_tags(row).items()),
                 "map visibility or LOD changed")
+    return verify_embedded_bindings(proof,objects)
+
+
+def verify_embedded_bindings(proof, objects):
+    """The exact armature, Action and slot proof shared by source-backed map views."""
+    import bpy
+    from mathutils import Matrix
+    rigs = proof.get("rigs", [])
+    actor = [obj for obj in objects if obj.get("gdatb_actor_root")]
     for obj in objects:
         if obj not in actor:
             require(not obj.animation_data and not obj.modifiers and obj.type in ("EMPTY", "MESH"),

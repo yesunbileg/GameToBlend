@@ -21,11 +21,20 @@ or replace the existing output files.
    `source_receipt_sha256`. The object additionally supplies `mesh_id`,
    `packet_manifest`, `job`, `job_sha256`, `color` and `color_sha256`.
    A map supplies `placed`, `scene_total`, the original `placements`, and
-   `previous_sha256` only when extending an existing map. File names are
-   relative to the batch. A batch has at most 32 rows.
+   `previous_sha256` only when extending an existing map. A directly composed
+   partial map also provides `scene_plan`, `scene_plan_sha256`, `scene_witness`
+   and `scene_witness_sha256`: the path-free plan of its exact recorded source
+   transforms and its geometry, material and playback observations. An
+   extension also supplies `prior_scene_receipt` and
+   `prior_scene_receipt_sha256` to bind inherited collection metadata. File names
+   are relative to the batch. A batch has at most 32 rows.
 3. Reopen and Append all assets in ordinary Blender. Run the following by
    itself or serialize it with other heavy local jobs. The command never
-   saves a .blend file.
+   saves a .blend file. Partial maps are checked against the bound source
+   hierarchy, local/world transforms, stored winding, normals and UV channels,
+   actual packed image roles and any existing embedded Action slots. This
+   separate reader does not claim to replay Unity gameplay or recalculate the
+   source motion; the source-backed per-take checks belong to the rig receipt.
 
    ```sh
    blender -b --factory-startup --disable-autoexec --threads 2 \

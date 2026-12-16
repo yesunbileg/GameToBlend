@@ -223,6 +223,92 @@ def actor_packed(proof):
     return packed
 
 
+def map_plan(proof, plan, witness):
+    """Bind a scoped partial-map report to its actual source and mesh witnesses."""
+    require(proof.get("schema") == "gdatb.offline.partial-scene-receipt.v1"
+            and plan.get("schema") == "gdatb.offline.partial-scene-plan.v1"
+            and all(plan.get(k) == proof.get(k) for k in (
+                "game_id","build_id","scene_id","collection","member","source_sha256",
+                "source_census_sha256","source_preview_roster_sha256"))
+            and all(plan.get(k) is proof.get(k) is False for k in (
+                "ready","runtime_verified","full_scene"))
+            and plan.get("status") == proof.get("status") == "PREVIEW"
+            and proof.get("verified_sources") == plan.get("verified_sources") == 77
+            and plan.get("previous_blend_sha256") == proof.get("prior_sha256")
+            and plan.get("private_plan_sha256") == witness.get("plan_sha256") == proof["plan_sha256"]
+            and witness.get("sha256") == proof["sha256"],
+            "different partial map source plan")
+    counts = proof["checks"]["reopen"]
+    require(counts == proof["checks"]["append"] == witness["make"]
+            and counts["renderers"] == proof["placed"]
+            and proof["source_mesh_sha256"] == witness["mesh_geometry"]
+            and proof["source_templates"] == witness["source_templates"]
+            and set(plan["templates"]) == set(witness["source_templates"])
+            and 0 <= witness["max_template_normal_error"] <= 2e-4,
+            "different partial map geometry or readback")
+    rigs = proof.get("rigs", [])
+    require(isinstance(rigs, list) and len(rigs) <= 1, "unreviewed embedded rig scope")
+    actors = {_id(rid) for rig in rigs for rid in rig["renderer_ids"]}
+    if actors:
+        check = counts["rig_check"]
+        require(check["renderers"] == len(actors) and check["source_points"] > 0
+                and check["checked_vertices"] > 0 and check["max_world_error"] < 2e-5,
+                "missing embedded source playback")
+    refs = {}
+    for row in plan["placements"]:
+        rid = _id(row["renderer_id"])
+        require(rid not in refs, "duplicate source placement")
+        refs[rid] = row
+    require(len(refs) == len(proof["placements"]) == proof["placed"]
+            and actors <= set(refs) and set(refs)-actors == set(witness["renders"])
+            and len({_id(r["renderer_id"]) for r in proof["placements"]}) == len(refs)
+            and all(row.get("instance_id") in plan["nodes"] or key in actors
+                    for key,row in refs.items())
+            and all(i == _id(n.get("instance_id")) for i,n in plan["nodes"].items()),
+            "missing or repeated source placement")
+    for now in proof["placements"]:
+        original = refs[now["renderer_id"]]
+        require(_placement(now) == _placement(original)
+                and all(now.get(k) == original.get(k) for k in (
+                    "instance_id","renderer_sha256","variant_id","active","enabled","lod")),
+                "map placement does not match its source identity")
+    omitted = plan["omitted"]
+    require(omitted == proof["omitted"] and len(omitted)+len(refs) == plan["renderer_count"] == proof["scene_total"]
+            and all(r.get("status") in ("HOLD","NOT_RUN_BUDGET") and r.get("reason") for r in omitted)
+            and len(set(refs) | {_id(r["renderer_id"]) for r in omitted}) == proof["scene_total"]
+            and dict(Counter(r["status"] for r in omitted)) == proof["omissions"],
+            "incomplete map source placement partition")
+    return plan
+
+
+def prior_map_plan(proof, previous):
+    """Bind inherited collection metadata to the one retained predecessor."""
+    require(previous.get("schema") in ("gdatb.scene_preview.v1","gdatb.offline.partial-scene-receipt.v1")
+            and previous.get("status") == "PREVIEW" and previous.get("runtime_verified") is False
+            and _id(previous.get("sha256")) == proof.get("prior_sha256")
+            and all(previous.get(k) == proof.get(k) for k in (
+                "game_id","build_id","scene_id","member","scene_total"))
+            and previous.get("placed") == proof.get("previous_placements"),
+            "unmatched predecessor map receipt")
+    old = {_id(r["renderer_id"]):_placement(r) for r in previous["placements"]}
+    now = {_id(r["renderer_id"]):_placement(r) for r in proof["placements"]}
+    require(0 < len(old) == len(previous["placements"]) == previous["placed"] < len(now)
+            and all(now.get(k) == v for k,v in old.items()), "predecessor map placement changed")
+    return _id(previous.get("plan_sha256"))
+
+
+def scene_evidence(root,row,proof):
+    plan = _json(_relative(root,row["scene_plan"]),row["scene_plan_sha256"])
+    witness = _json(_relative(root,row["scene_witness"]),row["scene_witness_sha256"])
+    prior = proof.get("prior_sha256")
+    require(row.get("previous_sha256") == prior, "wrong map batch predecessor")
+    stamp = None
+    if prior is not None:
+        prev = _json(_relative(root,row["prior_scene_receipt"]),row["prior_scene_receipt_sha256"])
+        stamp = prior_map_plan(proof,prev)
+    return map_plan(proof,plan,witness),witness,stamp
+
+
 def _source_receipt(root, row, proof, texture_rows):
     require(proof.get("sha256") == row["sha256"] and proof.get("runtime_verified") is False,
             "unmatched source receipt")
@@ -251,6 +337,10 @@ def _source_receipt(root, row, proof, texture_rows):
                 and actor_packed(proof) == row["packed"],
                 "wrong actor bindings")
     else:
+        if proof.get("schema") == "gdatb.offline.partial-scene-receipt.v1":
+            scene_evidence(root,row,proof)
+        else:
+            require(proof.get("schema") == "gdatb.scene_preview.v1", "unknown partial map proof")
         require(proof.get("game_id") == GAME and proof.get("build_id") == BUILD
                 and row["key"] == proof["scene_id"] and proof.get("status") == "PREVIEW"
                 and proof.get("full_scene") is False and row["scene_total"] == proof["scene_total"]
