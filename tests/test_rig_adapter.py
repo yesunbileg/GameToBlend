@@ -12,6 +12,46 @@ from adapters.blender.rig_contract import (
 
 
 class RigAdapter(unittest.TestCase):
+    def test_exact_source_morph_defaults(self):
+        from adapters.blender.rig_contract import morph_defaults
+
+        mesh = {
+            "channels": [{"name": "A", "frame": 0}, {"name": "B", "frame": 1}],
+            "frames": [{"weight": 100.0}, {"weight": 50.0}],
+        }
+        self.assertEqual(morph_defaults({"morphs": mesh, "shape_weights": []}), (0.0, 0.0))
+        self.assertEqual(
+            morph_defaults({"morphs": mesh, "shape_weights": [45.79999923706055, 12.5]}),
+            (0.45799999237060546, 0.25),
+        )
+        for bad in ([-1.0, 0.0], [101.0, 0.0], [0.0, 51.0], [0.0], [True, 0.0], [0.0, float("nan")]):
+            with self.subTest(weights=bad), self.assertRaises(ValueError):
+                morph_defaults({"morphs": mesh, "shape_weights": bad})
+        empty = {"channels": [], "frames": []}
+        self.assertEqual(morph_defaults({"morphs": empty, "shape_weights": [0.0] * 7}), ())
+        with self.assertRaises(ValueError):
+            morph_defaults({"morphs": empty, "shape_weights": [1.0]})
+
+    def test_default_morph_corner_normals_follow_source_deltas(self):
+        from adapters.blender.rig_contract import source_default_normals
+
+        part = {"normals": [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], "skinned": True}
+        row = {
+            "morphs": {
+                "channels": [{"name": "shape", "frame": 0}],
+                "frames": [{"weight": 100.0, "first": 0, "count": 1}],
+                "deltas": [[0, [0.0, 0.0, 1.0], [1.0, 1.0, -2.0], [0.0, 0.0, 0.0]]],
+            },
+            "shape_weights": [50.0],
+        }
+        measured = source_default_normals(row, part)
+        self.assertAlmostEqual(measured[0][0], 2**-0.5)
+        self.assertAlmostEqual(measured[0][1], 2**-0.5)
+        self.assertEqual(measured[0][2], 0.0)
+        self.assertEqual(list(measured[1]), part["normals"][1])
+        self.assertEqual(source_default_normals(dict(row, shape_weights=[]), part), part["normals"])
+        self.assertEqual(source_default_normals(row, dict(part, skinned=False)), part["normals"])
+
     def test_bezier_handles_from_local_cubic_not_frame_bake(self):
         rows = list(curve_points([[0, 4, -2, 1, 2], [0.5, 0, 0, 0, 2.5]], 30, -1))
         self.assertEqual(len(rows), 2)

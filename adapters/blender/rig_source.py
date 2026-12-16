@@ -22,7 +22,9 @@ from rig_contract import (
     curve_points,
     digest,
     hierarchy,
+    morph_defaults,
     read_packet,
+    source_default_normals,
     sparse_defaults,
     standalone_origin,
     take_set,
@@ -69,7 +71,7 @@ def mesh_object(collection, surface, row, materials, targets):
         uv.data.foreach_set("uv", [x for loop in mesh.loops for x in data[loop.vertex_index]])
     mesh.uv_layers.active_index = 0
     mesh.uv_layers[0].active_render = True
-    set_source_normals(mesh, [xyz(x) for x in surface["normals"]])
+    set_source_normals(mesh, [xyz(x) for x in source_default_normals(row, surface)])
     mid = surface["material_id"]
     decorate(mesh, surface, row["materials"][mid])
     mesh.materials.append(materials[mid])
@@ -87,16 +89,16 @@ def shape_keys(body, row):
         return
     basis = body.shape_key_add(name="Basis", from_mix=False)
     body["weight_source"] = "renderer" if row["shape_weights"] else "neutral_no_serialized_weights"
-    for index, ch in enumerate(morph["channels"]):
+    for ch, value in zip(morph["channels"], morph_defaults(row), strict=True):
         frame = morph["frames"][ch["frame"]]
         key = body.shape_key_add(name=ch["name"], from_mix=False)
         start = frame["first"]
         for vertex, delta, _, _ in morph["deltas"][start : start + frame["count"]]:
             key.data[vertex].co = basis.data[vertex].co + Vector(xyz(delta))
-        # Blender may enable newly-created keys. GenericMan has no serialized
-        # weights; leave the authored base shape neutral, not all keys active.
-        key.value = row["shape_weights"][index] / frame["weight"] if row["shape_weights"] else 0.0
-        require(key.name == ch["name"] and key.value == 0.0, "morph name or neutral weight")
+        # Each relative key is the single authored frame. Preserve the
+        # serialized renderer default without creating animation curves.
+        key.value = value
+        require(key.name == ch["name"] and abs(key.value - value) <= 3e-8, "morph name or default")
     body.active_shape_key_index = 0
 
 

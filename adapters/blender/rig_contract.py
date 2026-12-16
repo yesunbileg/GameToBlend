@@ -9,6 +9,7 @@ from game_direct_api import dots
 from game_direct_api.dots import require
 
 BUILD = "938c808469fde00f4878eb4b2991f88e82dbda0ff7b39c8f95810a6fa1694549"
+AUTHORED_MORPH_RENDERER = "b672991733a1559d577d7fec4f6b2c49c68257dc09d8ef7955dc849f6c5a82e7"
 PROFILES = {
     "ruby-springfield": "d438a2a04cc220cc01d145c44f81a844b9c2b1b732d800d7644ac7caecddb479",
     "genericman-a": "74085c4eb9744be73d62af8d8a3b7f47a7cd517973b30878f5c143389ef2f66a",
@@ -151,6 +152,51 @@ def validate_clock(clip):
     if times[-1] != stop:
         times.append(stop)
     require(times == clip["times"], "missing half-frame or source endpoint")
+
+
+def morph_defaults(row):
+    """One authored linear segment from neutral to the sole frame for each shape."""
+    channels, frames = (row["morphs"][k] for k in ("channels", "frames"))
+    weights = row["shape_weights"]
+    require(
+        all(type(w) in (float, int) and math.isfinite(w) and w >= 0 for w in weights)
+        and (not weights or len(weights) == len(channels) or (not channels and not any(weights))),
+        "mismatched source morph defaults",
+    )
+    defaults = []
+    for index, channel in enumerate(channels):
+        weight = weights[index] if weights else 0.0
+        full = frames[channel["frame"]]["weight"]
+        require(
+            type(full) in (float, int) and math.isfinite(full) and 0 < full and weight <= full,
+            "shape default outside authored single frame",
+        )
+        defaults.append(weight / full)
+    return tuple(defaults)
+
+
+def source_default_normals(row, part):
+    """Saved offline shading uses the source default eye pose, not neutral normals."""
+    defaults = morph_defaults(row) if part["skinned"] else ()
+    normals = part["normals"]
+    if not any(defaults):
+        return normals
+    output = [list(v) for v in normals]
+    affected = set()
+    shapes = row["morphs"]
+    for channel, value in zip(shapes["channels"], defaults, strict=True):
+        if not value:
+            continue
+        frame = shapes["frames"][channel["frame"]]
+        start = frame["first"]
+        for vertex, _, delta, _ in shapes["deltas"][start : start + frame["count"]]:
+            output[vertex] = [x + y * value for x, y in zip(output[vertex], delta, strict=True)]
+            affected.add(vertex)
+    for i in affected:
+        length = math.hypot(*output[i])
+        require(length > 0 and math.isfinite(length), "undefined authored default normal")
+        output[i] = [v / length for v in output[i]]
+    return output
 
 
 def take_set(row):
@@ -370,6 +416,11 @@ def check(row):
         "wrong skin",
     )
     validate_skin(row["skin"], len(joints), len(row["surfaces"][0]["positions"]))
+    defaults = morph_defaults(row)
+    require(
+        any(defaults) == (row["renderer_id"] == AUTHORED_MORPH_RENDERER),
+        "unreviewed or missing non-neutral morph default",
+    )
     refs = [row[k] for k in ("root", "renderer", "mesh", "animator", "avatar")]
     refs.extend([row["controller"]["source"], clip["source"]])
     if "additional_clips" in row:

@@ -1,5 +1,6 @@
 //! Bounded little-endian readers for the player layouts, not memory offsets.
 //! Unity's m_ControllerSize/m_MuscleClipSize are NOT serialized field lengths.
+use super::{array, AUTHORED_MORPH_RENDERER};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -139,6 +140,43 @@ pub(super) fn shapes(raw: &[u8], vertex_count: usize) -> Result<Value> {
         f["weight"] = json!(weight);
     }
     Ok(json!({"channels":channels,"frames":frames,"deltas":deltas}))
+}
+
+pub(super) fn static_shape_defaults(
+    renderer_id: &str,
+    shapes: &Value,
+    weights: &[Value],
+    allow_empty_padding: bool,
+) -> Result<()> {
+    let channels = array(&shapes["channels"])?;
+    let neutral = weights.iter().all(|v| v.as_f64() == Some(0.));
+    ensure!(
+        weights.is_empty()
+            || weights.len() == channels.len()
+            || (allow_empty_padding && channels.is_empty() && neutral),
+        "mismatched_shape_defaults"
+    );
+    if neutral {
+        return Ok(());
+    }
+    ensure!(
+        renderer_id == AUTHORED_MORPH_RENDERER
+            && channels.len() == 1
+            && channels[0]["name"] == "Eye_Closed",
+        "non_neutral_shape_defaults"
+    );
+    let (Some(weight), Some(frame_index)) = (weights[0].as_f64(), channels[0]["frame"].as_u64())
+    else {
+        anyhow::bail!("invalid authored shape default");
+    };
+    let full = shapes["frames"][frame_index as usize]["weight"]
+        .as_f64()
+        .context("invalid full morph weight")?;
+    ensure!(
+        0. < full && (0. ..=full).contains(&weight),
+        "shape default outside authored single frame"
+    );
+    Ok(())
 }
 
 fn transitions(r: &mut Reader<'_>) -> Result<()> {

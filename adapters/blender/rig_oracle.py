@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 
+from adapters.blender.rig_contract import morph_defaults
 from game_direct_api.dots import require
 
 
@@ -46,6 +47,16 @@ class Vertices:
         self.transform = part["transform_id"]
         self.joints = row["joint_ids"] if part["skinned"] else []
         self.base = np.column_stack((part["positions"], np.ones(len(part["positions"]))))
+        self.default = self.base
+        self.morph_defaults = morph_defaults(row) if self.joints else ()
+        if any(self.morph_defaults):
+            self.default = self.base.copy()
+            shapes = row["morphs"]
+            for ch, factor in zip(shapes["channels"], self.morph_defaults, strict=True):
+                frame = shapes["frames"][ch["frame"]]
+                start, count = frame["first"], frame["count"]
+                for i, delta, _, _ in shapes["deltas"][start : start + count]:
+                    self.default[i, :3] += np.asarray(delta) * factor
         if self.joints:
             self.binds = np.asarray(row["skin"]["inverse_binds"], float)
             weights, ids = zip(*row["skin"]["vertex_records"], strict=True)
@@ -54,7 +65,7 @@ class Vertices:
 
     def predict(self, world, points=None):
         if points is None:
-            points = self.base
+            points = self.default
         carrier = world[self.transform]
         if not self.joints:
             result = points @ carrier.T
@@ -121,10 +132,16 @@ def verify_morph(row, body, native, world, dg, *, origin=None):
     keys = body.data.shape_keys.key_blocks
     require(len(keys) == 1 + len(channels) and keys[0].name == "Basis", "shape count")
     maximum = [0.0, 0.0]
-    for channel, key in zip(channels, list(keys)[1:], strict=True):
+    require(
+        body.data.shape_keys.use_relative and body.data.shape_keys.animation_data is None,
+        "unexpected shape mode or animation",
+    )
+    for channel, key, default in zip(channels, list(keys)[1:], native.morph_defaults, strict=True):
         require(
-            key.name == channel["name"] and key.value == 0.0 and not key.mute, "morph name and default"
+            key.name == channel["name"] and not key.mute and key.relative_key == keys[0],
+            "morph identity",
         )
+        error(key.value, default, "original morph default", 3e-8)
         frame = row["morphs"]["frames"][channel["frame"]]
         start = frame["first"]
         expected = native.base.copy()
@@ -133,11 +150,14 @@ def verify_morph(row, body, native, world, dg, *, origin=None):
         raw = np.empty(len(key.data) * 3, np.float32)
         key.data.foreach_get("co", raw)
         error(raw.reshape(-1, 3), expected[:, [0, 2, 1]], "shape coordinates")
-        # Actually activate, evaluate the deformed geometry, and restore.
-        key.value = 1.0
-        dg.update()
-        result = verify_vertices(body, native, world, dg, expected, origin=origin)
-        maximum = list(map(max, maximum, result))
-        key.value = 0.0
+        # Test the authored full shape while other shapes retain default
+        # values. For a non-neutral default, test neutral as well.
+        for probe in (0.0, 1.0) if default else (1.0,):
+            active = native.default + (expected - native.base) * (probe - default)
+            key.value = probe
+            dg.update()
+            result = verify_vertices(body, native, world, dg, active, origin=origin)
+            maximum = list(map(max, maximum, result))
+        key.value = default
         dg.update()
     return tuple(maximum)

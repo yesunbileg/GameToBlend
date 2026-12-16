@@ -254,6 +254,30 @@ def _skin(rig, body, nodes, job):
         and (len(body.data.shape_keys.key_blocks) - 1 if body.data.shape_keys else 0) == job["morphs"],
         "changed skin dimensions",
     )
+    morphs = body.data.shape_keys
+    if morphs:
+        blocks = list(morphs.key_blocks)
+        basis = blocks[0]
+        _require(
+            morphs.use_relative and morphs.animation_data is None and basis.name == "Basis",
+            "unexpected morph mode or animation",
+        )
+        defaults = job.get("source_morph_defaults")
+        expected = (
+            {d["name"]: struct.pack("<f", d["weight"] / d["full"]) for d in defaults}
+            if defaults
+            else {k.name: struct.pack("<f", 0) for k in blocks[1:]}
+        )
+        _require(
+            len(expected) == len(blocks) - 1 == job["morphs"]
+            and all(
+                not k.mute
+                and k.relative_key == basis
+                and expected.get(k.name) == struct.pack("<f", k.value)
+                for k in blocks[1:]
+            ),
+            "changed editable source morph defaults",
+        )
     binds = b"".join(struct.pack("<4f", *row) for m in matrices for row in m)
     lanes = hashlib.sha256()
     for vertex, (weights, indices) in zip(body.data.vertices, records, strict=True):

@@ -318,7 +318,7 @@ class Player:
             )
         return len(times) * offset
 
-    def skin(self, row):
+    def skin(self, row, observed_defaults):
         renderer = self.obj(row["renderer"])
         d = renderer.read()
         require(
@@ -342,6 +342,9 @@ class Player:
         for ch, src in zip(channel, morph["channels"], strict=True):
             require(ch["name"] == src["name"] and ch["hash"] == src["name_hash"], "morph identity")
             (frame,) = ch["frames"]
+            if any(d.m_BlendShapeWeights):
+                weight = d.m_BlendShapeWeights[len(observed_defaults)]
+                observed_defaults.append({"name": ch["name"], "weight": weight, "full": frame["weight"]})
             test = morph["frames"][src["frame"]]
             first = test["first"]
             require(
@@ -486,16 +489,19 @@ def main():
             }
             for clip in take_set(r)
         ]
+        source_defaults = []
         proofs.append(
             {
                 "renderer_id": r["renderer_id"],
                 "clip_id": r["clip"]["source"]["id"],
                 "joints": len(r["joint_ids"]),
-                "records": source.skin(r),
+                "records": source.skin(r, source_defaults),
                 "scalars": motion[0]["scalars"],
                 "vertices": sum(source.surface(r, part) for part in r["surfaces"]),
             }
         )
+        if source_defaults:
+            proofs[-1]["source_morph_defaults"] = source_defaults
         if "additional_clips" in r:
             # Mirror fields whose values were independently checked against
             # source tree order, influence bytes and native stream bindings.

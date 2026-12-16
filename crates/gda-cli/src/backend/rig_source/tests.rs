@@ -42,6 +42,24 @@ fn shape_ranges_reject_overlap_bad_indices_and_non_finite_values() {
     assert!(shapes(&b, 4).is_err());
 }
 
+#[test]
+fn permits_only_verified_single_frame_non_neutral_default() {
+    let shape = json!({
+        "channels":[{"name":"Eye_Closed", "frame":0}],
+        "frames":[{"weight":100.0}]
+    });
+    let check =
+        |key: &str, weights: &[Value]| binary::static_shape_defaults(key, &shape, weights, false);
+    assert!(check(AUTHORED_MORPH_RENDERER, &[json!(45.79999923706055)]).is_ok());
+    assert!(check("unreviewed", &[json!(0.)]).is_ok());
+    assert!(check("unreviewed", &[json!(45.79999923706055)]).is_err());
+    for bad in [json!(-1.), json!(101.), json!(null), json!(true)] {
+        assert!(check(AUTHORED_MORPH_RENDERER, &[bad]).is_err());
+    }
+    assert!(check(AUTHORED_MORPH_RENDERER, &[]).is_ok());
+    assert!(check(AUTHORED_MORPH_RENDERER, &[json!(0.), json!(0.)]).is_err());
+}
+
 fn frame(v: &mut Vec<u8>, t: f32, x: f32) {
     v.extend(t.to_le_bytes());
     v.extend(1u32.to_le_bytes());

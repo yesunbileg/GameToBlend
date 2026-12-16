@@ -94,7 +94,7 @@ impl Source<'_> {
 
     // The first qualifying controller position selects the initially active
     // take, never the only take. Additional actors require full visual scope.
-    pub(super) fn additional_actors(&self) -> Result<Vec<Value>> {
+    pub(super) fn additional_actors(&self, only: Option<&str>) -> Result<Vec<Value>> {
         let ledger = self.discovery()?;
         let read = |v: &Value| -> Result<String> {
             Ok(v.as_str().context("required source ID")?.to_owned())
@@ -105,6 +105,9 @@ impl Source<'_> {
                 continue;
             }
             let aid = read(&row["animator_id"])?;
+            if only.is_some_and(|id| id != aid) {
+                continue;
+            }
             let cid = read(&row["clip_id"])?;
             let first = row["positions"][0]
                 .as_u64()

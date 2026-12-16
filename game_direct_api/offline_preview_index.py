@@ -206,6 +206,23 @@ def _batch(path, texture_rows):
     return result
 
 
+def actor_packed(proof):
+    """Project exact rig descriptors to the index's source-ID / encoded-SHA view."""
+    images = proof["exchange"]["job"]["images"]
+    require(isinstance(images,dict) and images, "missing rig source descriptors")
+    packed = {_id(key):_id(data.get("output_sha256")) for key,data in images.items()}
+    for stage in ("reopen","append"):
+        readback = proof["checks"][stage]
+        require(type(readback.get("packed")) is int and readback["packed"] == len(packed)
+                and readback.get("material_proof"), "missing rig image readback")
+        for material in readback["material_proof"]:
+            texture = material.get("main_texture_id")
+            require(texture in packed and material.get("main_png_sha256") == packed[texture]
+                    and material.get("main_pixel_sha256") == _id(images[texture].get("source_rgba_sha256")),
+                    "rig source descriptor differs from material readback")
+    return packed
+
+
 def _source_receipt(root, row, proof, texture_rows):
     require(proof.get("sha256") == row["sha256"] and proof.get("runtime_verified") is False,
             "unmatched source receipt")
@@ -231,7 +248,7 @@ def _source_receipt(root, row, proof, texture_rows):
         validate_report(proof)
         require(row["key"] == proof["renderer_id"] and proof.get("status") == "PREVIEW"
                 and set(row["packed"]) == set(proof["direct_ids"]["texture"])
-                and all(proof["checks"][stage]["packed"] == row["packed"] for stage in ("reopen","append")),
+                and actor_packed(proof) == row["packed"],
                 "wrong actor bindings")
     else:
         require(proof.get("game_id") == GAME and proof.get("build_id") == BUILD

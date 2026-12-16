@@ -170,14 +170,7 @@ impl Source<'_> {
         let shapes = binary::shapes(bytes, skin.vertices.len())?;
         let count = array(&shapes["channels"])?.len();
         let weights = array(&r["blendshape_weights"])?;
-        ensure!(
-            weights.is_empty() || weights.len() == count || count == 0,
-            "mismatched_shape_defaults"
-        );
-        ensure!(
-            weights.iter().all(|v| v.as_f64() == Some(0.)),
-            "non_neutral_shape_defaults"
-        );
+        binary::static_shape_defaults(&self.id(rid)?, &shapes, weights, true)?;
         let slots = array(&r["materials"])?;
         ensure!(slots.len() == 1, "multiple_or_absent_material_slots");
         let mat = self.ptr(rid, &slots[0], &[21])?;

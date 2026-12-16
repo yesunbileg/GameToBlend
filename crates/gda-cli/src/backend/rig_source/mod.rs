@@ -15,6 +15,10 @@ use std::collections::HashSet;
 const CITY: &str = "CAB-6c8ca290717211f4e29460929bba8cb9";
 const BASE: &str = "CAB-402b8a2afe05cda8cb99607455efc87b";
 const ENEMIES: &str = "CAB-6e775b8e51749402fec05c7c80d7493b";
+// Review of this exact visible GasStation renderer proves one in-range
+// single-frame Eye_Closed default. Other non-neutral profiles remain held.
+const AUTHORED_MORPH_RENDERER: &str =
+    "b672991733a1559d577d7fec4f6b2c49c68257dc09d8ef7955dc849f6c5a82e7";
 const STRIDE: i64 = -6228981631371845295;
 
 struct Profile<'a> {
@@ -66,13 +70,32 @@ const PROFILES: [Profile<'static>; 4] = [
 ];
 
 pub(crate) fn inspect(root: &Path, name: &str) -> Result<Value> {
+    let selected_actor = name.strip_prefix("takes-v2:");
+    if let Some(id) = selected_actor {
+        ensure!(
+            id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "expected full Animator source ID"
+        );
+    }
     ensure!(
         matches!(name, "all" | "census" | "takes-v2" | "discovery-v2")
+            || selected_actor.is_some()
             || PROFILES.iter().any(|p| p.name == name),
         "unsupported rig-source profile"
     );
     let library = Library::open(root).context("verified rig-source player")?;
     let ctx = Source(&library);
+    if let Some(id) = selected_actor {
+        let rows = ctx.additional_actors(Some(id))?;
+        ensure!(
+            rows.len() == 1,
+            "Animator source ID has no admitted standalone rig"
+        );
+        return Ok(Value::Array(rows));
+    }
     if name == "takes-v2" {
         let mut rows = vec![];
         for p in &PROFILES {
@@ -80,7 +103,7 @@ pub(crate) fn inspect(root: &Path, name: &str) -> Result<Value> {
             ctx.extend_takes(&mut row)?;
             rows.push(row);
         }
-        rows.extend(ctx.additional_actors()?);
+        rows.extend(ctx.additional_actors(None)?);
         return Ok(Value::Array(rows));
     }
     if name == "discovery-v2" {
@@ -358,9 +381,10 @@ impl<'a> Source<'a> {
                 .iter()
                 .all(|w| w.as_f64().is_some_and(|n| n.is_finite()))
                 && match p.name {
-                    _ if discovered.is_some() =>
-                        (weights.is_empty() || weights.len() == shape_count)
-                            && weights.iter().all(|w| w.as_f64() == Some(0.)),
+                    _ if discovered.is_some() => {
+                        binary::static_shape_defaults(&self.id(rid)?, &shapes, weights, false)?;
+                        true
+                    }
                     "genericman-a" => weights.is_empty() && shape_count == 7,
                     "rusty" =>
                         shape_count == 0

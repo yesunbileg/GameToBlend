@@ -4,6 +4,7 @@ import json
 import math
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import uuid
@@ -22,6 +23,7 @@ from rig_contract import (
     collection_label,
     curve_points,
     digest,
+    morph_defaults,
     palette_bins,
     read_packet,
     scalar_samples,
@@ -389,9 +391,11 @@ def evaluate_take(row, nodes, rig, body, sources, meshes, dg, keys, origin):
                 root_error, error(actual, swap @ world[key] @ swap, "root placement", 2e-5)
             )
         if row["morphs"]["channels"]:
-            require(
-                all(k.value == 0.0 for k in body.data.shape_keys.evaluated_get(dg).key_blocks[1:]),
-                "unexpected animated morph",
+            error(
+                [k.value for k in body.data.shape_keys.evaluated_get(dg).key_blocks[1:]],
+                sources[row["renderer_id"]].morph_defaults,
+                "static source morph default",
+                3e-8,
             )
         for key, native in sources.items():
             maxima[2:] = np.maximum(
@@ -489,7 +493,15 @@ def check(row, library, append_source=None):
             "UV or normal missing",
         )
         corners = np.asarray([loop.vertex_index for loop in mesh.loops])
-        reference = np.asarray(part["normals"], dtype=float)[:, [0, 2, 1]]
+        reference = np.asarray(part["normals"], dtype=float)
+        factors = morph_defaults(row) if part["skinned"] else ()
+        if any(factors):
+            shapes = row["morphs"]
+            for c, factor in zip(shapes["channels"], factors, strict=True):
+                f = shapes["frames"][c["frame"]]
+                for vertex, _, n, _ in shapes["deltas"][f["first"] : f["first"] + f["count"]]:
+                    reference[vertex] += factor * np.asarray(n)
+        reference = reference[:, [0, 2, 1]]
         magnitude = np.linalg.norm(reference, axis=1)
         require(np.isfinite(magnitude).all() and (magnitude > 0).all(), "invalid source normal")
         readback = np.asarray([list(v.vector) for v in mesh.corner_normals], dtype=float)
@@ -497,7 +509,10 @@ def check(row, library, append_source=None):
         require(readback.shape == expected.shape and len(corners) > 0, "normal corner coverage")
         peak = float(np.max(np.linalg.norm(readback - expected, axis=1)))
         require(peak <= NORMAL_TOLERANCE, f"source normal mismatch: {peak}")
-        normal_proof.append({"renderer_id": key, "corners": len(corners), "max_error": peak})
+        checked_normals = {"renderer_id": key, "corners": len(corners), "max_error": peak}
+        if any(factors):
+            checked_normals["authored_default_morph_normals"] = True
+        normal_proof.append(checked_normals)
         for index, layer in enumerate(part["uv"]):
             actual = mesh.uv_layers["UV" + str(index)]
             error([list(x.uv) for x in actual.data], np.asarray(layer)[corners], "UV order")
@@ -532,8 +547,19 @@ def check(row, library, append_source=None):
     select_take(nodes.values(), row["clip"]["source"]["id"])
     bpy.context.view_layer.update()
     bpy.context.scene.frame_set(1)
+    verified_defaults = {}
+    if any(sources[row["renderer_id"]].morph_defaults):
+        observed = []
+        for key, expected in zip(
+            body.data.shape_keys.key_blocks[1:], sources[row["renderer_id"]].morph_defaults, strict=True
+        ):
+            raw = struct.pack("<f", key.value)
+            require(raw == struct.pack("<f", expected), "changed serialized morph default")
+            observed.append({"name": key.name, "value_f32_le": raw.hex()})
+        verified_defaults["morph_defaults"] = observed
     return {
         **motion_checks[0],
+        **verified_defaults,
         "takes": motion_checks,
         "action_assets": assets,
         "joints": len(row["joint_ids"]),

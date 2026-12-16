@@ -109,6 +109,17 @@ class TestOfflinePreviewIndex(unittest.TestCase):
             index.combine(checkpoint["rows"], [], IMAGE, baseline_count=1,
                           history=[checkpoint["map_history"][0] | {"successor_sha256":h(999)}])
 
+    def test_normalizes_rig_packed_output_and_requires_both_exact_witnesses(self):
+        descriptor = {"output_sha256":h(11),"source_rgba_sha256":h(12),"color_space":"sRGB"}
+        images = {h(10):descriptor}
+        binding = {"main_texture_id":h(10),"main_png_sha256":h(11),"main_pixel_sha256":h(12)}
+        check = {"packed":1,"material_proof":[binding]}
+        doc = {"exchange":{"job":{"images":images}}, "checks":{"reopen":check,"append":check}}
+        self.assertEqual(index.actor_packed(doc),IMAGE)
+        doc["checks"]["append"] = check | {"material_proof":[binding | {"main_png_sha256":h(99)}]}
+        with self.assertRaises(ValueError):
+            index.actor_packed(doc)
+
     def test_file_hash_is_recomputed_and_path_stays_out_of_result(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

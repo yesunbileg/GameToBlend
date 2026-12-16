@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from adapters.blender.rig_contract import (
+    AUTHORED_MORPH_RENDERER,
     PROFILES,
     active_controls,
     check_delta,
@@ -381,6 +382,45 @@ def _validate_layout(doc, job):
             hex_id(proof[k])
 
 
+def _validate_morph_defaults(doc, job):
+    proof = job.get("source_morph_defaults")
+    checks = [r.get("morph_defaults") for r in doc["checks"].values()]
+    if doc["renderer_id"] != AUTHORED_MORPH_RENDERER:
+        require(
+            proof is None
+            and doc["player"].get("source_morph_defaults") is None
+            and all(c is None for c in checks),
+            "unreviewed portable morph defaults",
+        )
+        return
+    require(
+        isinstance(proof, list)
+        and len(proof) == job["morphs"] == 1
+        and proof == doc["player"].get("source_morph_defaults"),
+        "missing independent authored morph default",
+    )
+    (shape,) = proof
+    require(
+        shape == {"name": "Eye_Closed", "weight": 45.79999923706055, "full": 100.0},
+        "changed source renderer morph default",
+    )
+    observed = [
+        {
+            "name": shape["name"],
+            "value_f32_le": struct.pack("<f", shape["weight"] / shape["full"]).hex(),
+        }
+    ]
+    require(
+        checks == [observed, observed]
+        and all(
+            len(c["normal_proof"]) == 1
+            and c["normal_proof"][0].get("authored_default_morph_normals") is True
+            for c in doc["checks"].values()
+        ),
+        "saved and appended morph default or its authored corner normals differ",
+    )
+
+
 def validate_report(doc):
     """Check portable cross-links, not just the receipt and dependency digests."""
     validate(doc, BUILD)
@@ -394,6 +434,7 @@ def validate_report(doc):
     job, receipt = exchange["job"], exchange["receipt"]
     v2.validate(job, receipt, GAME, BUILD)
     _validate_layout(doc, job)
+    _validate_morph_defaults(doc, job)
     require(
         job["kind"] == "rig"
         and job["recipe_version"] == doc["recipe_version"]
@@ -732,6 +773,13 @@ def _enrich(doc, row, player, swatches):
             for k, img in row["images"].items()
         },
     }
+    if "source_morph_defaults" in player:
+        expected = [
+            {"name": c["name"], "weight": weight, "full": row["morphs"]["frames"][c["frame"]]["weight"]}
+            for c, weight in zip(row["morphs"]["channels"], row["shape_weights"], strict=True)
+        ]
+        require(player["source_morph_defaults"] == expected, "native and independent defaults differ")
+        job["source_morph_defaults"] = expected
     doc["source_layout_sha256"] = v2.digest(job["portable_actions"])
     doc.update(placement=placement, direct_ids=_direct_ids(deps), player=player, swatches=swatches)
     receipt = {

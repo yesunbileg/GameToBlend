@@ -303,3 +303,43 @@ or a substitute for source playback and CPU checks.
 - Passed 32 Python tests including the new witness requirement, rejecting
   366/366 rehashed mutations on real reports and 44/44 on synthetic data.
   No change in PREVIEW/READY status or source tolerances.
+
+## Additional standalone case: GasStation Alien
+
+The exact renderer `b672991733a1559d577d7fec4f6b2c49c68257dc09d8ef7955dc849f6c5a82e7`
+was previously held because its serialized `Eye_Closed` default is
+`45.79999923706055` on a single authored frame of weight `100`. The mesh
+has 4,850 vertices, 25 ordered joints and one editable relative shape. The
+standalone conversion preserves that default without baking it into the
+base vertices or adding an animation key. The independent source reader
+checks the weight and deltas. Blender playback compares the weighted
+positions before skinning and separately activates the neutral and full
+shape to check editability and restoration. The file saves the authored
+default corner normals. Blender is not certified to animate those normals
+or reproduce authored tangent deformation if the shape is edited.
+
+On the pinned 77-file inputs, this exact Animator's fresh one-case output
+passed on Blender 5.3.1. Scripts-disabled reopen and fresh Append each
+checked 18 Action assignments, 540 NLA slots, 5,247 scalar curves, 125,461
+editable authored keys, 2,790 authored-grid instants, 813,768 scalar values
+and 13,531,500 evaluated vertex positions. Worst world error was
+`8.385638e-6`; worst of 8,034 default corner normals was `4.953953e-8`.
+Independent CPU color covered all 2,678 triangles and passed backface
+transparency. All shaders, clips, joints and renderers were selected by
+source ID. The whole actor uses one packed local **PREVIEW** file, not a
+map. Four exact controller takes remain HOLD: two unsupported Animator
+channel layouts and two non-local bindings. The 18 assignments use clip IDs
+already represented in the preceding eight files; no distinct clips were
+added. A separate regression reopened and appended all nine unchanged
+portable files.
+
+To read just this admitted placement into a fresh private source packet:
+
+```sh
+"$GDATB_BINARY" rig-source "$SOURCE_ROOT" \
+  takes-v2:61b7dd632cdae7df4d13dffd3cab282a6bd2df563ab268b8a0d9c30d5de3455e
+```
+
+The selector requires the full Animator ID, not a model label or a renderer
+ID. Its packet is private intermediate evidence, not a deliverable. No
+extra default weight, shape, loop, transition or game behavior is inferred.
