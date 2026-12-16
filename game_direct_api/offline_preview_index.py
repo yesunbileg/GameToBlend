@@ -8,19 +8,23 @@ import argparse
 from collections import Counter
 from hashlib import file_digest
 import json
+import os
+import shutil
+import tempfile
 from pathlib import Path, PurePosixPath
 import re
 
 from .library_gate import BUILD, GAME
 from .dots import loads, require
 
-LANE = {"static": "object", "material": "object", "rig": "actor", "scene": "map"}
+LANE = {"static": "object", "material": "object", "rig": "actor", "scene": "map", "motion": "animated_prop"}
 ID = re.compile(r"[a-f0-9]{64}")
 READBACK = "gdatb.preview-readback.v1"
 BATCH = "gdatb.preview-batch.v1"
 BASELINE = "gdatb.offline-preview-roster.v1"
 INDEX = "gdatb.offline-preview-index.v1"
 BLENDER_BUILD = "6dba84d904e6"
+DISK_RESERVE = 420 << 20
 
 
 def _id(value):
@@ -84,6 +88,10 @@ def _compact(row, canonical):
                   packed=_texture_bindings(row.get("packed"), canonical))
     if "mesh_id" in row:
         result["mesh_id"] = _id(row["mesh_id"])
+    if k == "animated_prop":
+        renderer = _id(row.get("renderer_id"))
+        require(result["key"] == renderer, "rigid prop must use its exact source renderer key")
+        result.update(clip_id=_id(row.get("clip_id")),renderer_id=renderer)
     if k == "map":
         need = ("placements", "placed", "scene_total")
         require(all(field in row for field in need), "map needs exact placement inventory")
@@ -309,6 +317,64 @@ def scene_evidence(root,row,proof):
     return map_plan(proof,plan,witness),witness,stamp
 
 
+def prop_evidence(root,row,proof):
+    """Check the reviewed rigid source packet and actual authored motion receipts."""
+    from adapters.blender.rigid_contract import ROOT, TARGET, read_prop
+    from .dots_v2 import digest
+
+    scope = _json(_relative(root,row["motion_scope"]),row["motion_scope_sha256"])
+    witness = _json(_relative(root,row["motion_witness"]),row["motion_witness_sha256"])
+    native = read_prop(_relative(root,row["motion_packet"]),_id(proof.get("source_packet_sha256")))
+    clip = native["clip"]
+    views = native["surfaces"]
+    ids = {
+        "owner":[native["root"]["id"]], "root":[ROOT], "target":[TARGET],
+        "animator":[native["animator"]["id"]], "controller":[native["controller"]["source"]["id"]],
+        "clip":[clip["source"]["id"]], "renderer":[native["renderer_id"]], "mesh":[native["mesh_id"]],
+        "material":list(native["materials"]), "shader":[m["shader"]["id"] for m in native["materials"].values()],
+        "texture":list(native["images"]),
+    }
+    maps = {key:r["output_sha256"] for key,r in native["images"].items()}
+    require(proof.get("schema") == "gdatb.rigid-local-preview.v1" and proof.get("kind") == "animated_prop"
+            and proof.get("game_id") == GAME and proof.get("build_id") == BUILD
+            and proof.get("status") == scope.get("status") == "PREVIEW"
+            and proof.get("ready") is proof.get("runtime_verified") is scope.get("runtime_verified") is False
+            and scope.get("kind") == "animated_prop" and row["key"] == row["renderer_id"]
+            and scope.get("receipt_sha256") == row["source_receipt_sha256"]
+            and row["sha256"] == proof["sha256"] == scope.get("sha256")
+            and row["size_bytes"] == proof["size_bytes"] == scope.get("size_bytes")
+            and proof["direct_ids"] == scope["direct_ids"] == ids
+            and ids["renderer"] == [row["renderer_id"]] and ids["clip"] == [row["clip_id"]]
+            and maps == proof["material_maps"] == row["packed"]
+            and proof["source_asset_browser"] is True, "wrong animated prop source or artifact")
+    instants, vertices = len(clip["times"]),len(views[0]["positions"])
+    require(proof["source_report"] == witness and witness.get("schema") == "gdatb.rigid-prop-source-witness.v1"
+            and witness.get("runtime_verified") is False and witness["source_files"] == 77
+            and witness["packet_sha256"] == proof["source_packet_sha256"]
+            and witness["animator_id"] == ids["animator"][0] and witness["renderer_id"] == row["renderer_id"]
+            and witness["clip_id"] == row["clip_id"] and witness["source_instants"] == instants
+            and witness["vertices"] == vertices and witness["scalar_comparisons"] == 6*instants
+            and witness["hierarchy_sha256"] == digest(native["nodes"])
+            and witness["binding_sha256"] == digest(clip["bindings"])
+            and witness["packed_map_deltas"] == {k:[0,0,0,0] for k in maps}, "source prop witness changed")
+    for stage in ("reopen","append"):
+        o = proof["checks"][stage]
+        require(o["source_frames"] == instants and o["scalar_checks"] == 6*instants
+                and o["vertex_checks"] == vertices*instants and o["slots"] == 1 and o["curves"] == 6
+                and o["authored_keys"] > 0 and 1 < o["distinct_evaluated_states"] <= instants
+                and o["source_action"]["source_clip"] == row["clip_id"]
+                and o["packed"] == len(maps) and 0 <= o["max_world"] < 2e-5
+                and 0 <= o["max_corner_normal"] <= 2e-4, "prop motion readback is incomplete")
+    color = proof["swatches"]
+    require(proof["checks"]["append"].get("removed_source_before_playback") is True
+            and color["backface_culled"] is True and color["renderer"] == row["renderer_id"]
+            and color["material"] == ids["material"][0]
+            and color["base"] == len(views[0]["faces"]) == color["emission"]
+            and 0 <= color["base_error"] < 1e-5 and 0 <= color["emission_error"] < 1e-5,
+            "missing source prop material or fresh Append evidence")
+    return native
+
+
 def _source_receipt(root, row, proof, texture_rows):
     require(proof.get("sha256") == row["sha256"] and proof.get("runtime_verified") is False,
             "unmatched source receipt")
@@ -329,6 +395,8 @@ def _source_receipt(root, row, proof, texture_rows):
                 "wrong packet textures")
         rgb = _json(_relative(root,row["color"]),row["color_sha256"])
         validate_producer(case | native_row | {"sha256":row["sha256"]},proof,rgb)
+    elif row["kind"] == "animated_prop":
+        prop_evidence(root,row,proof)
     elif row["kind"] == "actor":
         from .rig_complete import validate_report
         validate_report(proof)
@@ -349,6 +417,27 @@ def _source_receipt(root, row, proof, texture_rows):
                 and proof["checks"]["reopen"]["packed_sha256"] == row["packed"]
                 and proof["checks"]["append"]["packed_sha256"] == row["packed"],
                 "wrong scene bindings")
+
+
+def write_index(path, value):
+    """Persist one exact checkpoint without overwriting any earlier index."""
+    path = Path(path)
+    payload = (json.dumps(value,sort_keys=True,ensure_ascii=False,allow_nan=False,separators=(",",":"))
+               + "\n").encode("utf-8")
+    require(shutil.disk_usage(path.parent).free >= DISK_RESERVE + len(payload),
+            "insufficient space above the 420 MiB PREVIEW checkpoint reserve")
+    with tempfile.TemporaryDirectory(prefix=".preview-checkpoint-",dir=path.parent) as temp:
+        source = Path(temp)/"index.json"
+        with source.open("xb") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        os.link(source,path)
+    fd = os.open(path.parent,os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def main():
@@ -388,10 +477,7 @@ def main():
     else:
         index = combine(base["rows"],additions,canonical)
     index.update(provenance,batch_sha256=batch_sha)
-    # The index is append-only by version; callers provide a new file name.
-    with args.output.open("x", encoding="utf-8") as out:
-        json.dump(index,out,sort_keys=True,ensure_ascii=False,allow_nan=False,separators=(",",":"))
-        out.write("\n")
+    write_index(args.output,index)
     print(json.dumps(index["totals"],sort_keys=True))
 
 

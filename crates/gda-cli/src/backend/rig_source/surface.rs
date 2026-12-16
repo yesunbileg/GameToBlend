@@ -97,6 +97,32 @@ fn geometry_data(raw: &[u8], body: bool) -> Result<Value> {
     )
 }
 
+// Ordinary rigid props reuse the general typed mesh stream reader,
+// without assuming the original character attachment's three-UV stride.
+fn rigid_prop_geometry(raw: &[u8]) -> Result<Value> {
+    let m = mesh::parse(raw)?;
+    let g = geometry::decode(&m, m.vertex_data)?;
+    ensure!(
+        g.groups.len() == 1 && !g.groups[0].is_empty(),
+        "rigid prop triangles"
+    );
+    let mut layers = Vec::new();
+    for i in 0..8 {
+        if let Some(uv) = geometry::uv_layer(&m, m.vertex_data, i)? {
+            ensure!(i == layers.len(), "non-contiguous prop UV layers");
+            layers.push(uv);
+        }
+    }
+    ensure!(
+        g.uv.as_ref() == layers.first() && !layers.is_empty(),
+        "rigid prop UV0"
+    );
+    Ok(
+        json!({"name":m.name,"positions":g.positions,"normals":g.normals.context("no prop normals")?,
+             "faces":g.groups[0],"uv":layers}),
+    )
+}
+
 impl Source<'_> {
     pub(super) fn palette(&self, root: Object) -> Result<Value> {
         let setter = (self.file(CITY)?, 155308465621496193);
@@ -216,12 +242,29 @@ impl Source<'_> {
             "worm" => &[],
             _ => discovered_parts.context("unsupported actor")?,
         };
+        self.selected_surfaces(
+            root,
+            listing,
+            std::iter::once(p.renderer)
+                .chain(pieces.iter().copied())
+                .map(|pid| ((root.0, pid), pid == p.renderer)),
+            false,
+            report,
+        )
+    }
+
+    pub(super) fn selected_surfaces(
+        &self,
+        root: Object,
+        listing: &[(Object, Value)],
+        parts: impl IntoIterator<Item = (Object, bool)>,
+        rigid_prop: bool,
+        report: &mut Value,
+    ) -> Result<()> {
         let mut surfaces = vec![];
         let mut materials = BTreeMap::new();
         let mut images = BTreeMap::new();
-        for pid in std::iter::once(p.renderer).chain(pieces.iter().copied()) {
-            let key = (root.0, pid);
-            let is_body = pid == p.renderer;
+        for (key, is_body) in parts {
             let class = if is_body { 137 } else { 23 };
             let r = renderer::parse(class, self.raw(key, class)?)?;
             let owner = self.ptr(key, &r["game_object"], &[1])?;
@@ -245,7 +288,13 @@ impl Source<'_> {
                 );
                 self.resolve(filter.0, (refs[1].file_id, refs[1].path_id), &[43])?
             };
-            let mut geo = geometry_data(self.raw(mesh, 43)?, is_body)?;
+            let raw = self.raw(mesh, 43)?;
+            let mut geo = if rigid_prop {
+                ensure!(!is_body, "rigid prop cannot carry a skin");
+                rigid_prop_geometry(raw)?
+            } else {
+                geometry_data(raw, is_body)?
+            };
             let slots = array(&r["materials"])?;
             ensure!(slots.len() == 1, "expected a single material");
             let mat = self.ptr(key, &slots[0], &[21])?;

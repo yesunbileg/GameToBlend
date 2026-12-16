@@ -14,12 +14,16 @@ or replace the existing output files.
    include the exact case, native packet and CPU color receipt. Write a
    `gdatb.preview-batch.v1` JSON document with the existing `game_id` and
    `build_id`, an `observations` filename, and `rows`. Each row supplies
-   `kind` (`object`, `actor` or `map`), exact `key` (variant ID, renderer
-   ID or scene ID), `lane` (`static`, `material`, `rig` or `scene`),
+   `kind` (`object`, `actor`, `animated_prop` or `map`), exact `key`
+   (variant ID, renderer ID or scene ID), `lane` (`static`, `material`,
+   `rig`, `motion` or `scene`),
    `status: "PREVIEW"`, `asset`, `sha256`, `size_bytes`, `packed` (source
    texture ID to canonical encoded SHA-256), `source_receipt` and
    `source_receipt_sha256`. The object additionally supplies `mesh_id`,
    `packet_manifest`, `job`, `job_sha256`, `color` and `color_sha256`.
+   An animated prop uses its renderer ID as `key` and includes `renderer_id`,
+   `clip_id`, the bound `motion_packet`, `motion_witness` and `motion_scope`
+   with their JSON report hashes. It is not counted as a static object or actor.
    A map supplies `placed`, `scene_total`, the original `placements`, and
    `previous_sha256` only when extending an existing map. A directly composed
    partial map also provides `scene_plan`, `scene_plan_sha256`, `scene_witness`
@@ -57,8 +61,9 @@ or replace the existing output files.
    `--previous-sha256 "$PREVIOUS_INDEX_SHA256"`. Save the batch descriptor,
    artifact/source/Blender evidence and new index SHA separately. The previous
    index must have the same original baseline and texture census, and only the
-   new batch is rechecked. The index is a data-only manifest, not the asset
-   store. Originals and superseded map files remain intact.
+   new batch is rechecked. The index is written atomically as a new file,
+   retaining a 420 MiB free-space floor. It is a data-only manifest, not the
+   asset store. Originals and superseded map files remain intact.
 
 A map extension must retain the exact renderer, owner, mesh and ordered material
 IDs of every existing placement, add at least one new placement, and keep the

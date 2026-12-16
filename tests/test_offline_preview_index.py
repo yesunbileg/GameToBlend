@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 from game_direct_api import offline_preview_index as index
 
@@ -50,6 +52,14 @@ class TestOfflinePreviewIndex(unittest.TestCase):
         self.assertEqual(result["ready"], 0)
         self.assertFalse(result["complete"])
         self.assertEqual(json.dumps((base, extra)), before)
+
+    def test_animated_object_is_not_counted_as_an_actor_or_static_object(self):
+        moving = self.input("motion", row("animated_prop",3,clip_id=h(30),renderer_id=h(3)))
+        result = index.combine([row("object",1),row("actor",2)], [moving], IMAGE)
+        self.assertEqual(result["totals"]["kinds"], {"actor":1,"animated_prop":1,"object":1})
+        self.assertEqual([r["clip_id"] for r in result["rows"] if r["kind"]=="animated_prop"],[h(30)])
+        with self.assertRaises(ValueError):
+            index.combine([row("actor",2)], [moving | {"lane":"rig"}], IMAGE)
 
     def test_excludes_replays_cross_kind_duplicate_hash_and_wrong_lane(self):
         base = [row("object", 1)]
@@ -119,6 +129,18 @@ class TestOfflinePreviewIndex(unittest.TestCase):
         doc["checks"]["append"] = check | {"material_proof":[binding | {"main_png_sha256":h(99)}]}
         with self.assertRaises(ValueError):
             index.actor_packed(doc)
+
+    def test_checkpoint_is_exclusive_and_does_not_cross_persistent_reserve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "index.json"
+            with patch.object(index.shutil,"disk_usage",return_value=SimpleNamespace(free=420 << 20)):
+                with self.assertRaises(ValueError):index.write_index(path,{"ready":0})
+                self.assertFalse(path.exists())
+            with patch.object(index.shutil,"disk_usage",return_value=SimpleNamespace(free=450 << 20)):
+                index.write_index(path,{"ready":0})
+                with self.assertRaises(FileExistsError):index.write_index(path,{"ready":1})
+                self.assertEqual(json.loads(path.read_bytes()),{"ready":0})
+                self.assertEqual(list(path.parent.iterdir()),[path])
 
     def test_file_hash_is_recomputed_and_path_stays_out_of_result(self):
         with tempfile.TemporaryDirectory() as tmp:

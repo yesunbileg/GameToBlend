@@ -14,7 +14,7 @@ import bpy
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from game_direct_api.dots import require
-from game_direct_api.offline_preview_index import BATCH, READBACK, _json, _relative, _sha, file_record, scene_evidence
+from game_direct_api.offline_preview_index import BATCH, READBACK, _json, _relative, _sha, file_record, prop_evidence, scene_evidence
 from game_direct_api.library_gate import BUILD, GAME
 from adapters.blender import preview_static, rig_portable, scene_rig
 
@@ -115,12 +115,31 @@ def _object_digest(row, proof, packet_path, appended):
     return name, _digest(dict(mesh=_geometry(obj),image_roles=_images([obj],row["packed"])))
 
 
+def _prop_digest(row, proof, native, stage, appended):
+    from examples.rig_source.rigid_blender import read_scene
+    checked = read_scene(native,append_source=appended)
+    expected = proof["checks"][stage]
+    require(all(checked[key] == expected[key] for key in (
+        "source_frames","scalar_checks","vertex_checks","distinct_evaluated_states",
+        "authored_keys","slots","curves","source_action","source_normals","packed","material_proof")),
+        "rigid local Action or material readback changed")
+    col = bpy.data.collections[proof["collection"]]
+    obj, = [obj for obj in col.all_objects if obj.type == "MESH"]
+    return _digest(dict(mesh=_geometry(obj),image_roles=_images([obj],row["packed"]),
+                        samples=checked["source_frames"],clip=row["clip_id"]))
+
+
 def observe(root, row):
     asset = file_record(root,row["asset"],row["sha256"],row["size_bytes"])
     proof = _json(_relative(root,row["source_receipt"]),row["source_receipt_sha256"])
     require(proof.get("sha256") == row["sha256"] and proof.get("runtime_verified") is False,
             "unmatched source readback proof")
     scene = scene_evidence(root,row,proof) if proof.get("schema") == "gdatb.offline.partial-scene-receipt.v1" else None
+    prop = prop_evidence(root,row,proof) if row["kind"] == "animated_prop" else None
+    if prop is not None:
+        with bpy.data.libraries.load(str(asset),link=False,assets_only=True) as (source,_):
+            require(list(source.collections) == [proof["collection"]] and
+                    list(source.actions) == [prop["clip"]["name"]], "missing rigid Action catalog entry")
     require("FINISHED" in bpy.ops.wm.open_mainfile(filepath=str(asset),load_ui=True,use_scripts=False),
             "ordinary Blender reopen did not finish")
     if row["kind"] == "object":
@@ -130,14 +149,21 @@ def observe(root, row):
         name, first = _object_digest(row,proof,manifest.parent,None)
     else:
         group, name = "Collection", proof["collection"]
-        first = _collection_digest(row,proof,False,scene)
+        first = (_collection_digest(row,proof,False,scene) if prop is None
+                 else _prop_digest(row,proof,prop,"reopen",None))
     bpy.ops.wm.read_factory_settings(use_empty=True)
     require(not bpy.data.objects and not bpy.data.materials and not bpy.data.images, "fresh Append setup")
+    if prop is not None:
+        bpy.context.scene.render.fps = int(prop["clip"]["sample_rate"])
     require("FINISHED" in bpy.ops.wm.append(directory=str(asset/group)+"/",filename=name,
                                              link=False,do_reuse_local_id=False,use_recursive=True,
                                              clear_asset_data=False), "ordinary Blender Append did not finish")
-    after = (_object_digest(row,proof,manifest.parent,asset)[1] if row["kind"] == "object"
-             else _collection_digest(row,proof,True,scene))
+    if row["kind"] == "object":
+        after = _object_digest(row,proof,manifest.parent,asset)[1]
+    elif prop is not None:
+        after = _prop_digest(row,proof,prop,"append",asset)
+    else:
+        after = _collection_digest(row,proof,True,scene)
     require(first == after and _sha(asset) == row["sha256"],"Append differs from reopened asset")
     return dict(schema=READBACK,status="PASS",key=row["key"],kind=row["kind"],sha256=row["sha256"],
                 reopen=True,append=True,geometry_sha256=after,packed=row["packed"],

@@ -190,7 +190,11 @@ class Player:
         a = animator.read()
         require(
             self.uid(self.edge(animator, a.m_GameObject, "GameObject")) == row["animator_owner_id"]
-            and self.edge(animator, a.m_Avatar, "Avatar") is self.obj(row["avatar"])
+            and (
+                not a.m_Avatar.m_PathID
+                if row["schema"] == "gdatb.rigid-prop-source.v1"
+                else self.edge(animator, a.m_Avatar, "Avatar") is self.obj(row["avatar"])
+            )
             and a.m_ApplyRootMotion == row["apply_root_motion"]
             and a.m_Enabled,
             "Animator",
@@ -344,7 +348,9 @@ class Player:
             (frame,) = ch["frames"]
             if any(d.m_BlendShapeWeights):
                 weight = d.m_BlendShapeWeights[len(observed_defaults)]
-                observed_defaults.append({"name": ch["name"], "weight": weight, "full": frame["weight"]})
+                observed_defaults.append(
+                    {"name": ch["name"], "weight": weight, "full": frame["weight"]}
+                )
             test = morph["frames"][src["frame"]]
             first = test["first"]
             require(
