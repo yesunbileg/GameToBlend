@@ -100,10 +100,13 @@ outside the sealed library: resume refuses edited, missing or extra files.
 
 ## Space, interruption and recovery
 
-Worker count is a ceiling, not a promise of concurrent execution. Memory and
-disk limits can reduce admission. Reserve space for the delivery, private
-evidence, SQLite, temporary verification copies and Blender processes.
-The hidden sibling `.<name>.gdatb-cache` is private; do not ship it.
+Worker count is a ceiling, not a promise of concurrent execution. A new run
+checks the destination against the existing one-worker disk floor (640 MiB)
+before hashing or indexing source files. This is a lower bound, not a space
+estimate for a complete library. Memory and disk limits can reduce admission
+later. Reserve space for the delivery, private evidence, SQLite, temporary
+verification copies and Blender processes. The hidden sibling
+`.<name>.gdatb-cache` is private; do not ship it.
 
 * `GDATB_COMPACT_PRIVATE=1` opts into bounded, lossless zstd dictionary
   storage of new private worker blends. Each reconstructed copy must match

@@ -238,6 +238,19 @@ def build(
     if output.exists():
         require(resume, "output exists; choose a new folder or --resume")
         inspect(output)
+    # An unchanged resume can reuse sealed assets without starting a Blender
+    # worker. Leave those runs to the existing per-job post-index admission.
+    if not resume:
+        from examples.auto_export.parallel_limits import MIB, minimum_export_disk_bytes
+
+        free = shutil.disk_usage(output.parent).free
+        minimum = minimum_export_disk_bytes()
+        if free < minimum:
+            raise OSError(
+                f"library export preflight: {free // MIB} MiB available, "
+                f"at least {minimum // MIB} MiB required for one worker before indexing; "
+                "choose a destination with more space"
+            )
     binary = tool(binary, "GDATB_BINARY", "game-direct-api")
     blender = tool(blender, "BLENDER", "blender")
     cache = output.with_name("." + output.name + ".gdatb-cache")

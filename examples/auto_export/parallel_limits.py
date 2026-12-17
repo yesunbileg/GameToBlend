@@ -19,6 +19,11 @@ FROZEN_HOST_RESERVE_MIB = 1024
 SLOT_RESERVE_MIB = 768
 BASE_DISK_RESERVE_BYTES = 512 * MIB
 
+def minimum_export_disk_bytes():
+    """The existing native-plus-one-Blender floor, before any census writes."""
+    return BASE_DISK_RESERVE_BYTES + PACKET_BYTES + CHILD_FILE_BYTES
+
+
 
 def _kib(path, key):
     """Read one numeric Linux memory field; a short-lived child may be gone."""
