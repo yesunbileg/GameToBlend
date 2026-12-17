@@ -271,10 +271,14 @@ def emission(q, proof, color):
     need(all(present == dual for present in (
         "emission_texture_id" in proof, "emission" in material,
         "emission" in color, "packed_emission_sha256" in q)), "missing or unexpected emission evidence")
+    from adapters.blender.swatch_precision import verify_raster_witness
+
+    verify_raster_witness(color, proof["triangles"], dual)
     if not dual:
         return
     light = material["emission"]
     cpu = color["emission"]
+    verify_raster_witness(cpu, proof["triangles"], True)
     need(h(q["emission_texture_id"]) and proof["emission_texture_id"] == q["emission_texture_id"]
          and q["emission_texture_id"] != q["texture_id"] and h(q["packed_emission_sha256"])
          and q["packed_emission_sha256"] != q["packed_texture_sha256"]
