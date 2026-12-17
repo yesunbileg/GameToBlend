@@ -174,59 +174,73 @@ def export_static(binary, blender, source, owner, renderer, output, *, slots=Fal
 
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".gdatb-static-") as temporary:
         packet = Path(temporary) / "packet"
-        final = Path(temporary) / "result"
-        final.mkdir()
-        asset, receipt = final / "asset.blend", final / "receipt.json"
         result = subprocess.run(
             [binary, "static-slots" if slots else "static-packet", source, owner, renderer, packet],
             stdout=subprocess.PIPE, check=True, timeout=1800,
         )
         native = json.loads(result.stdout)
-        manifest = packet / "manifest.json"
-        expected = digest(manifest)
-        require(native["status"] == "STATIC_INPUT" and native["runtime_verified"] is False
-                and native["manifest_sha256"] == expected, "unconfirmed native packet")
-        checked = check_packet(packet)
-        doc = checked["manifest"]
-        require((doc.get("profile") == SLOT_PROFILE) == slots, "unexpected packet profile")
-        ids = ("owner_id", "renderer_id", "mesh_id")
-        ids += ("material_ids", "texture_ids") if slots else ("texture_id",)
-        if doc["schema"] == CORE_SCHEMA:
-            ids += ("emission_texture_id",)
-        require(doc["owner_id"] == owner
-                and doc["renderer_id"] == renderer
-                and all(native[k] == doc[k] for k in ids), "native identity mismatch")
+        return export_packet(blender, packet, native, owner, renderer, output,
+                             Path(temporary) / "result", slots=slots)
 
-        adapter = Path(__file__).resolve().with_name("preview_static.py")
-        cmd = [blender, "--background", "--factory-startup", "--disable-autoexec",
-               "--threads", "1", "--python-exit-code", "91", "--python", adapter, "--"]
-        for args in (["export", packet, asset], ["verify", packet, asset, receipt]):
-            subprocess.run(cmd + args, stdout=sys.stderr, check=True, timeout=1800)
-        require(not final.is_symlink() and set(final.iterdir()) == {asset, receipt}
-                and receipt.is_file() and not receipt.is_symlink(), "expected only blend and receipt")
-        proof = json.loads(receipt.read_bytes())
-        require(proof["schema"] == "gdatb.static.receipt.v1"
-                and proof["status"] == "STATIC_PREVIEW" and proof["ready"] is False
-                and proof["runtime_verified"] is False and proof["material_views"] > 0
-                and proof["checks"] == ["scripts_off_reopen", "fresh_object_append"]
-                and all(proof[k] == doc[k] for k in (*ids, "game", "build"))
-                and proof["manifest_sha256"] == expected == digest(manifest)
-                and proof["sha256"] == digest(asset), "inconsistent Blender verification")
-        check_shader_proof(checked, proof["material"])
+
+def export_packet(blender, packet, native, owner, renderer, output, final, *, slots=False,
+                  sample_legacy=False, expected_ids=None):
+    """Build and independently verify a native packet before no-replace publication."""
+    final.mkdir()
+    asset, receipt = final / "asset.blend", final / "receipt.json"
+    manifest = packet / "manifest.json"
+    expected = digest(manifest)
+    require(native["status"] == "STATIC_INPUT" and native["runtime_verified"] is False
+            and native["manifest_sha256"] == expected, "unconfirmed native packet")
+    checked = check_packet(packet)
+    doc = checked["manifest"]
+    for key, value in (expected_ids or {}).items():
+        require(doc.get(key) == value, f"unexpected planned {key}")
+    require((doc.get("profile") == SLOT_PROFILE) == slots, "unexpected packet profile")
+    ids = ("owner_id", "renderer_id", "mesh_id")
+    ids += ("material_ids", "texture_ids") if slots else ("texture_id",)
+    if doc["schema"] == CORE_SCHEMA:
+        ids += ("emission_texture_id",)
+    require(doc["owner_id"] == owner
+            and doc["renderer_id"] == renderer
+            and all(native[k] == doc[k] for k in ids), "native identity mismatch")
+
+    adapter = Path(__file__).resolve().with_name("preview_static.py")
+    cmd = [blender, "--background", "--factory-startup", "--disable-autoexec",
+           "--threads", "1", "--python-exit-code", "91", "--python", adapter, "--"]
+    for args in (["export", packet, asset], ["verify", packet, asset, receipt]):
+        subprocess.run(cmd + args, stdout=sys.stderr, check=True, timeout=1800)
+    require(not final.is_symlink() and set(final.iterdir()) == {asset, receipt}
+            and receipt.is_file() and not receipt.is_symlink(), "expected only blend and receipt")
+    proof = json.loads(receipt.read_bytes())
+    require(proof["schema"] == "gdatb.static.receipt.v1"
+            and proof["status"] == "STATIC_PREVIEW" and proof["ready"] is False
+            and proof["runtime_verified"] is False and proof["material_views"] > 0
+            and proof["checks"] == ["scripts_off_reopen", "fresh_object_append"]
+            and all(proof[k] == doc[k] for k in (*ids, "game", "build"))
+            and proof["manifest_sha256"] == expected == digest(manifest)
+            and proof["sha256"] == digest(asset), "inconsistent Blender verification")
+    check_shader_proof(checked, proof["material"])
+    if slots or sample_legacy:
+        sampler = adapter.with_name("verify_swatches.py")
+        result = subprocess.run(cmd[:-2] + [sampler, "--", packet, asset],
+                                stdout=subprocess.PIPE, check=True, timeout=1800)
+        evidence = [line.partition(b" ")[2] for line in result.stdout.splitlines()
+                    if line.startswith(b"CPU_SWATCH_PASS ")]
+        require(len(evidence) == 1 and proof["sha256"] == digest(asset)
+                and digest(manifest) == expected, "missing samples or changed preview")
+        proof["swatch"] = json.loads(evidence[0])
         if slots:
-            sampler = adapter.with_name("verify_swatches.py")
-            result = subprocess.run(cmd[:-2] + [sampler, "--", packet, asset],
-                                    stdout=subprocess.PIPE, check=True, timeout=1800)
-            evidence = [line.partition(b" ")[2] for line in result.stdout.splitlines()
-                        if line.startswith(b"CPU_SWATCH_PASS ")]
-            require(len(evidence) == 1 and proof["sha256"] == digest(asset)
-                    and digest(manifest) == expected, "missing samples or changed preview")
-            proof["swatch"] = json.loads(evidence[0])
             check_color_proof(checked, proof["swatch"], proof["sha256"])
-            receipt.write_text(json.dumps(proof, allow_nan=False, indent=2) + "\n", encoding="utf-8")
-        json.dumps(proof, allow_nan=False)
-        publish(final, output)
-        return proof
+        else:
+            swatch = proof["swatch"]
+            require(swatch["blend_sha256"] == proof["sha256"]
+                    and swatch["uv_centroids"] == doc["mesh"]["triangles"] > 0
+                    and 0 <= swatch["max_linear_rgb_error"] < 1e-5, "legacy color proof")
+        receipt.write_text(json.dumps(proof, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+    json.dumps(proof, allow_nan=False)
+    publish(final, output)
+    return proof
 
 
 def main():

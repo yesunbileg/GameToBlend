@@ -150,3 +150,27 @@ export remain unverified. The Unity adapter targets the observed game layout.
 UnityPy's reference checkout contains Git LFS
 pointers because git-lfs is unavailable; the installed version was used for
 real tests. No third-party game media is stored in Git.
+
+### Bulk static Blender previews
+
+Run from the repo root. Pass the **whole** static job ledger, not a hand-selected
+slice. Review scenery separately: `scenery-review.json` has a `rows` array with
+the exact `key` (job `variant_id`), `owner_id`, `renderer_id`, `mesh_id`,
+and `source_sha256` for every approved scenery variant. Other jobs receive
+`HOLD_SCOPE` without opening the asset. The review is not a substitute for
+permission to access or distribute source assets.
+
+```sh
+python3 -m adapters.blender.bulk_static \
+  --binary /path/to/game-direct-api --blender /path/to/blender \
+  --source /path/to/Source --jobs /path/to/jobs.jsonl \
+  --review /path/to/scenery-review.json --output /path/to/new-preview-run
+```
+
+One native process indexes the source once. Two Blender workers by default
+export and verify meshes (packed texture, source color, reopen and fresh Append).
+Every ledger row gets an outcome in `results.jsonl`, including a reason for
+HOLD or a storage/worker deferral. Verified outputs are published atomically,
+one `asset.blend` and receipt per variant; `summary.json` counts the entire
+roster. The destination must be new. Nothing is promoted to READY: Actions,
+full prefab hierarchy, placement and game lighting are not part of this command.
