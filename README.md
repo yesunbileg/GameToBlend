@@ -151,6 +151,34 @@ UnityPy's reference checkout contains Git LFS
 pointers because git-lfs is unavailable; the installed version was used for
 real tests. No third-party game media is stored in Git.
 
+### Optional tagged-build audio previews
+
+For the pinned Walking Zombie 2 source, this exports exactly two reviewed
+authored event leaves: `CS_CARDOOR_CLOSE_01` and `PLAY_CLUBMUSIC`. Run from
+the checkout with UnityPy 1.25.4, the native Rust CLI, Blender 5.3.1, and the
+optional [vgmstream r2168 Linux CLI](https://github.com/vgmstream/vgmstream/releases/tag/r2168).
+The command checks the extracted decoder executable SHA-256
+`e736da315053bf91796d01eca18b54cbcc2d5b328eecdaf15786e7838251f581`
+and does not install or download anything.
+
+```sh
+python3 -m game_direct_api audio-preview --source /path/to/Source \
+  --binary /path/to/game-direct-api --blender /path/to/blender \
+  --decoder /path/to/vgmstream-cli --output /path/to/new-audio-preview
+```
+
+Two packed, editable VSE `.blend` files and `receipt.json` publish together
+after rejecting private path metadata, reopening relocated copies with scripts
+disabled, and checking Append.
+The command checks only the pinned event header, two bundles, exact bank
+identities and native DIDX media ranges. It preserves the processed format's
+native-rate samples (including the music's float data) without an external
+WAV, loop, or fade. The separate verification mix can limit peaks to Blender's
+output range or emit samples after the timeline; both are recorded. This is a
+source-only **PREVIEW**, not an Asset Browser catalog, a READY export, or a
+claim about live music timing or Wwise mixing. The standard library command
+does not require the optional decoder.
+
 ### Bulk static Blender previews
 
 Run from the repo root. Pass the **whole** static job ledger, not a hand-selected

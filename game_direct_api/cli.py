@@ -53,6 +53,12 @@ def main(argv=None):
     unity.add_argument("source", type=Path)
     unity.add_argument("output", type=Path)
     unity.add_argument("--pattern", default="*")
+    audio = commands.add_parser("audio-preview", help="pack two pinned source audio events into Blender")
+    audio.add_argument("--source", type=Path, required=True)
+    audio.add_argument("--output", type=Path, required=True)
+    audio.add_argument("--decoder", type=Path, required=True, help="pinned optional vgmstream r2168 CLI")
+    audio.add_argument("--binary", type=Path)
+    audio.add_argument("--blender", type=Path)
     verify = commands.add_parser("verify")
     verify.add_argument("manifest", type=Path)
     verify.add_argument("--root", type=Path)
@@ -96,6 +102,10 @@ def main(argv=None):
                       "banks":len(report["banks"]),"media":len(report["media"]),
                       "errors":report["errors"],"manifest":str(args.output/"manifest.json")}
             status = 2 if report["errors"] else 0
+        elif args.command == "audio-preview":
+            from .audio_preview import build
+            result = build(args.source, args.output, decoder=args.decoder,
+                           binary=args.binary, blender=args.blender)
         elif args.command == "verify":
             data = json.loads(args.manifest.read_text())
             rows = data if isinstance(data,list) else data["banks"] + data["media"]
