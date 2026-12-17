@@ -229,3 +229,5 @@ approval, or verify a Blender artifact named in an old receipt. The result
 is an offline **object-local** roster, not the complete scene or live
 runtime. Pass the original jobs ledger and separately checked scenery
 review to the bulk exporter above; unchanged authorization still applies.
+
+See [offline baked color-atlas preview](docs/source-lightmap-preview.md) for the opt-in two-placement UV1/lightmap conversion trial.

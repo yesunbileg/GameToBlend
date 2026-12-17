@@ -528,6 +528,9 @@ fn scene_rows(lib: &Library, index: usize, with_uv1: bool, w: &mut impl Write) -
             });
             if with_uv1 {
                 row["renderer_sha256"] = json!(sha256_bytes(body(f, rid, class)?));
+                if flags.contains("lightmap") {
+                    row["lightmap_scale_offsets"] = r["lightmap_scale_offsets"].clone();
+                }
             }
             write_row(w, &row)?;
         }
@@ -570,6 +573,103 @@ pub(crate) fn census(root: &Path, requested: Option<&str>, with_uv1: bool) -> Re
     }
     out.flush()?;
     Ok(())
+}
+
+/// Read one explicitly requested baked color atlas, without runtime or scene-parity claims.
+pub(crate) fn lightmap(
+    root: &Path,
+    member: &str,
+    slot: usize,
+    expected_id: &str,
+    output: &Path,
+) -> Result<Value> {
+    ensure!(gda_core::valid_sha(expected_id), "exact atlas ID required");
+    let root = root.canonicalize()?;
+    let parent = output.parent().context("missing atlas output parent")?;
+    let parent = if parent.as_os_str().is_empty() {
+        std::env::current_dir()?
+    } else {
+        parent.canonicalize()?
+    };
+    let out = parent.join(output.file_name().context("missing atlas output name")?);
+    ensure!(
+        !out.starts_with(&root),
+        "atlas output must be outside Source"
+    );
+    ensure!(
+        out.extension().and_then(|s| s.to_str()) == Some("exr"),
+        "expected EXR output"
+    );
+    crate::backend::static_packet::ensure_absent(&out)?;
+    let mut lib = Library::open(&root)?;
+    let mut files = lib
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.identity.container == member && is_scene(member));
+    let (idx, f) = files.next().context("exact scene member missing")?;
+    ensure!(files.next().is_none(), "ambiguous scene member");
+    let scene_sha = f.sha.clone();
+    let e = environment(&lib, idx)?;
+    ensure!(
+        e["classes"]["lightmap_settings"] == 1,
+        "ambiguous LightmapSettings"
+    );
+    let maps = e["lightmaps"].as_array().context("scene lightmap table")?;
+    let entries = maps
+        .get(slot)
+        .and_then(Value::as_array)
+        .context("atlas slot")?;
+    ensure!(
+        entries.len() == 3
+            && entries[0]["texture_id"] == expected_id
+            && entries[1..]
+                .iter()
+                .all(|p| p["file_id"] == 0 && p["path_id"] == "0" && p["texture_id"].is_null()),
+        "wrong atlas identity or unsupported direction/shadowmask"
+    );
+    crate::backend::texture_v2::release_graph(&mut lib);
+    let a = lib.asset(expected_id).context("missing authored atlas")?;
+    ensure!(a.category == "texture", "atlas must be Texture2D");
+    let t = gda_unity::texture::parse(lib.raw(a)?)?;
+    let payload = lib.payload(a)?;
+    ensure!(
+        t.format == 24
+            && t.dimension == 2
+            && t.image_count == 1
+            && t.mips == 1
+            && t.color_space == 0
+            && t.filter_mode == 1
+            && t.wrap_u == 1
+            && t.wrap_v == 1
+            && t.width > 0
+            && t.height > 0
+            && t.width <= 4096
+            && t.height <= 4096
+            && t.stream_size == 0
+            && t.stream_offset == 0
+            && t.stream_path.is_empty()
+            && t.inline == payload
+            && payload.len() == t.complete_image_size as usize,
+        "unsupported baked atlas format, sampler, layout or storage"
+    );
+    let (desc, raw) = crate::convert_preview::texture_files::preview(&a.key, &t, payload, None)?;
+    ensure!(
+        desc["encoding"] == "EXR"
+            && desc["orientation"] == "identity"
+            && desc["color_space"] == "Non-Color"
+            && desc["texture_id"] == expected_id,
+        "unexpected EXR descriptor"
+    );
+    ensure!(raw.len() <= (129 << 20), "EXR byte budget");
+    raw::write_new(&out, &raw)?;
+    Ok(json!({
+        "schema":"gdatb.scene-lightmap.v1", "game_id":GAME, "build_id":lib.build,
+        "verified_sources":lib.sources,"member":member,"source_sha256":scene_sha,
+        "slot":slot, "texture_id":expected_id, "texture_object_sha256":a.sha256,
+        "texture":desc, "encoded_bytes":raw.len(), "runtime_verified":false,
+        "lighting_parity":false
+    }))
 }
 
 #[cfg(test)]

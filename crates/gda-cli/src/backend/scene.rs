@@ -127,4 +127,4 @@ impl Library {
 
 mod census;
 pub(super) use census::checked_prefab;
-pub(crate) use census::{census, prefab_proof, static_proof};
+pub(crate) use census::{census, lightmap, prefab_proof, static_proof};
