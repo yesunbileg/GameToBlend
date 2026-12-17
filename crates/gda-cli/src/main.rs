@@ -1,4 +1,5 @@
 mod backend;
+mod placement_roster;
 mod scan;
 use anyhow::{bail, ensure, Context, Result};
 use gda_catalog::Catalog;
@@ -45,6 +46,10 @@ fn run() -> Result<()> {
         }
         Some("rig-source") if a.len() == 3 => {
             println!("{}", backend::rig_source::inspect(Path::new(&a[1]), &a[2])?);
+        }
+        Some("placement-roster") if a.len() == 3 => {
+            let report = placement_roster::build(Path::new(&a[1]), Path::new(&a[2]))?;
+            println!("{report}");
         }
         Some("material-source") if a.len() == 4 => {
             let slots = backend::offline::material_source(Path::new(&a[1]), &a[2], &a[3])?;
@@ -154,7 +159,7 @@ fn run() -> Result<()> {
             let c=Catalog::open(Path::new(&a[1]))?;
             println!("{}",json!({"unique_asset_keys":c.count()?,"types":c.summary()?}));
         }
-        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  backend SOURCE_ROOT [PORT]\n  simulate PLAN_JSON [SOURCE_ROOT]\n  inspect-events LOG SESSION GAME BUILD [SOURCE_ROOT]\n  material-source SOURCE_ROOT OWNER_ID RENDERER_ID\n  static-packet SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  static-slots SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  scene-proof SOURCE_ROOT < OWNER_IDS\n  prefab-proof SOURCE_ROOT\n  prefab-static SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  prefab-slots SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  scene-census SOURCE_ROOT [MEMBER] [--uv1]\n  skin-source SOURCE_ROOT PROFILE [--bits]\n  compare-materials SNAPSHOT_JSON\n  capture GAME BUILD ROOT SECONDS -- PROGRAM [ARGS...]\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  extract-native SOURCE_ROOT BASELINE OUTPUT\n  verify-wav MANIFEST ROOT\n  convert-preview RAW_ROOT OUTPUT [CRUNCH_BLOCKS]\n  decode-audio RAW_ROOT OUTPUT DECODER DECODER_SHA256\n  package-textures RAW_ROOT CONVERTED OUTPUT\n  build-graph RAW_ROOT OUTPUT\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
+        Some("--help")|Some("-h")|None=>println!("game-direct-api (native Rust)\n  unity-scan SOURCE_ROOT BASELINE\n  backend SOURCE_ROOT [PORT]\n  simulate PLAN_JSON [SOURCE_ROOT]\n  inspect-events LOG SESSION GAME BUILD [SOURCE_ROOT]\n  material-source SOURCE_ROOT OWNER_ID RENDERER_ID\n  static-packet SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  static-slots SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  scene-proof SOURCE_ROOT < OWNER_IDS\n  prefab-proof SOURCE_ROOT\n  prefab-static SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  prefab-slots SOURCE_ROOT OWNER_ID RENDERER_ID NEW_DIR\n  scene-census SOURCE_ROOT [MEMBER] [--uv1]\n  placement-roster JOBS_JSONL PLACEMENTS_JSONL\n  skin-source SOURCE_ROOT PROFILE [--bits]\n  compare-materials SNAPSHOT_JSON\n  capture GAME BUILD ROOT SECONDS -- PROGRAM [ARGS...]\n  trace LOG\n  wav FILE\n  validate-url URL HOST...\n  extract-native SOURCE_ROOT BASELINE OUTPUT\n  verify-wav MANIFEST ROOT\n  convert-preview RAW_ROOT OUTPUT [CRUNCH_BLOCKS]\n  decode-audio RAW_ROOT OUTPUT DECODER DECODER_SHA256\n  package-textures RAW_ROOT CONVERTED OUTPUT\n  build-graph RAW_ROOT OUTPUT\n  bank FILE\n  hash FILE\n  verify-audio MANIFEST ROOT\n  baseline MANIFEST SOURCE_ROOT\n  import-inventory BASELINE JSONL DB GAME BUILD SOURCE_PREFIX\n  catalog DB"),
         _=>bail!("invalid command; use --help"),
     }
     Ok(())

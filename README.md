@@ -171,6 +171,33 @@ One native process indexes the source once. Two Blender workers by default
 export and verify meshes (packed texture, source color, reopen and fresh Append).
 Every ledger row gets an outcome in `results.jsonl`, including a reason for
 HOLD or a storage/worker deferral. Verified outputs are published atomically,
-one `asset.blend` and receipt per variant; `summary.json` counts the entire
-roster. The destination must be new. Nothing is promoted to READY: Actions,
-full prefab hierarchy, placement and game lighting are not part of this command.
+one `asset.blend`, verification receipt, and local checkpoint per variant;
+`summary.json` counts the entire roster. Start with a new output directory.
+If interrupted or deferred by storage, rerun with the same ledger, review,
+and output plus `--resume`. Valid sealed previews are reused unchanged,
+including a published preview that did not make it into the previous report.
+Old or altered output directories are not silently adopted. Resume trusts
+only your own private checkpoints, not arbitrary third-party files.
+Nothing is promoted to READY: Actions, full prefab hierarchy, placement and
+game lighting are not part of this command.
+
+### Verify placement aliases before a bulk export
+
+Once the existing object-local index has emitted `jobs.jsonl` and
+`placements.jsonl` for the same run, build a compact, deterministic roster:
+
+```sh
+game-direct-api placement-roster jobs.jsonl placements.jsonl > placement-roster.json
+```
+
+One row represents one existing export variant. Distinct ordered material
+dependencies and recipe choices stay separate. The representative and all
+aliases are linked by one-based line number to the SHA-256-pinned original
+ledgers, without flattening or deleting any scene placement. The command
+rejects duplicate units or scene offsets, unknown variants, mixed builds,
+conflicting dependency or preview identities, and broken placement counts.
+It does not open the game, load a save, render anything, grant scenery
+approval, or verify a Blender artifact named in an old receipt. The result
+is an offline **object-local** roster, not the complete scene or live
+runtime. Pass the original jobs ledger and separately checked scenery
+review to the bulk exporter above; unchanged authorization still applies.
