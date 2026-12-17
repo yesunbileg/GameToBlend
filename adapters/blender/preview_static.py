@@ -4,6 +4,13 @@ blender -b --factory-startup --disable-autoexec --python-exit-code 1 \
   --python preview_static.py -- export PACKET_DIR NEW_ASSET.blend
 blender -b --factory-startup --disable-autoexec --python-exit-code 1 \
   --python preview_static.py -- verify PACKET_DIR ASSET.blend NEW_RECEIPT.json
+blender -b --factory-startup --disable-autoexec --python-exit-code 1 \
+  --python preview_static.py -- portable PACKET_DIR NEW_UPRIGHT.blend
+
+The opt-in portable command is for reviewed object-local packets, not prefabs.
+It runs its own upright reopen, Append and vertex-edit checks before publication;
+the ordinary verify command still expects the original source basis. Neither
+the saved view nor these checks establish a visual match or READY status.
 """
 import hashlib
 import json
@@ -88,17 +95,23 @@ def verify_views():
     return count
 
 
-def validate(packet, root, packet_sha, geometry, append_source=None):
+def validate(packet, root, packet_sha, geometry, append_source=None, *, portable=False):
     bpy.context.view_layer.update()
     scene = bpy.context.scene
     require(len(bpy.data.scenes) == len(scene.objects) == len(bpy.data.objects)
             == len(bpy.data.meshes) == 1, "one mesh")
     obj = scene.objects[0]
     prefab = packet["manifest"].get("source_scope") == "prefab"
+    basis = Matrix.Identity(4)
+    if portable:
+        import portable_static
+
+        require(not prefab, "object-local portable preview")
+        basis = portable_static.basis()
     if prefab:
         prefab_root.verify(obj, prefab_root.source(packet["selection"]), geometry[0])
     require(obj.type == "MESH" and obj.parent is None and not obj.constraints and not obj.modifiers
-            and not obj.data.shape_keys and (prefab or obj.matrix_world == Matrix.Identity(4)), "static local mesh")
+            and not obj.data.shape_keys and (prefab or obj.matrix_world == basis), "static local mesh")
     require(not obj.hide_render and not obj.hide_viewport and obj.display_type == "TEXTURED"
             and obj.visible_get(), "visible mesh")
     for layer in scene.view_layers:
@@ -132,7 +145,9 @@ def validate(packet, root, packet_sha, geometry, append_source=None):
     return obj.name, result
 
 
-def export(root, dst, packet, packet_sha, geometry):
+def export(root, dst, packet, packet_sha, geometry, *, portable=False):
+    if portable:
+        require("source_scope" not in packet["manifest"], "object-local portable preview")
     bpy.ops.wm.read_factory_settings(use_empty=True)
     obj = build_geometry(packet["geometry"], geometry)
     preview_material.apply(obj, packet["manifest"], root)
@@ -146,13 +161,24 @@ def export(root, dst, packet, packet_sha, geometry):
     configure_views(obj)
     validate(packet, root, packet_sha, geometry)
     verify_views()
+    if portable:
+        import portable_static
+
+        framing = portable_static.frame(obj)
     # Publish without overwriting existing files, even if two jobs race.
     with tempfile.TemporaryDirectory(dir=dst.parent) as temp:
         path = Path(temp) / "preview.blend"
         require("FINISHED" in bpy.ops.wm.save_as_mainfile(filepath=str(path), compress=True,
                                                           relative_remap=False), "save preview")
+        if portable:
+            def readback(source):
+                return validate(packet, root, packet_sha, geometry, source, portable=True)
+
+            portable_static.verify_saved(path, framing, readback)
         require(path.is_file() and digest(root / "manifest.json") == packet_sha, "stable packet")
         os.link(path, dst)
+        if portable:
+            print("PORTABLE_STATIC_PREVIEW", digest(dst))
 
 
 def verify(root, asset, receipt, packet, packet_sha, geometry):
@@ -205,8 +231,9 @@ def main():
             and not bpy.context.preferences.filepaths.use_scripts_auto_execute,
             "factory startup and scripts disabled")
     args = sys.argv[pos + 1:]
-    require(len(args) in (3, 4) and (args[0], len(args)) in (("export", 3), ("verify", 4)),
-            "export PACKET NEW.blend or verify PACKET FILE.blend NEW.json")
+    require(len(args) in (3, 4) and
+            (args[0], len(args)) in (("export", 3), ("portable", 3), ("verify", 4)),
+            "export/portable PACKET NEW.blend or verify PACKET FILE.blend NEW.json")
     mode = args[0]
     require(not Path(args[1]).is_symlink(), "regular packet directory")
     root = Path(args[1]).resolve(strict=True)
@@ -220,8 +247,8 @@ def main():
     packet = check_packet(root)
     packet_sha = digest(root / "manifest.json")
     geometry = parse_obj(root / "mesh.obj", packet["manifest"]["files"]["mesh.obj"])
-    if mode == "export":
-        export(root, asset, packet, packet_sha, geometry)
+    if mode in ("export", "portable"):
+        export(root, asset, packet, packet_sha, geometry, portable=mode == "portable")
     else:
         verify(root, asset, output, packet, packet_sha, geometry)
 
