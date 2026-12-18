@@ -1,5 +1,7 @@
 """Opt-in native Blender Collection smoke. No pre-made .blend or legacy parser."""
+from contextlib import redirect_stderr
 import copy
+import io
 import hashlib
 import json
 import os
@@ -9,6 +11,68 @@ import sys
 import tempfile
 import unittest
 import uuid
+from unittest.mock import patch
+
+class PreviewPublication(unittest.TestCase):
+    def render(self, stage, delivery, *, rejected=False, leaked=False):
+        from game_direct_api import scene_export
+
+        # Only stand in for the external process. Run the real publication,
+        # relocation, file hashes, receipt gate and path privacy checks.
+        data = b"BLENDER-fixture" + (b"\0/home/fixture/private" if leaked else b"")
+        actual_modes = []
+
+        def invoke(binary, script, argv, work, log, deadline):
+            mode, staged, sha, asset, receipt = argv
+            actual_modes.append(mode)
+            self.assertEqual(sha, hashlib.sha256(staged.read_bytes()).hexdigest())
+            if mode == "make":
+                asset.write_bytes(data)
+                return
+            self.assertNotEqual(asset, stage/"map.blend")
+            self.assertEqual(asset.read_bytes(), data)
+            if rejected:
+                raise subprocess.CalledProcessError(91, "Blender verifier", output=b"failed material")
+            self.assertFalse((delivery/"Preview/map.blend").exists())
+            check = {"renderers": 1}
+            receipt.write_text(json.dumps(dict(plan_sha256=sha, sha256=hashlib.sha256(data).hexdigest(),
+                                               checks=dict(reopen=check, append=check), material_views=1)))
+
+        with patch.object(scene_export.workers, "blender_call", side_effect=invoke), redirect_stderr(io.StringIO()):
+            result = scene_export.render(Path("unused-Blender"), {"placements": [{}]}, [], stage, delivery)
+        self.assertEqual(actual_modes, ["make", "verify"])
+        return result, data
+
+    def test_failed_blender_reopen_never_publishes_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, delivery = Path(tmp)/"stage", Path(tmp)/"delivery"
+            stage.mkdir()
+            delivery.mkdir()
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.render(stage, delivery, rejected=True)
+            self.assertEqual(list(delivery.iterdir()), [])
+            self.assertTrue((stage/"map.blend").is_file())
+
+    def test_path_privacy_failure_never_publishes_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, delivery = Path(tmp)/"stage", Path(tmp)/"delivery"
+            stage.mkdir()
+            delivery.mkdir()
+            with self.assertRaisesRegex(ValueError, "nonportable map"):
+                self.render(stage, delivery, leaked=True)
+            self.assertEqual(list(delivery.iterdir()), [])
+
+    def test_preview_appears_after_all_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, delivery = Path(tmp)/"stage", Path(tmp)/"delivery"
+            stage.mkdir()
+            delivery.mkdir()
+            result, data = self.render(stage, delivery)
+            self.assertEqual([p.name for p in delivery.iterdir()], ["Preview"])
+            published = delivery/result["asset_path"]
+            self.assertEqual(published.read_bytes(), data)
+            self.assertEqual(published.stat().st_nlink, 1)
+
 
 REQUIREMENTS = ("GDATB_SCENE_BINARY", "GDATB_TEST_SOURCE", "BLENDER")
 
