@@ -392,6 +392,7 @@ def verified_totals(db, root, stats):
             "static_job_limit",
             "domain_reports",
         }
+        | ({"coverage_version"} if "coverage_version" in stats else set())
         == set(metadata)
         and all(gate.encode(stats[k]).decode().strip() == v for k, v in metadata.items()),
         "wrong catalog metadata",
