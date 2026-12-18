@@ -113,15 +113,27 @@ class CompleteRun:
         self.hierarchy = {}
         self.roots = {}
 
+    def _phase_event(self, phase, status, **fields):
+        with (self.private / "phases.jsonl").open("ab") as log:
+            log.write(gate.encode(dict(phase=phase, status=status, **fields)))
+
     @contextmanager
     def clock(self, phase):
+        self._phase_event(phase, "started")
         started = time.monotonic()
         try:
             yield
-        finally:
-            self.timings[phase] = round(time.monotonic() - started, 3)
-            with (self.private / "phases.jsonl").open("ab") as log:
-                log.write(gate.encode({"phase": phase, "seconds": self.timings[phase]}))
+        except BaseException as exc:
+            self.timings[phase] = elapsed = round(time.monotonic() - started, 3)
+            try:
+                self._phase_event(phase, "failed", seconds=elapsed, error_type=type(exc).__name__)
+            except OSError:
+                # Progress logging must not hide the error that stopped the phase.
+                exc.add_note("Could not record failure in the phase journal.")
+            raise
+        else:
+            self.timings[phase] = elapsed = round(time.monotonic() - started, 3)
+            self._phase_event(phase, "completed", seconds=elapsed)
 
     def prepare_textures(self):
         from .texture_v2 import prepare, validate_census

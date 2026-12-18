@@ -122,8 +122,13 @@ verification copies and Blender processes. The hidden sibling
   an edited output.
 * A hard failure in complete mode prevents publication. Inspect the
   private run's `phases.jsonl`, `worker.log` and Blender diagnostics.
-  The validated prior library remains authoritative. Never rename partial
-  staging output to bypass a check.
+  Phase events distinguish `started`, `completed` and `failed`; a start
+  without a matching terminal event does not prove completion. A
+  `complete` entry in `batch/progress.json` refers only to the static
+  worker, not the finished library. Check the command's exit and audit
+  the published library before reporting success. The validated prior
+  library remains authoritative. Never rename partial staging output to
+  bypass a check.
 
 Inventory and hashes detect changes; they are not a signature from an
 external trust authority. Deliver the library, not raw game inputs, a worker
