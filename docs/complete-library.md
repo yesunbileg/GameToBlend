@@ -41,6 +41,13 @@ maps and isolated prefab roots. Supplying a hand-built `--rig-report` or
 path adds reviewed typed single-slot cases, including AO and the explicitly
 checked emission tint. Unproved multi-slot objects are not flattened.
 
+If you do not need map assemblies, append `--skip-maps` to the complete
+command. Static objects, textures, isolated prefabs, characters and supported
+Actions still run, and the full source placement index remains available.
+The summary records `maps_requested: false`; no map .blend is generated or
+counted as converted. An existing map-bearing library is not replaced by
+this narrower scope; choose a fresh destination for that case.
+
 For a smoke test use a **different output path** and append
 `--workers 1 --max-jobs 1` to the build command. This limits worker jobs,
 not source discovery or all character, scene or prefab checks. The public

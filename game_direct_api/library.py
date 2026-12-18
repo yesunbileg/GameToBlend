@@ -223,8 +223,10 @@ def build(
     scene_reports=(),
     rig_reports=(),
     complete=False,
+    skip_maps=False,
 ):
     """Build a new, sealed version; never resume from a changed public artifact."""
+    require(type(skip_maps) is bool and (complete or not skip_maps), "--skip-maps requires --complete")
     require(
         not complete or not (scene_reports or rig_reports), "manual reports incompatible with --complete"
     )
@@ -261,6 +263,13 @@ def build(
         if output.exists():
             require(resume, "output appeared before publication")
             prior = inspect(output)
+            require(
+                not skip_maps or not any(
+                    name.startswith(("Maps/", "Preview/Maps/")) and name.endswith(".blend")
+                    for name in prior["files"]
+                ),
+                "--skip-maps cannot replace a library containing maps; choose a new output",
+            )
             prior_file = confined(cache, prior["run"] + "/sealed.sha256")
             require(
                 prior_file.read_text() == file_hash(output / INVENTORY),
@@ -284,7 +293,7 @@ def build(
         if complete:
             from .library_complete import CompleteRun, check_results
 
-            plan = CompleteRun(source, binary, blender, private, max_jobs=max_jobs)
+            plan = CompleteRun(source, binary, blender, private, max_jobs=max_jobs, skip_maps=skip_maps)
             plan.prepare_textures()
         with plan.clock("static") if plan else nullcontext():
             run_batch(
@@ -317,7 +326,7 @@ def build(
             plan=plan,
         )
         if plan:
-            check_results(result, bounded=max_jobs is not None)
+            check_results(result, bounded=max_jobs is not None, skip_maps=skip_maps)
         require(
             tools == dict(native=file_hash(binary), blender=file_hash(blender)),
             "executables changed during build",
