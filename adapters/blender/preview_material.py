@@ -185,8 +185,8 @@ def _material(root, manifest, tags, tint, color_space, strength, cache):
     shader.inputs["Base Color"].default_value = tint
     if tags["gdatb_mapping"] == "wzdiffuse-v1":
         mat["gdatb_diffuse_response"] = "opaque-diffuse-v2"
-        for key, value in DIFFUSE_INPUTS.items():
-            shader.inputs[key].default_value = value
+        for socket_name, value in DIFFUSE_INPUTS.items():
+            shader.inputs[socket_name].default_value = value
     facing = tree.nodes.new("ShaderNodeNewGeometry")
     back = tree.nodes.new("ShaderNodeBsdfTransparent")
     mix = tree.nodes.new("ShaderNodeMixShader")
