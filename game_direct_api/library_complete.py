@@ -51,7 +51,13 @@ def probes(source, private, review, stage):
     )
 
 
-def check_results(result, *, bounded):
+def check_results(result, *, bounded, skip_maps=False):
+    require(result.get("maps_requested", True) is (not skip_maps), "wrong map scope")
+    if skip_maps:
+        require(
+            result["maps"] == {} and "Maps" not in result["collection_previews"],
+            "unrequested map export",
+        )
     require(result["blender_files"] > 0, "empty complete export")
     for label in ("variants", "maps"):
         states = result[label]
@@ -96,6 +102,7 @@ class CompleteRun:
     private: Path
     max_jobs: int | None = None
     timings: dict = field(default_factory=dict)
+    skip_maps: bool = False
 
     def __post_init__(self):
         self.compact = os.environ.get("GDATB_COMPACT_PRIVATE") == "1"
@@ -106,7 +113,9 @@ class CompleteRun:
         self.texture_report = self.private / "texture-census.json"
         self.batch = self.private / "batch"
         self.prefab = fresh(self.review / "prefab")
-        self.scene = fresh(self.review / "scene")
+        self.scene = self.review / "scene"
+        if not self.skip_maps:
+            fresh(self.scene)
         self.rig = fresh(self.review / "rig")
         self.exchange = {}
         self.typed = {}
@@ -145,11 +154,15 @@ class CompleteRun:
 
     def supplements(self):
         from .rig_complete import build_rigs
-        from .scene_complete import build_scenes
 
         args = dict(source=self.source, binary=self.binary, blender=self.blender, batch=self.batch)
         with self.clock("rigs"):
             rigs = build_rigs(**args, private=self.rig)
+        if self.skip_maps:
+            self._phase_event("scenes", "skipped", reason="not_requested")
+            return (), rigs
+        from .scene_complete import build_scenes
+
         with self.clock("scenes"):
             scenes = build_scenes(**args, private=self.scene, rig_reports=rigs, scratch_root=self.private)
         return scenes, rigs
