@@ -221,7 +221,24 @@ def import_placements(db, rows, known, scenes, variants):
     )
 
 
-def _counts(db):
+COVERAGE_VERSION = 2
+REFERENCE_ONLY = frozenset(("shader", "controller"))
+
+
+def _coverage_version(db, stats):
+    row = db.execute("SELECT value FROM metadata WHERE key='coverage_version'").fetchone()
+    if row is None:
+        require("coverage_version" not in stats, "missing catalog coverage version")
+        return 1  # Already published, sealed reports retain their historical accounting.
+    version = stats.get("coverage_version")
+    require(
+        type(version) is int and version == COVERAGE_VERSION and row == (str(version),),
+        "wrong coverage version",
+    )
+    return version
+
+
+def _counts(db, *, coverage_version=COVERAGE_VERSION):
     variants = dict.fromkeys(STATUSES, 0)
     variants.update(db.execute("SELECT status, count(*) FROM variants GROUP BY status"))
     types = {}
@@ -236,6 +253,10 @@ def _counts(db):
         )
         SELECT a.kind,count(*),count(m.asset_id),coalesce(sum(m.used),0),coalesce(sum(m.approved),0)
         FROM assets a LEFT JOIN merged m ON m.asset_id=a.id GROUP BY a.kind"""):
+        if coverage_version == COVERAGE_VERSION and kind in REFERENCE_ONLY:
+            # A Blender shader mapping or Action binding uses the source reference,
+            # but does not export the native Unity shader or AnimatorController.
+            represented = ready = 0
         types[kind] = dict(
             indexed=total,
             referenced=linked,
@@ -577,6 +598,7 @@ def assemble(
         workers=workers,
         runtime_verified=False,
         catalog_version=1,
+        coverage_version=COVERAGE_VERSION,
         recipes=gate.RECIPES,
     )
     prefabs = []
@@ -732,7 +754,7 @@ def check_catalog(root, *, executable=None, include_collections=False):
                 _crosscheck(db, root, executable) == gate.document(root, "Reports/color.json"),
                 "color summary changed",
             )
-            counts, coverage, reasons = _counts(db)
+            counts, coverage, reasons = _counts(db, coverage_version=_coverage_version(db, stats))
             categories = Counter(row[0] for row in db.execute("SELECT category FROM collections"))
             supplements = sum(categories.values())
             require(
