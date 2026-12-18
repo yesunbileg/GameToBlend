@@ -134,19 +134,24 @@ def render(blender, plan, roots, stage, delivery):
 
     run("make", saved)
     dest = delivery / "Preview/map.blend"
-    dest.parent.mkdir(mode=0o700)
     before = file_sha(saved)
-    shutil.copyfile(saved, dest)
-    require(file_sha(dest) == before and not dest.is_symlink(), "relocation")
-    run("verify", dest)
-    check = dots.loads(receipt.read_bytes())
-    require(file_sha(staged) == expected == check["plan_sha256"]
-            and file_sha(dest) == before == check["sha256"]
-            and check["checks"]["reopen"] == check["checks"]["append"]
-            and check["checks"]["reopen"]["renderers"] == len(plan["placements"])
-            and check["material_views"] > 0, "incomplete scene verification")
-    traces = qa_privacy.matches(qa_privacy.plaintext(dest))
-    require(not any(traces.values()) and file_sha(dest) == before, "nonportable map")
+    # Relocate and test a private copy on the destination filesystem. Expose
+    # nothing in Preview until saved-file proof and portability both succeed.
+    with tempfile.TemporaryDirectory(prefix=".scene-check-", dir=delivery) as tmp:
+        relocated = Path(tmp) / "map.blend"
+        shutil.copyfile(saved, relocated)
+        require(file_sha(relocated) == before and not relocated.is_symlink(), "relocation")
+        run("verify", relocated)
+        check = dots.loads(receipt.read_bytes())
+        require(file_sha(staged) == expected == check["plan_sha256"]
+                and file_sha(relocated) == before == check["sha256"]
+                and check["checks"]["reopen"] == check["checks"]["append"]
+                and check["checks"]["reopen"]["renderers"] == len(plan["placements"])
+                and check["material_views"] > 0, "incomplete scene verification")
+        traces = qa_privacy.matches(qa_privacy.plaintext(relocated))
+        require(not any(traces.values()) and file_sha(relocated) == before, "nonportable map")
+        dest.parent.mkdir(mode=0o700)
+        os.link(relocated, dest)  # Atomic install; never clobber a prior export.
     return dict(check, private_path_matches=traces, asset_path="Preview/map.blend")
 
 
