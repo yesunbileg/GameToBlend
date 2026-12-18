@@ -603,6 +603,7 @@ def assemble(
     )
     prefabs = []
     if plan:
+        require(not (plan.skip_maps and scene_reports), "unexpected excluded map reports")
         prefabs = plan.prepare_static(variants)
         for row, case, receipt, exchange in prefabs:
             vid = row["variant_id"]
@@ -614,6 +615,7 @@ def assemble(
             catalog_version=2,
             complete=True,
             static_job_limit=plan.max_jobs,
+            maps_requested=not plan.skip_maps,
             domain_reports=domains.stage_reports(plan, stage),
         )
     try:
@@ -677,7 +679,9 @@ def assemble(
             if plan:
                 result["prefab_variants"] = len(prefabs)
                 result["scope"] = (
-                    "Offline verified isolated static objects and partial scene/actor projections."
+                    "Offline isolated static objects and partial actor projections; maps excluded."
+                    if plan.skip_maps
+                    else "Offline verified isolated static objects and partial scene/actor projections."
                 )
                 result.update(domains.verified_totals(db, stage, result))
             _write(stage / "Reports" / "summary.json", result)

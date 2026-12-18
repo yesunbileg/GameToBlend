@@ -9,7 +9,9 @@ from examples.worm_pilot.qa_privacy import matches
 from . import dots, library_gate as gate, library_links as links, scenes
 from .dots import require
 
-REPORTS = ("texture-census.json", "rig-census.json", "scene-census.json", "scene-placements.jsonl.gz")
+CORE_REPORTS = ("texture-census.json", "rig-census.json")
+MAP_REPORTS = ("scene-census.json", "scene-placements.jsonl.gz")
+REPORTS = CORE_REPORTS + MAP_REPORTS
 MAX_REPORT = 64 << 20
 
 
@@ -59,18 +61,22 @@ def verify_private_maps(base, summary):
 
 
 def stage_reports(plan, stage):
+    sources = (plan.texture_report, plan.rig / "rig-census.json")
+    if plan.skip_maps:
+        return {
+            name: copy_report(src, stage / "Reports" / name)
+            for src, name in zip(sources, CORE_REPORTS, strict=True)
+        }
+
     base = plan.scene / "scenes"
-    summary_sha = gate.file_hash(gate.confined(base, "summary.json"))
+    summary_file = gate.confined(base, "summary.json")
+    summary_sha = gate.file_hash(summary_file)
     summary = gate.document(base, "summary.json")
     verify_private_maps(base, summary)
-    files = (
-        plan.texture_report,
-        plan.rig / "rig-census.json",
-        plan.scene / "scenes" / "summary.json",
-        plan.scene / "scenes" / "placements.jsonl.gz",
-    )
+    sources += (summary_file, gate.confined(base, "placements.jsonl.gz"))
     staged = {
-        name: copy_report(src, stage / "Reports" / name) for src, name in zip(files, REPORTS, strict=True)
+        name: copy_report(src, stage / "Reports" / name)
+        for src, name in zip(sources, REPORTS, strict=True)
     }
     require(
         staged["scene-census.json"] == summary_sha
@@ -351,8 +357,31 @@ def coverage(db, root, texture_rows):
     )
 
 
+def map_requested(stats):
+    # A pre-flag catalog was always built with the complete map projection step.
+    requested = stats.get("maps_requested", True)
+    require(type(requested) is bool, "invalid map scope")
+    return requested
+
+
+def verify_map_scope(db, root, *, requested):
+    if requested:
+        return verify_maps(db, root)
+    for name in MAP_REPORTS:
+        path = root / "Reports" / name
+        require(not path.exists() and not path.is_symlink(), "unexpected excluded map report")
+    require(
+        db.execute("SELECT 1 FROM collections WHERE category='Maps' LIMIT 1").fetchone() is None
+        and db.execute("SELECT 1 FROM map_placements LIMIT 1").fetchone() is None,
+        "unexpected excluded map output",
+    )
+    # Excluded is not HOLD, FAILED, or an attempted map with zero placements.
+    return {}
+
+
 def run_scope(stats):
     """A --complete request does not by itself prove an unbounded run."""
+    requested = map_requested(stats)
     cap = stats["static_job_limit"]
     require(cap is None or (type(cap) is int and cap > 0), "wrong static job limit")
     deferred = any(
@@ -362,7 +391,9 @@ def run_scope(stats):
     )
     return dict(
         bounded=cap is not None,
-        all_supported_attempted=bool(cap is None and stats["profile"] == "expanded" and not deferred),
+        all_supported_attempted=bool(
+            requested and cap is None and stats["profile"] == "expanded" and not deferred
+        ),
     )
 
 
@@ -392,14 +423,15 @@ def verified_totals(db, root, stats):
             "static_job_limit",
             "domain_reports",
         }
-        | ({"coverage_version"} if "coverage_version" in stats else set())
+        | {k for k in ("coverage_version", "maps_requested") if k in stats}
         == set(metadata)
         and all(gate.encode(stats[k]).decode().strip() == v for k, v in metadata.items()),
         "wrong catalog metadata",
     )
+    requested = map_requested(stats)
     reports = stats["domain_reports"]
     require(
-        sorted(reports) == sorted(REPORTS)
+        sorted(reports) == sorted(REPORTS if requested else CORE_REPORTS)
         and all(gate.file_hash(gate.confined(root, "Reports/" + k)) == sha for k, sha in reports.items()),
         "missing or changed domain reports",
     )
@@ -421,7 +453,7 @@ def verified_totals(db, root, stats):
         and stats["scenes"] == 50,
         "inconsistent or incomplete domain accounting",
     )
-    verified_maps = verify_maps(db, root)
+    verified_maps = verify_map_scope(db, root, requested=requested)
     return dict(
         **run_scope(dict(stats, maps=verified_maps)),
         prefabs=links.verify_roots(db),
