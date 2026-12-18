@@ -63,6 +63,11 @@ def parser():
     convert.add_argument("--material-preview", action="store_true", help="Build editable previews for approximate materials")
     _timeout(convert, 900)
 
+    audio = cmd.add_parser("audio-discovery", help="Discover source audio without modifying the game")
+    audio.add_argument("source", type=Path)
+    audio.add_argument("--no-unity", action="store_true")
+    audio.add_argument("--workers", type=int, choices=range(1, 9), default=1)
+    audio.add_argument("--runtime-log", type=Path)
     history = cmd.add_parser("history", help="Inspect stored passes, failures and qualified recipes")
     history.add_argument("--db", type=Path, default=DEFAULT_DB)
 
@@ -113,6 +118,16 @@ def main(argv=None):
             )
             print(path)
             return 0 if any(index["summary"].get(status, 0) for status in ("READY", "FILE", "PREVIEW")) else 2
+        elif args.command == "audio-discovery":
+            from .audio_discovery import discover, discover_parallel, runtime_paths
+
+            report = (discover_parallel(args.source, args.workers)
+                      if args.workers > 1 and not args.no_unity
+                      else discover(args.source, unity=not args.no_unity))
+            if args.runtime_log:
+                report["runtime_paths"] = runtime_paths(args.runtime_log.read_text(errors="replace"))
+            print_json(report)
+            return 2 if report["errors"] else 0
         elif args.command == "history":
             try:
                 report = Experience(args.db).inspect()
