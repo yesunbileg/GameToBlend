@@ -297,7 +297,12 @@ def project(scene, root, lod_level, packets, failures, *, typed=False, by_render
         eligible = can_project(r, lod_level, typed=typed)
         if not eligible or key not in packets or uv_missing or missing:
             if not eligible:
-                state, reason = "HOLD", ",".join(r["flags"]) or "no_reviewed_static_route"
+                state = "HOLD"
+                # A rejected source row remains HOLD; keep its upstream cause when
+                # no native flag explains which static worker requirement failed.
+                reason = ",".join(r["flags"]) or (
+                    missing[1] if missing and missing[0] == "HOLD" else "no_reviewed_static_route"
+                )
             elif uv_missing:
                 state, reason = "HOLD", "unsupported secondary UV"
             else:
