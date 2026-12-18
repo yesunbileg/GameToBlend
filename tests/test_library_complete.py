@@ -165,6 +165,14 @@ class Isolation(unittest.TestCase):
             )
         self.assertNotIn(str(package / "cli.py"), cmd)
 
+        # Detached typed and scoped material readback imports the precision
+        # witness. Mount only this audited dependency, never the whole tree.
+        witness = gate.ROOT / "adapters" / "blender" / "swatch_precision.py"
+        dest = "/trusted/adapters/blender/swatch_precision.py"
+        self.assertIn(dest, cmd)
+        self.assertEqual(cmd[cmd.index(dest) - 2 : cmd.index(dest)], ["--ro-bind", str(witness)])
+        self.assertNotIn(str(witness.parent), cmd)
+
     def test_trusted_digest_excludes_unmounted_code_but_binds_every_adapter(self):
         from game_direct_api.library_isolation import trusted_digest, trusted_files
 

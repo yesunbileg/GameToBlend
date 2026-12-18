@@ -98,6 +98,7 @@ def trusted_files(driver):
         "preview_material",
         "slot_packet",
         "material_sampling",
+        "swatch_precision",
         "rig_contract",
         "rig_portable",
         "rig_source",
