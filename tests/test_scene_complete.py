@@ -106,6 +106,39 @@ class BatchCoverage(unittest.TestCase):
             self.assertFalse(plan["placements"])
             self.assertEqual(plan["omitted"][0]["status"],status)
 
+    def test_unreviewed_shader_preserves_exact_upstream_hold_reason(self):
+        self.row["shader_sha256"] = ["a" * 64]
+        owner = self.row["owner_id"]
+        for cause in ("expected one class 28", "unsupported shader variant or missing tint"):
+            with self.subTest(cause=cause):
+                raw = dict(self.case, status="HOLD", reason=cause,
+                           member=self.row["member"], path_id=self.row["path_id"])
+                result = self.api._omission(raw, metadata=True)
+                report = self.api._report(self.api._plan(self.scene, {owner: result}), {})
+                omitted, = report["omitted"]
+                self.assertEqual(report["placed"], 0)
+                self.assertEqual(omitted["status"], "HOLD")
+                self.assertEqual(omitted["reason"], cause)
+                stream = io.BytesIO()
+                self.api._emit_ledger(stream, report, set())
+                self.assertEqual(json.loads(stream.getvalue())["reason"], cause)
+
+    def test_source_flags_and_unreviewed_fallback_remain_strict(self):
+        self.row["shader_sha256"] = ["a" * 64]
+        renderer = self.row["renderer_id"]
+        samples = (
+            ([], {}, "no_reviewed_static_route"),
+            ([], {renderer: ("NOT_RUN_BUDGET", "deferred")}, "no_reviewed_static_route"),
+            (["lightmap"], {renderer: ("HOLD", "unexpected dependency")}, "lightmap"),
+        )
+        for flags, outcomes, expected in samples:
+            with self.subTest(flags=flags, outcomes=outcomes):
+                self.row["flags"] = flags
+                plan = scenes.project(self.scene, None, 0, {}, {}, typed=True, by_renderer=outcomes)
+                self.assertFalse(plan["placements"])
+                self.assertEqual(plan["omitted"][0]["status"], "HOLD")
+                self.assertEqual(plan["omitted"][0]["reason"], expected)
+
     def test_null_mesh_and_empty_slots_are_not_external_failures(self):
         base = dict(self.row, class_id=137, flags=["missing_mesh","rig"],
                     mesh_id=None, mesh_file_id=0, mesh_path_id="0")
