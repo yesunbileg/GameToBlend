@@ -2,7 +2,9 @@
 import copy
 import io
 import json
+from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from game_direct_api import scenes
 from test_scenes import aid, decode, fixture, node, placement
@@ -105,6 +107,63 @@ class BatchCoverage(unittest.TestCase):
                                   by_renderer={aid(4):(status,"renderer unverified")})
             self.assertFalse(plan["placements"])
             self.assertEqual(plan["omitted"][0]["status"],status)
+
+    def test_failed_static_packet_has_no_artifact_and_keeps_source_scope(self):
+        case = dict(self.case, status="FAILED", reason="Blender failed verification", sha256=None)
+        for path, proof in ((None, None), (Path("bad.blend"), None), (None, {})):
+            with self.subTest(path=path, proof=proof), patch(
+                "game_direct_api.static_packets.verified_static_packets",
+                return_value=iter([(case, path, proof)]),
+            ), patch("game_direct_api.static_streams.records", return_value=iter([])):
+                if path is not None or proof is not None:
+                    with self.assertRaisesRegex(ValueError, "unexplained static omission"):
+                        self.api._packet_bank(Path("unused"))
+                    continue
+                roots, aliases = self.api._packet_bank(Path("unused"))
+                self.assertEqual(roots, [])
+                plan = self.api._plan(self.scene, aliases[case["scene"]])
+                self.assertEqual(plan["status"], "HOLD")
+                self.assertFalse(plan["placements"])
+                omitted, = plan["omitted"]
+                self.assertEqual(omitted["status"], "FAILED")
+                self.assertEqual(omitted["reason"], case["reason"])
+                self.assertEqual(omitted["renderer_id"], case["renderer_id"])
+
+    def test_map_exchange_preserves_failed_renderer_without_presenting_it(self):
+        data = fixture()
+        data.insert(2, node(9, 8, 2))
+        data.insert(-1, dict(placement(), path_id="8", owner_id=aid(8),
+                             transform_path_id="9", instance_id=aid(9),
+                             renderer_path_id="10", renderer_id=aid(10), offset=1))
+        data[-1].update(transforms=3, owners=2, renderer_count=2)
+        scene, = decode(data)
+        for row in scene.placements:
+            row["renderer_sha256"] = "e" * 64
+        failed, good = scene.placements
+        self.assertEqual(scenes.variant(failed), scenes.variant(good))
+        case = dict(self.case, status="FAILED", reason="Blender failed verification")
+        good_case = dict(self.case, owner_id=aid(8), owner_path_id="8",
+                         renderer_id=aid(10), renderer_path_id="10",
+                         transform=self.api._transform(scene, good), offset=good["offset"])
+        key = scenes.variant(good)
+        packet = dict(sha256="c" * 64)
+        aliases = {failed["owner_id"]: self.api._omission(case, metadata=False),
+                   good["owner_id"]: (self.api._alias_digest(good_case), key, packet)}
+        plan = self.api._plan(scene, aliases)
+        checks = dict(checks={"reopen":{"vertices":1},"append":{"vertices":1}},
+                      plan_sha256="d" * 64, sha256="c" * 64)
+        report = self.api._report(plan, checks)
+        self.assertEqual(report["exchange"]["receipt"]["status"], "PREVIEW")
+        self.assertEqual(report["omissions"], {"FAILED": 1})
+        self.assertFalse(report["ready"])
+        self.assertFalse(report["full_scene"])
+        self.assertEqual([r["renderer_id"] for r in report["placements"]], [good["renderer_id"]])
+        stream = io.BytesIO()
+        self.api._emit_ledger(stream, report, set())
+        records = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual([(r["renderer_id"], r["status"]) for r in records],
+                         [(good["renderer_id"], "PREVIEW"), (failed["renderer_id"], "FAILED")])
+        self.assertIsNone(records[1]["variant_id"])
 
     def test_null_mesh_and_empty_slots_are_not_external_failures(self):
         base = dict(self.row, class_id=137, flags=["missing_mesh","rig"],

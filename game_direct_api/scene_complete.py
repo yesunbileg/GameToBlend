@@ -17,6 +17,7 @@ from .scene_hierarchy import prefab_hierarchy, static_hierarchy, verify_static_h
 
 __all__ = ["build_scenes", "prefab_hierarchy", "static_hierarchy", "verify_static_hierarchy"]
 FIRST = ("BuildPlayer-TrainStation", "BuildPlayer-FiveAvenue")
+_OMISSION_STATUSES = ("HOLD", "FAILED", "NOT_RUN_BUDGET")
 
 
 def _transform(scene, row):
@@ -30,7 +31,7 @@ def _transform(scene, row):
 def _alias_digest(case, *, rejected=False):
     """Keep compact bindings while the next native index is resident."""
     materials = case.get("material_ids", [case.get("material_id")])
-    statuses = ("HOLD", "NOT_RUN_BUDGET") if rejected else ("PREVIEW",)
+    statuses = _OMISSION_STATUSES if rejected else ("PREVIEW",)
     require(case["runtime_verified"] is False and case["status"] in statuses
             and (len(materials) > 1 or type(case["slot"]) is int and case["slot"] == 0),
             "invalid static alias scope")
@@ -113,7 +114,8 @@ def exchange(plan, checks):
                 and [lod["level"] for lod in r["lod"] if lod["enabled"]] in ([],[0]),
                 "wrong map pivot or LOD")
     for r in omitted:
-        require(r["status"] in ("HOLD","NOT_RUN_BUDGET") and r["reason"], "unaccounted renderer")
+        require(r["status"] in _OMISSION_STATUSES and isinstance(r["reason"], str)
+                and r["reason"].strip(), "unaccounted renderer")
     deps = [dict(role="placed_renderer", id=r["renderer_id"],
                  source=_scope(plan,r["renderer_path_id"]), sha256=hex_id(r["renderer_sha256"])) for r in rows]
     rig_rows = {r["renderer_id"]:r for r in rows if "rig_root_id" in r}
@@ -180,7 +182,8 @@ def _packet_bank(batch):
         require(owner not in aliases[member], "duplicate static alias")
         status = dots.status(case["status"])
         if status != "PREVIEW":
-            require(status in ("HOLD","NOT_RUN_BUDGET") and not path and not proof,
+            require(status == case["status"] and status in _OMISSION_STATUSES
+                    and path is None and proof is None and case["sha256"] is None,
                     "unexplained static omission")
             aliases[member][owner] = _omission(case,metadata=False)
             continue
@@ -363,7 +366,8 @@ def _spool(source, binary, batch, rig_reports, scratch):
         plan = _plan(scene, aliases.pop(member, {}))
         if member in rigs:
             _join_actor(scene, plan, *rigs.pop(member))
-        require(not any(r["status"] == "FAILED" for r in plan["omitted"]), "upstream failed map job")
+        # Keep failed renderers visible in the ledger, never as placed geometry.
+        # The final complete-library gate still rejects any FAILED outcome.
         destination = scratch / audit["scene_id"]
         with gzip.open(destination, "xb", compresslevel=1) as handle:
             handle.write(encode(plan))

@@ -16,13 +16,15 @@ import sys
 import tempfile
 
 if __package__:
+    from .swatch_precision import verify_raster_witness
     from .proof_static import (
-        AO_SHADER, CORE_SCHEMA, EMISSION_PROPERTY, NOFOG_SHADER, SLOT_PROFILE, TINT_ID,
+        AO_SHADER, CORE_SCHEMA, CORE_SHADER, EMISSION_PROPERTY, NOFOG_SHADER, SLOT_PROFILE, TINT_ID,
         TINT_COLOR, check_packet, emission_strength,
     )
 else:
+    from swatch_precision import verify_raster_witness
     from proof_static import (
-        AO_SHADER, CORE_SCHEMA, EMISSION_PROPERTY, NOFOG_SHADER, SLOT_PROFILE, TINT_ID,
+        AO_SHADER, CORE_SCHEMA, CORE_SHADER, EMISSION_PROPERTY, NOFOG_SHADER, SLOT_PROFILE, TINT_ID,
         TINT_COLOR, check_packet, emission_strength,
     )
 
@@ -132,6 +134,8 @@ def check_color_proof(packet, report, sha256):
                 and row["backface_culled"] is True and error(row["max_linear_rgb_error"])
                 and type(count) is int and count > 0 and type(row["chromatic"]) is int
                 and 0 <= row["chromatic"] <= count, "wrong color proof")
+        core = m["slots"][i]["shader_sha256"] == CORE_SHADER
+        verify_raster_witness(row, count, core and "ao" not in row and "native_uv" not in row)
         require(("native_uv" in row) == (m.get("source_scope") == "prefab"), "prefab proof scope")
         if "native_uv" in row:
             if __package__:
@@ -149,6 +153,7 @@ def check_color_proof(packet, report, sha256):
         require(("emission" in row) == ("emission" in m["slots"][i]), "missing or extra emission proof")
         if "emission" in row:
             branch = row["emission"]
+            verify_raster_witness(branch, count, core and "ao" not in row and "native_uv" not in row)
             require(("tint" in branch) == (row["material_id"] == TINT_ID), "emission tint presence")
             if row["material_id"] == TINT_ID:
                 require(branch["tint"] == TINT_COLOR, "wrong sampled emission tint")
@@ -234,6 +239,10 @@ def export_packet(blender, packet, native, owner, renderer, output, final, *, sl
             check_color_proof(checked, proof["swatch"], proof["sha256"])
         else:
             swatch = proof["swatch"]
+            allowed = doc["schema"] == CORE_SCHEMA
+            verify_raster_witness(swatch, doc["mesh"]["triangles"], allowed)
+            if "emission" in swatch:
+                verify_raster_witness(swatch["emission"], doc["mesh"]["triangles"], allowed)
             require(swatch["blend_sha256"] == proof["sha256"]
                     and swatch["uv_centroids"] == doc["mesh"]["triangles"] > 0
                     and 0 <= swatch["max_linear_rgb_error"] < 1e-5, "legacy color proof")

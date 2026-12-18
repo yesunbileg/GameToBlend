@@ -192,7 +192,9 @@ def check_source(row, identifier, known):
 def diagnostic_samples(triangles):
     # preview_material._samples is a bounded nearest-pixel diagnostic; the
     # independent CPU witness below still visits every triangle centroid.
-    require(type(triangles) is int and 1 <= triangles <= 16_384, "invalid triangle count")
+    from adapters.blender.material_sampling import swatch_ranges
+
+    swatch_ranges(triangles)  # validate the common all-triangle work budget
     step = (triangles + 1023) // 1024
     return (triangles + step - 1) // step
 
@@ -305,6 +307,9 @@ def validate_producer(row, proof, rgb):
         and proof.get("emission_texture_id") == row.get("emission_texture_id"),
         "emission scope",
     )
+    from adapters.blender.swatch_precision import verify_raster_witness
+
+    verify_raster_witness(rgb, proof["triangles"], multi)
     if multi:
         em = mat["emission"]
         require(
@@ -322,6 +327,7 @@ def validate_producer(row, proof, rgb):
             and 0 <= witness.get("nonzero_centroids", -1) <= proof["triangles"],
             "emission QA",
         )
+        verify_raster_witness(witness, proof["triangles"], multi)
     require(
         rgb.get("blend_sha256") == row["sha256"]
         and rgb.get("backface_culled") is True

@@ -18,11 +18,15 @@ import tempfile
 if __package__:
     from . import proof_static as static
     from . import prefab_root
+    from .swatch_precision import verify_raster_witness
+    from .material_sampling import MAX_SWATCH_TRIANGLES
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     import proof_static as static
     import prefab_root
+    from swatch_precision import verify_raster_witness
+    from material_sampling import MAX_SWATCH_TRIANGLES
 
 BUILD = static.PREFAB_BUILD
 DIFFUSE = static._WZ_DIFFUSE
@@ -138,7 +142,7 @@ def _rgb_binding(slot, row):
 
 
 def _ordered_color(slot, rgb, count):
-    _check(static._integer(count) and count <= 16384 and rgb["backface_culled"] is True
+    _check(static._integer(count) and 0 < count <= MAX_SWATCH_TRIANGLES and rgb["backface_culled"] is True
            and _below(rgb["max_linear_rgb_error"]) and static._integer(rgb["uv_centroids"])
            and rgb["uv_centroids"] == count and _index(rgb["chromatic"], count)
            and _numeric(rgb["tint"], slot["tint"][:3])
@@ -191,6 +195,8 @@ def verify_typed_receipt(row, proof, rgb):
     _check(slot["mapping"] == "wzcorewar-" + suffix, "typed mapping")
     images = [slot, slot["emission"]]
     glow, measured = images[1], color["emission"]
+    verify_raster_witness(color, proof["triangles"], tinted)
+    verify_raster_witness(measured, proof["triangles"], tinted)
     strength = 1. if ambient else static.TINT_STRENGTH if tinted else 6.
     _check(glow["property"] == static.EMISSION_PROPERTY
            and glow["texture_id"] == static._digest(row["emission_texture_id"])
