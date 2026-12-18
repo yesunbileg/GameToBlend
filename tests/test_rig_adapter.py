@@ -12,6 +12,23 @@ from adapters.blender.rig_contract import (
 
 
 class RigAdapter(unittest.TestCase):
+    def test_editable_scene_range_includes_all_takes_at_native_fps(self):
+        from adapters.blender.rig_contract import playback_end_frame
+
+        # A real 30 Hz actor: the initial take ends near frame 42, while a
+        # nondefault take extends past frame 101 by a serialized subframe.
+        row = {
+            "clip": {"stop": 1.3666667938232422, "sample_rate": 30},
+            "additional_clips": [
+                {"stop": 3.3333334922790527, "sample_rate": 30},
+                {"stop": 0.5, "sample_rate": 30},
+            ],
+        }
+        self.assertEqual(playback_end_frame(row), 102)
+        self.assertEqual(playback_end_frame({"clip": {"stop": 0.5, "sample_rate": 60}}), 31)
+        self.assertEqual(playback_end_frame({"clip": {"stop": 0.125, "sample_rate": 60}}), 9)
+        self.assertEqual(playback_end_frame({"clip": {"stop": 0.9999999403953552, "sample_rate": 30}}), 31)
+
     def test_exact_source_morph_defaults(self):
         from adapters.blender.rig_contract import morph_defaults
 
