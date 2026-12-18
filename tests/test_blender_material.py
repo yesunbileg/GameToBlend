@@ -35,7 +35,15 @@ if __name__ == "__main__":
         mesh.attributes.new(name="unity_submesh", type="INT", domain="FACE")
         obj = bpy.data.objects.new("fixture", mesh)
         bpy.context.collection.objects.link(obj)
-        result = apply(obj, m, root)
+        # Distinct meshes using the same WzDiffuse source material still need
+        # one Blender Material. Map verification rejects duplicated datablocks.
+        another = bpy.data.objects.new("second fixture", mesh.copy())
+        bpy.context.collection.objects.link(another)
+        cache = {}
+        result = apply(obj, m, root, cache=cache)
+        assert apply(another, m, root, cache=cache) == result
+        assert another.active_material == obj.active_material, "diffuse material was duplicated"
+        assert len(bpy.data.materials) == len(bpy.data.images) == 1
         assert result["packed_sha256"] == m["files"]["texture.png"]
         assert result["chromatic_samples"] == 1
         saved = str(root / "saved.blend")
@@ -45,6 +53,7 @@ if __name__ == "__main__":
         obj = bpy.data.objects["fixture"]
         assert result == verify(obj, m, root)
         mat = obj.active_material
+        assert bpy.data.objects["second fixture"].active_material == mat
         nodes = mat.node_tree.nodes
         tex = next(n for n in nodes if n.type == "TEX_IMAGE")
         uv_node = next(n for n in nodes if n.type == "UVMAP")
