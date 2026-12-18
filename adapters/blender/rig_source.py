@@ -23,6 +23,7 @@ from rig_contract import (
     digest,
     hierarchy,
     morph_defaults,
+    playback_end_frame,
     read_packet,
     source_default_normals,
     sparse_defaults,
@@ -268,7 +269,7 @@ def compose(row, out):
     scene.render.filepath = "x" * 1023
     scene.render.filepath = "//"
     bpy.context.preferences.filepaths.save_version = 0
-    scene.frame_end = 1 + math.floor(row["clip"]["stop"] * scene.render.fps)
+    scene.frame_end = playback_end_frame(row)
     collection, meshes = build(row)
     # Map builds call build() directly. Split out the translation only in
     # dedicated actor files, where a distant map origin hurts float32 LBS.

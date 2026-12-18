@@ -595,9 +595,10 @@ def verify(row, record, path):
         )
     bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=True, use_scripts=False)
     scene = bpy.context.scene
+    last_authored_frame = max(1 + c["sample_rate"] * c["stop"] for c in take_set(row))
     require(
         scene.frame_start == 1
-        and scene.frame_end == 1 + math.floor(row["clip"]["sample_rate"] * row["clip"]["stop"])
+        and last_authored_frame <= scene.frame_end < last_authored_frame + 1
         and scene.render.fps == row["clip"]["sample_rate"]
         and scene.render.fps_base == 1.0
         and scene.frame_current == 1

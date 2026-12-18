@@ -203,6 +203,15 @@ def take_set(row):
     return [row["clip"], *row.get("additional_clips", [])]
 
 
+def playback_end_frame(row):
+    """Smallest whole Blender frame containing every authored take endpoint.
+
+    Keep the authored per-take range/FPS on each Action and strip. Only the
+    standalone scene's integer editing window is widened.
+    """
+    return math.ceil(max(1 + clip["stop"] * clip["sample_rate"] for clip in take_set(row)))
+
+
 def sparse_defaults(row, clip):
     """Original TRS where another take animates an otherwise static property.
 
